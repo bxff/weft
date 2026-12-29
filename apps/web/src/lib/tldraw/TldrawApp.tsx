@@ -200,6 +200,7 @@ import { weftRendererOptions } from './renderer-options'
 import { useInteracting } from './use-interacting'
 import { NotebookPanel, useNotebookPanel } from './NotebookPanel'
 import { useTemplates } from './TemplatePanel'
+import { templateFrame } from '../branches/template-frame'
 import { panelProse } from './panel-styles'
 import { RM_SCALE } from '@weft/rm-ink'
 
@@ -207,8 +208,8 @@ const editorOptions: Partial<TldrawOptions> = {
     ...weftRendererOptions.options,
     actionShortcutsLocation: 'toolbar',
     maxPages: 1,
-    onBeforeCopyToClipboard: ({ operation, content }) =>
-        operation === 'cut' && !canPaste(content) ? false : content,
+    onBeforeCopyToClipboard: ({ editor, operation, content }) =>
+        operation === 'cut' && !canPaste(content) ? false : controllers.get(editor)?.withInkPositions(content) ?? content,
 }
 
 function sameRect(a: PageGeometry, b: PageGeometry): boolean {
@@ -445,7 +446,8 @@ function TabletWidthGuides({ geo }: { geo: PageGeometry }) {
     )
 }
 
-function PageChrome({ geo, visiblePdf, template }: { geo: PageGeometry; visiblePdf?: string | undefined; template?: string | undefined }) {
+function PageChrome({ geo, visiblePdf, template, frame }: { geo: PageGeometry; visiblePdf?: NotebookPage['paper']
+    template?: string | undefined; frame?: ReturnType<typeof templateFrame> }) {
     const [failed, setFailed] = useState(false)
     return (
         <>
@@ -461,12 +463,18 @@ function PageChrome({ geo, visiblePdf, template }: { geo: PageGeometry; visibleP
                     pointerEvents: 'none',
                 }}
             />
-            {template && <img src={template} alt="" draggable={false} data-testid="template-underlay"
-                style={{ position: 'absolute', left: geo.x, top: geo.y, width: geo.w, height: geo.h,
-                    maxWidth: 'none', opacity: 0.9, pointerEvents: 'none' }} />}
+            {template && (frame
+                ? <div data-testid="template-underlay" aria-hidden="true" style={{
+                    position: 'absolute', left: geo.x, top: geo.y, width: geo.w / RM_SCALE, height: geo.h / RM_SCALE,
+                    transformOrigin: 'top left', transform: `scale(${RM_SCALE})`, opacity: 0.9, pointerEvents: 'none',
+                    backgroundImage: `url("${template}")`, backgroundPosition: 'center top', backgroundRepeat: frame,
+                }} />
+                : <img src={template} alt="" draggable={false} data-testid="template-underlay"
+                    style={{ position: 'absolute', left: geo.x, top: geo.y, width: geo.w, height: geo.h,
+                        maxWidth: 'none', opacity: 0.9, pointerEvents: 'none' }} />)}
             {visiblePdf && (
                 <img
-                    src={visiblePdf}
+                    src={visiblePdf.data}
                     alt=""
                     data-testid="pdf-underlay"
                     draggable={false}
@@ -476,6 +484,7 @@ function PageChrome({ geo, visiblePdf, template }: { geo: PageGeometry; visibleP
                         left: geo.x,
                         top: geo.y,
                         width: geo.w,
+                        height: geo.w * visiblePdf.h / visiblePdf.w,
                         maxWidth: 'none',
                         pointerEvents: 'none',
                     }}
@@ -497,8 +506,8 @@ function CanvasPageChrome() {
     const blank = !!page && !!controller?.hasBlankInkPage()
     return <>
         {page && <PageChrome {...page} />}
-        {controller && (!page || blank) &&
-            <PaperProInk controller={controller} confirmedBlank={blank} />}
+        {controller && (!page || blank || page.visiblePdf) &&
+            <PaperProInk controller={controller} confirmedBlank={blank} paper={page?.visiblePdf} />}
         {page && <TabletWidthGuides geo={page.geo} />}
     </>
 }
@@ -741,8 +750,9 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
     )
 
     const { image, panel } = useTemplates(notebook.templates, canvasPage)
-    const underlay = useMemo(() => canvasPage && { geo: canvasPage, visiblePdf: notebook.paper?.data, template: image },
-        [canvasPage, notebook, image])
+    const frame = useMemo(() => notebook.templates?.published ? templateFrame(image) : undefined, [notebook, image])
+    const underlay = useMemo(() => canvasPage && { geo: canvasPage, visiblePdf: notebook.paper, template: image, frame },
+        [canvasPage, notebook, image, frame])
     const textNotice = (hiddenText || unresolved) && (
         <div role="status" className="wf-panel">
             <div className="wf-panel-body" style={panelProse}>

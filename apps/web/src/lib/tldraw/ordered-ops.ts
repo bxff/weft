@@ -1,6 +1,8 @@
 import { PaperProPen, Pen, PenColor } from '@weft/rm-format'
 import {
     PAPER_PRO_PERMUTATION,
+    paperProTileBounds,
+    paperProTileSize,
     strokeCos,
     strokeSin,
     type NativeCamera,
@@ -11,7 +13,10 @@ import binary from './retained-ops.wasm?url&inline'
 type Core = {
     memory: WebAssembly.Memory
     heap(): number
-    event_frame: (...args: number[]) => number
+    event_frame(
+        header: number, count: number, width: number, height: number, x: number, y: number, scale: number,
+        first: number, tail: number, pool: number, limit: number, landscape: number,
+    ): number
 }
 function core() {
     const bytes = Uint8Array.from(atob(binary.slice(binary.indexOf(',') + 1)), (c) => c.charCodeAt(0))
@@ -33,24 +38,27 @@ function retainedBrush(tool: Pen) {
     }
 }
 
-export function gpuGrain(s: NativeStroke) {
+// Zero keeps the entire stroke on the native row path.
+export function grainMeshSpacing(s: NativeStroke) {
     const { line } = s
-    if (![PaperProPen.MECHANICAL_PENCIL_2, Pen.MARKER_2, PaperProPen.PENCIL_2].includes(line.tool)) return false
+    if (![PaperProPen.MECHANICAL_PENCIL_2, Pen.MARKER_2, PaperProPen.PENCIL_2].includes(line.tool)) return 0
     const pts = line.points
-    if (pts.length < 2 || (pts[0]!.x === pts.at(-1)!.x && pts[0]!.y === pts.at(-1)!.y)) return false
-    let lastX = 0,
+    if (pts.length < 2 || (pts[0]!.x === pts.at(-1)!.x && pts[0]!.y === pts.at(-1)!.y)) return 0
+    let spacing = Infinity,
+        lastX = 0,
         lastY = 0,
         lastLen = 0
     for (let i = 1; i < pts.length; i++) {
         const dx = pts[i]!.x - pts[i - 1]!.x,
             dy = pts[i]!.y - pts[i - 1]!.y,
             len = Math.hypot(dx, dy)
-        if (len < 0.01 || (lastLen && dx * lastX + dy * lastY < 0.965 * len * lastLen)) return false
+        if (len < 0.01 || (lastLen && dx * lastX + dy * lastY < 0.965 * len * lastLen)) return 0
+        spacing = Math.min(spacing, len)
         lastX = dx
         lastY = dy
         lastLen = len
     }
-    return true
+    return spacing
 }
 export const exactDivision = `// Correct a hardware float quotient using the exact low word of its mantissa remainder.
 float exactDiv(float a,float b){
@@ -68,6 +76,33 @@ float exactDiv(float a,float b){
     if(2*rem>den||(2*rem==den&&(m&1u)!=0u))m++;
     if(m>=0x1000000u){m>>=1;e++;}
     return uintBitsToFloat(((A^B)&0x80000000u)|(uint(e)<<23)|(m&0x7fffffu));
+}
+`
+
+// A clipped span can extrapolate coordinates past int32. Saturate the
+// conversion before wrapping the lattice index and use 32-bit unsigned
+// arithmetic for the interpolation, including its final logical shift.
+export const grainNoise = `
+int grainTrunc(float n){
+    if(n>=2147483648.)return 2147483647;
+    if(n<=-2147483648.)return -2147483647-1;
+    return isnan(n)?0:int(n);
+}
+uvec2 grainAxis(float x){
+    uint i=uint(grainTrunc(x))-uint(x<0.);
+    float delta=x-float(int(i));
+    return uvec2(i&255u,uint(grainTrunc(delta*255.)));
+}
+int noise(vec2 p){
+    uvec2 a=grainAxis(p.x),b=grainAxis(p.y);
+    int i=int(a.x),j=int(b.x);
+    uint u=uint(perm(i,j))*(255u-a.y)+uint(perm(i+1,j))*a.y;
+    uint l=uint(perm(i,j+1))*(255u-a.y)+uint(perm(i+1,j+1))*a.y;
+    return int((u*(255u-b.y)+l*b.y)>>16u);
+}
+int markerNoise(int sheet,vec2 p){
+    int grain=(noise(p)<<16)>>16;
+    return int(uint(sheet+3*grain)>>2u);
 }
 `
 
@@ -108,17 +143,12 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     precision highp float;precision highp int;precision highp usampler2D;
     ${exactDivision}
     uniform sampler2D grainIds; uniform usampler2D grain;uniform usampler2D palette;uniform usampler2D firstOp;uniform usampler2D commands;
-    uniform int height;uniform ivec2 camera;uniform float invScale;out vec4 outputColor;
+    uniform int height;uniform ivec2 camera;uniform ivec2 tileSize;uniform float invScale;out vec4 outputColor;
     uvec4 entry(uint offset){return texelFetch(palette,ivec2(offset&255u,offset>>8),0);}
     uvec4 getWord(uint offset){return texelFetch(commands,ivec2(offset&1023u,offset>>10),0);}
     uvec3 div255(uvec3 a){return (a+((a+257u)>>8))>>8;}
     int perm(int x,int y){return int(texelFetch(grain,ivec2(x&255,y&255),0).g);}
-    int noise(vec2 p){
-        ivec2 ij=ivec2(p)-ivec2(lessThan(p,vec2(0)));ivec2 w=ivec2((p-vec2(ij))*255.);
-        int u=perm(ij.x,ij.y)*(255-w.x)+perm(ij.x+1,ij.y)*w.x;
-        int l=perm(ij.x,ij.y+1)*(255-w.x)+perm(ij.x+1,ij.y+1)*w.x;
-        return (u*(255-w.y)+l*w.y)>>16;
-    }
+    ${grainNoise}
     void mixInk(inout uvec4 dst,uint ref,uint coverage,ivec2 tile){
         uvec4 rgba=entry(ref*2u);uint kind=entry(ref*2u+1u).r;
         if(kind==2u){dst=rgba;return;}
@@ -141,7 +171,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     }
     void main(){
         ivec2 px=ivec2(gl_FragCoord.x,float(height)-gl_FragCoord.y),pos=px-camera;
-        ivec2 tile=((pos%ivec2(810,1080))+ivec2(810,1080))%ivec2(810,1080);
+        ivec2 tile=((pos%tileSize)+tileSize)%tileSize;
         uint node=texelFetch(firstOp,ivec2(px.x/32,px.y),0).r,pending=0u,best=0u;
         uvec3 bits=uvec3(round(texelFetch(grainIds,ivec2(gl_FragCoord.xy),0).rgb*255.));
         uint lastId=(bits.r<<16)|(bits.g<<8)|bits.b;
@@ -166,12 +196,13 @@ export function orderedOps(gl: WebGL2RenderingContext) {
             for(int x=lo;x<px.x;x++)v+=d;
             if(brush==0u||brush==1u||brush==3u){
                 float t=v.z;
+                if(brush!=0u && v.w==0.)continue;
                 if(brush!=0u||v.w>2.){
                     float ratio=abs(v.y/v.w),u=(ratio-.5)*2.;
                     if(ratio>1.)t=0.;else if(ratio>=.5)t*=1.-u*u*(3.-2.*u);
                 }
                 int sheet=brush==0u?int(texelFetch(grain,pos&ivec2(255),0).r):perm(tile.x,tile.y);
-                int threshold=brush==0u?sheet+(noise(v.xy)>>3):(sheet+3*noise(v.xy))>>2;
+                int threshold=brush==0u?sheet+(noise(v.xy)>>3):markerNoise(sheet,v.xy);
                 if(float(threshold)<=t)dst=entry(id*2u);
             }else{
                 vec3 f=brush==4u?uintBitsToFloat(getWord(base+3u).xyz):vec3(0.);float r=brush==4u?f.x:v.x,dist=abs(v.y),clear=r-.75;
@@ -211,6 +242,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     }
     const height = gl.getUniformLocation(resolve, 'height'),
         camera = gl.getUniformLocation(resolve, 'camera'),
+        tileSize = gl.getUniformLocation(resolve, 'tileSize'),
         invScale = gl.getUniformLocation(resolve, 'invScale')
     const texels = new Uint8Array(256 * 256 * 2),
         p = PAPER_PRO_PERMUTATION
@@ -239,22 +271,6 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     let firstY = 0,
         lastY = 0,
         pad = 0
-    function sameRowBounds(v: NativeCamera, origin: number) {
-        if (origin === v.y) return true
-        // event_frame rounds the translated bounds before selecting native
-        // tiles. Even an integer shift can cross a rounding boundary. Compare
-        // the exact stored top and bottom at both origins, including cache hits.
-        const strokes = new Float64Array(w.memory.buffer, header, count * 8)
-        for (let i = 0; i < strokes.length; i += 8) {
-            const top = strokes[i + 1]! * v.scale
-            const bottom = strokes[i + 3]! * v.scale
-            if (Math.floor(top + origin) - origin !== Math.floor(top + v.y) - v.y ||
-                Math.ceil(bottom + origin) - origin !== Math.ceil(bottom + v.y) - v.y)
-                return false
-        }
-        return true
-    }
-
     function prepareRows(v: NativeCamera, bins: number, extra: number) {
         const frameHeight = v.height + extra * 2,
             total = bins * frameHeight,
@@ -274,6 +290,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                 tail,
                 pool,
                 limit,
+                Number(v.landscape === true),
             )
         }
         // Extra rows must fit the existing WASM buffer and GPU texture.
@@ -361,17 +378,12 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                     b = -Infinity,
                     max = 0
                 const brush = retainedBrush(line.tool)
-                // These brushes translate before subtracting the native tile
-                // origin. Keep their exact camera-dependent rounding order.
-                if (brush === 1 || brush === 3 || brush === 5) reusable = false
-                const hl = brush === 5 || brush === 1
                 const ptr = cursor
                 for (const p of line.points) {
-                    const pad = hl ? Math.abs(p.width) / 8 : 0
-                    l = Math.min(l, p.x - pad)
-                    r = Math.max(r, p.x + pad)
-                    t = Math.min(t, p.y - pad)
-                    b = Math.max(b, p.y + pad)
+                    l = Math.min(l, p.x)
+                    r = Math.max(r, p.x)
+                    t = Math.min(t, p.y)
+                    b = Math.max(b, p.y)
                     max = Math.max(max, Math.abs(p.width))
                     const o = cursor / 8
                     f[o] = p.x
@@ -382,32 +394,9 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                     f[o + 5] = p.pressure
                     cursor += 48
                 }
-                if (!hl) {
-                    const m =
-                        Math.fround(
-                            Math.fround(line.thicknessScale) *
-                                (line.tool === Pen.CALLIGRAPHY
-                                    ? 6
-                                    : line.tool === PaperProPen.MECHANICAL_PENCIL_2
-                                      ? 4
-                                      : line.tool === PaperProPen.PENCIL_2
-                                        ? 18
-                                        : brush === 3
-                                          ? 15
-                                          : brush === 4
-                                            ? 2
-                                            : brush === 6
-                                              ? 10
-                                              : 3) +
-                                2,
-                        ) / 2
-                    r = l + Math.fround(r - l) + m
-                    b = t + Math.fround(b - t) + m
-                    l -= m
-                    t -= m
-                }
+                const box = paperProTileBounds(line, { left: l, top: t, right: r, bottom: b })
                 const pos = header + 64 * i
-                f.set([l, t, r, b, line.startingLength, max], pos / 8)
+                f.set([box.left, box.top, box.right, box.bottom, line.startingLength, max], pos / 8)
                 u.set([ptr, line.points.length, brush + (endsOnly ? 16 : 0), id], pos / 4 + 12)
             })
             return count > 0
@@ -474,14 +463,14 @@ export function orderedOps(gl: WebGL2RenderingContext) {
         finish(v: NativeCamera) {
             const bins = Math.ceil(v.width / 32)
             const vertical = reusable && Number.isInteger(v.y) && previous?.scale === v.scale &&
+                !!previous.landscape === !!v.landscape &&
                 previous.x === v.x && previous.width === v.width && previous.height === v.height &&
                 Math.abs(previous.y - v.y) <= pad
             const covered = vertical && v.y <= firstY && v.y - v.height >= lastY
-            const sameBounds = vertical && sameRowBounds(v, covered ? firstY : v.y + pad)
-            if (!covered || !sameBounds) {
+            if (!covered) {
                 // An interrupted capture may already have reused the command memory.
                 previous = undefined
-                if (!prepareRows(v, bins, sameBounds ? pad : 0)) {
+                if (!prepareRows(v, bins, vertical ? pad : 0)) {
                     // Don't keep retrying a speculative range that does not fit.
                     reusable = false
                     prepareRows(v, bins, 0)
@@ -506,6 +495,8 @@ export function orderedOps(gl: WebGL2RenderingContext) {
             )
             gl.uniform1i(height, h)
             gl.uniform2i(camera, v.x, v.y)
+            const tile = paperProTileSize(v)
+            gl.uniform2i(tileSize, tile.width, tile.height)
             gl.uniform1f(invScale, 1 / Math.fround(v.scale))
             gl.drawArrays(gl.TRIANGLES, 0, 3)
         },

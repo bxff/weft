@@ -25,5 +25,9 @@
   {"kind": "seed", "index": 20261232, "input": "f2d98815f4f2a72b96e301cf53a603e61c2bc87e68296c3d10f7231e77d55076", "rgb": "39372f9709b9f137faa2b1442ab6a472d74d5961cd1aebfc5d10d5456428c7fd"},
   {"kind": "seed", "index": 20261233, "input": "8b324d3279293c520fd7cea283d197beb638c09540743f5dd479b2f4e6b7fbc3", "rgb": "016eaff58d24cda4b90a926c27b09d7aad2402701efee92ccbc2b43723c1119a"},
   {"kind": "seed", "index": 20261234, "input": "5bc2898fa4fd36abfbbf4e9cd3eff1c9b4c0a7b9dc3740e704ffc08ae53bb6b1", "rgb": "b835427c448a32a309a6f4175f8cc4695cce78dbd6096b0b1094e6cf0845bfd5"},
-  {"kind": "seed", "index": 20261235, "input": "e940c752715736cb64178f16cf4485cb428da268eda4436270f9b080bdaddce6", "rgb": "3c8e856d6cc14f79763b5dcc349a019bc031b0a04000818c4ac818664b3f0df8"}
+  {"kind": "seed", "index": 20261235, "input": "e940c752715736cb64178f16cf4485cb428da268eda4436270f9b080bdaddce6", "rgb": "3c8e856d6cc14f79763b5dcc349a019bc031b0a04000818c4ac818664b3f0df8"},
+  {"kind": "boundaries", "index": 1, "input": "765356cde02bc52bc8797d8639dfd8b92729a63dd5a0c0982d964abb23c3210c", "rgb": "ae2ff281ff2ebfe506917bbb4d5a116b0423000bfc6b008d9c72a40669f4907c"},
+  {"kind": "boundaries", "index": 2, "input": "e6798edeb828aabd6243a742f5ab7782d7873d6343be9e3152a7acd0238a043c", "rgb": "58141ce3b0793512c4920083341f38df740bb134fb033e832269823e1242d16b"},
+  {"kind": "boundaries", "index": 3, "input": "8307cc8a5b04e812fc3bb9cf48e8c2bdbad41f1a38fe00e98a01d407e5dde57a", "rgb": "d7a3e722484c9c7bfbcdd5a16c5d978fdf0aa41fbfc553186c8c8ca0e964c0b2"},
+  {"kind": "boundaries", "index": 4, "input": "04521927f4cc4db8f07a8a296ebec63961d379f48227bcb8f63345621b4834fe", "rgb": "bf0935b10c167eff41ae0bb1f4ac0761f1e26d5401cdde0d7574779ac3f2ba26"}
 ]

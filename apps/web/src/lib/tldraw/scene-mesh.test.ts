@@ -46,6 +46,34 @@ test('zoom can move the seam between strokes without changing the number of mesh
     expect([...plan.mesh]).toEqual([0, 0, 1, 0])
 })
 
+test('turning the page at the same zoom changes which strokes cross a tile edge', () => {
+    const plan = grainPlan([
+        stroke(Pen.MARKER_2, [810, 100], [810, 140]),
+        stroke(Pen.MARKER_2, [1080, 100], [1080, 140]),
+        stroke(PaperProPen.PENCIL_2, [100, -1080], [140, -1080]),
+        stroke(PaperProPen.PENCIL_2, [100, -810], [140, -810]),
+    ])
+    expect(plan.update(1)).toBe(true)
+    expect([...plan.mesh]).toEqual([0, 0, 1, 0, 1])
+    expect(plan.update(1, true)).toBe(true)
+    expect([...plan.mesh]).toEqual([0, 1, 0, 1, 0])
+    expect(plan.update(1, true)).toBe(false)
+    expect(plan.update(1)).toBe(true)
+    expect([...plan.mesh]).toEqual([0, 0, 1, 0, 1])
+    expect(plan.update(1, false)).toBe(false)
+})
+
+test('a short segment can collapse in the projected tile when zooming out', () => {
+    const mark = stroke(Pen.MARKER_2, [-7000, 5000], [-7000 + 1 / 64, 5000], [-2000, 5000])
+    const plan = grainPlan([mark])
+    expect(plan.update(1 / 16, true)).toBe(true)
+    expect(plan.mesh[1]).toBe(1)
+    expect(plan.update(1 / 256, true)).toBe(true)
+    expect(plan.mesh[1]).toBe(0)
+    expect(plan.update(1 / 16, true)).toBe(true)
+    expect(plan.mesh[1]).toBe(1)
+})
+
 test('the full brush footprint counts at signed vertical and horizontal tile edges', () => {
     for (const tool of [Pen.MARKER_2, PaperProPen.PENCIL_2, PaperProPen.MECHANICAL_PENCIL_2]) {
         for (const scale of [1, 1.375, 1.4, 2, 3.5, 5]) {

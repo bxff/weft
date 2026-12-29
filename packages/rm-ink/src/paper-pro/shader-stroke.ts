@@ -1,10 +1,9 @@
 import { strokeCos, strokeSin } from "./stroke-angle";
-import type { RasterSpan } from "./stroke-scanline";
+import { clipTileTriangle, edgeX, type RasterSpan, type Vertex as Position } from "./stroke-scanline";
 import { nominalStrokeBounds } from "./stroke-bounds";
 import type { Line } from "@weft/rm-format";
 import { multiplyAdd } from "./pencil-fill";
 
-type Position = readonly [number, number];
 type Section = readonly [Position, Position];
 type Sample = { position: Position; radius: number };
 type Camera = {
@@ -59,7 +58,7 @@ function scanTriangle(
     const short = upper ? slope(top, middle) : slope(middle, bottom);
     const anchor = upper ? top : bottom;
     const sample = (dx: number) =>
-      f32(multiplyAdd(f32(y - anchor[1]), dx, anchor[0]) + 0.5);
+      f32(edgeX(f32(y - anchor[1]), dx, anchor[0]) + 0.5);
     const longOnLeft = upper ? long <= short : long >= short;
     const leftStep = longOnLeft ? long : short;
     const rightStep = longOnLeft ? short : long;
@@ -127,9 +126,14 @@ function shaderTileSpans(
       if (coverage > (row.get(x) ?? 0)) row.set(x, coverage);
     }
   }
+  function triangle(a: Position, b: Position, c: Position) {
+    for (const [u, v, w] of clipTileTriangle([a, b, c], grid.width, grid.height)) {
+      scanTriangle(u, v, w, paint);
+    }
+  }
   function quad(start: Section, end: Section) {
-    scanTriangle(start[0], end[0], start[1], paint);
-    scanTriangle(start[1], end[0], end[1], paint);
+    triangle(start[0], end[0], start[1]);
+    triangle(start[1], end[0], end[1]);
   }
   function cap(sample: Sample, edge: Section, start: boolean) {
     if (sample.radius <= 0) return;
@@ -152,15 +156,15 @@ function shaderTileSpans(
   // At a turn both sections pass through the same centre. The viewer
   // connects opposite edges, so the two triangles cross at the pen tip.
   function joinSections(a: Section, b: Section) {
-    scanTriangle(a[0], b[0], b[1], paint);
-    scanTriangle(b[1], b[0], a[1], paint);
+    triangle(a[0], b[0], b[1]);
+    triangle(b[1], b[0], a[1]);
   }
   function join(sample: Sample, before: Section, after: Section) {
     let direction = angle(before[0], sample.position);
-    const pi = f32(Math.PI);
     let turn = f32(angle(after[0], sample.position) - direction);
-    if (turn < -pi) turn = f32(turn + 2 * pi);
-    else if (turn > pi) turn = f32(turn - 2 * pi);
+    // A float32 half-turn is just past π. Compare before rounding the full-turn correction.
+    if (turn < -Math.PI) turn = f32(turn + f32(2 * Math.PI));
+    else if (turn > Math.PI) turn = f32(turn - f32(2 * Math.PI));
     if (Math.abs(turn) < f32(Math.PI / 10)) {
       const dot = (u: Position, v: Position) =>
         multiplyAdd(u[0], v[0], f32(u[1] * v[1]));
@@ -194,7 +198,6 @@ function shaderTileSpans(
   let previous: Sample | undefined;
   let firstSection: Section | undefined;
   let first: Sample | undefined;
-  let startCoverage = 0;
   let lastSection: Section | undefined;
   for (const point of line.points) {
     coverage = shade(point.speed, point.pressure);
@@ -219,7 +222,8 @@ function shaderTileSpans(
       if (lastSection) join(previous, lastSection, from);
       else {
         first = previous;
-        startCoverage = coverage;
+        // The first segment deposits a round tip even if the stroke later closes.
+        cap(previous, from, true);
         firstSection = from;
       }
       lastSection = to;
@@ -230,10 +234,6 @@ function shaderTileSpans(
     if (first.position[0] === previous.position[0] && first.position[1] === previous.position[1]) {
       join(previous, lastSection, firstSection);
     } else {
-      const endCoverage = coverage;
-      coverage = startCoverage;
-      cap(first, firstSection, true);
-      coverage = endCoverage;
       cap(previous, lastSection, false);
     }
   }
@@ -264,7 +264,7 @@ export function shaderStrokeSpans(
 ): RasterSpan[] {
   // The viewer culls against the nominal tool bounds before rasterization.
   // The encoded mesh can extend farther than those bounds for a wide probe.
-  const { left, top, right, bottom } = nominalStrokeBounds(line, camera, 10);
+  const { left, top, right, bottom } = nominalStrokeBounds(line, camera, grid);
 
   const spans: RasterSpan[] = [];
   const firstX = tileStart(Math.max(0, left), grid.x, grid.width);

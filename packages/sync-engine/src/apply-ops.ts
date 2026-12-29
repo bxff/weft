@@ -108,7 +108,7 @@ export type LocalOp =
           expectedDetached?: OverlayShape
           version: OpVersion
       }
-    | ({ type: 'paste-ink'; source: Line; onNewLayer?: true; layer?: LayerRef; argb?: number | undefined } & CanvasPlacement)
+    | ({ type: 'paste-ink'; source: Line; v1Min?: 0 | 1; onNewLayer?: true; layer?: LayerRef; argb?: number | undefined } & CanvasPlacement)
     | ({ type: 'restore-ink' | 'copy-ink'; item: ItemRef; source: Line | Image; argb?: number | undefined } & CanvasPlacement)
     | ({ type: 'set-ink-index'; item: ItemRef; paint: PaintPosition } & CanvasPlacement)
     | { type: 'remove-ink'; items: ItemRef[] }
@@ -256,12 +256,33 @@ export function applyOps(
     return applyLocalOps(doc, overlay, ops, opts)
 }
 
+// Clipboard and Undo records already contain native samples. Keep all their
+// precision, narrowing only the coordinates that the file stores as floats.
+function nativeCopy(source: Line): Line {
+    const points = source.points.some(p => p.x !== Math.fround(p.x) || p.y !== Math.fround(p.y))
+        ? source.points.map(p => ({ ...p, x: Math.fround(p.x), y: Math.fround(p.y) }))
+        : source.points
+    return { ...source, points, moveId: null }
+}
+
 function writeInkColor(block: SceneLineItemBlock, argb?: number) {
     if (argb === undefined) return
     const data = new DataStream()
     data.writeTag(8, TagType.Byte4)
     data.writeUint32(argb)
     block.extraValueData = data.getBytes()
+}
+
+/** A plain move can reuse v1 float samples or v2 packed samples verbatim.
+ * An optional ARGB tag is independent of point geometry. */
+export function canTranslateInk(block: SceneLineItemBlock): boolean {
+    const { min, current } = block.version
+    if (min > 1 || (current !== 1 && current !== 2) || block.headerExtension?.length || block.extraData.length) return false
+    if (!block.extraValueData.length) return true
+    const data = new DataStream(block.extraValueData)
+    if (!data.checkTag(8, TagType.Byte4)) return false
+    data.readTag(8, TagType.Byte4)
+    return data.remaining() === 4
 }
 
 function requireImageQuad(vertices: number[], indices: number[]) {
@@ -356,6 +377,7 @@ function paintOrder(doc: RmDocument) {
         let bounds: Map<string, number> | undefined
         let writers: Map<number, string> | undefined
         const siblings = (a: Origin, b: Origin, i: number) => {
+            if (a.type === 'sceneGroupItem' || b.type === 'sceneGroupItem') return false
             if (!anchored || !crdtIdEquals(a.leftId, b.leftId) || !crdtIdEquals(a.rightId, b.rightId)) return false
             // On an empty layer both origins are zero. Only accept a
             // tied initial clock from two distinct registered writers.
@@ -374,12 +396,16 @@ function paintOrder(doc: RmDocument) {
             const right = isEndMarker(a.rightId) ? run.length : bounds.get(crdtIdKey(a.rightId))
             return left !== undefined && right !== undefined && left < i - 1 && right > i
         }
-        const chain = run.every((b, i) => b && b.type !== 'sceneGroupItem' &&
-            (!i || linked(run[i - 1]!, b) || siblings(run[i - 1]!, b, i)))
-        // An unknown first gap (for example a compact erase) cannot
-        // prove a predecessor. Use the successor for the entire layer
-        // so two adjacent moves never claim the same gap.
-        const forced = chain && anchored
+        // A nested group occupies one slot in its parent. A direct link to
+        // that slot survives writer sorting even if the file order changes.
+        const gap = run.findIndex((b, i) => !b || (i > 0 && !linked(run[i - 1]!, b) && !siblings(run[i - 1]!, b, i)))
+        const chain = gap === -1
+        // A terminal group gives a linked run a fixed right bound. If the
+        // last item can move, keep the final gap free for concurrent appends.
+        // Use one direction per layer so adjacent moves never share a gap.
+        const fixedEnd = chain && run.at(-1)?.type === 'sceneGroupItem' &&
+            run.every((b, i) => !i || linked(run[i - 1]!, b!))
+        const forced = chain && anchored && !fixedEnd
         if (forced) slots.set(crdtIdKey(first.itemId), null)
         else {
             after.add(crdtIdKey(parentId))
@@ -396,7 +422,7 @@ function paintOrder(doc: RmDocument) {
             // When inserting before each tombstone, keep its immediate predecessor.
             // A new copy can sit between two records that still link to each other.
             if (!forced && left && next && linked(left, next)) right = next
-            if (!left || !right || left.type === 'sceneGroupItem' || left.deletedLength > 1 || (!forced && !linked(left, right))) continue
+            if (!left || !right || left.deletedLength > 1 || (!forced && !linked(left, right))) continue
             const to = crdtIdKey(right.itemId)
             const from = crdtIdKey(left.itemId)
             // Writer sorting can move a bounded placement away from the
@@ -404,7 +430,11 @@ function paintOrder(doc: RmDocument) {
             const previous = items.get(crdtIdKey(left.leftId))
             const split = crdtIdEquals(left.rightId, right.itemId) && previous?.deletedLength === 1 &&
                 crdtIdEquals(previous.parentId, parentId) && linked(previous, right)
-            if (chain || split || rank.get(to) === rank.get(from)! + (left.deletedLength ? 0 : 1)) slots.set(forced ? to : from, forced ? left : right)
+            // A later ambiguous gap does not invalidate an earlier direct
+            // link. Only use this prefix when the layer has a known start
+            // and no compact erasures, so the two index spaces coincide.
+            if (chain || (anchored && i < gap) || split || rank.get(to) === rank.get(from)! + (left.deletedLength ? 0 : 1))
+                slots.set(forced ? to : from, forced ? left : right)
         }
     }
 
@@ -608,21 +638,16 @@ function applyLocalOps(
                 // -build O(n^2) hot path). Remember each part's stroke count
                 // so we can slice the minted blocks back per part.
                 const freshParts = op.parts.filter((p) => !reused.has(p.partKey))
-                // 2dp coords at the MINT: the float64 repr of projected
-                // points carries ~17 digits of noise per axis (~100B/point on
-                // the wire). 0.01 ink units is ~3µm on device. hashStrokes
-                // uses exactly the same rounding before the float32 store.
-                // Rounding is safe ONLY here, where the rounded value becomes
-                // the item's canonical origin everywhere (2dp survives the
-                // float32 store round-trip bit-exactly).
+                // Projected points use hundredths of an ink unit. Store
+                // the same float32 values that a reopened page will paint.
                 const flatStrokes = freshParts
                     .flatMap((p) => p.strokes)
                     .map((s) => ({
                         ...s,
                         points: s.points.map((pt) => ({
                             ...pt,
-                            x: Math.round(pt.x * 100) / 100,
-                            y: Math.round(pt.y * 100) / 100,
+                            x: stored(pt.x),
+                            y: stored(pt.y),
                         })),
                     }))
                 const lines = flatStrokes.map((stroke): Line => ({
@@ -768,7 +793,8 @@ function applyLocalOps(
                             if (!layer) throw Error('document has no layer group to append into')
                             parentId = fallback = layer
                         }
-                        const line = append({ ...mark.source, moveId: null }, parentId)
+                        const line = append(nativeCopy(mark.source), parentId)
+                        if (mark.v1Min === 0 || mark.v1Min === 1) line.version = { min: mark.v1Min, current: 1 }
                         writeInkColor(line, mark.argb)
                         bind(mark, line)
                         const next = ops[i + 1]
@@ -815,10 +841,14 @@ function applyLocalOps(
                     const extra = block.type === 'sceneImageItem' && source.kind === 'image'
                         ? withImageMoveOrigin(block.extraValueData, null) : undefined
                     const owner = { authorUuid: opts.authorUuid, parentId: block.parentId }
-                    const restored = source.kind === 'line' ? doc.appendLine({ ...source, moveId: null }, owner)
+                    const restored = source.kind === 'line' ? doc.appendLine(nativeCopy(source), owner)
                         : doc.appendImage(source, owner)
-                    if (restored.type === 'sceneLineItem') writeInkColor(restored, op.argb)
-                    else if (block.type === 'sceneImageItem' && extra) keepImageFields(restored, block, extra)
+                    if (restored.type === 'sceneLineItem') {
+                        // The erased record still identifies v1's floating-point pen samples.
+                        // Writing them as packed v2 integers would change the stroke on reopen.
+                        if (block.version.current === 1) restored.version = block.version
+                        writeInkColor(restored, op.argb)
+                    } else if (block.type === 'sceneImageItem' && extra) keepImageFields(restored, block, extra)
                     if (op.type === 'restore-ink' && !op.paint) paintOrder(doc)(block, restored)
                     bind(op, restored)
                     break
@@ -913,8 +943,8 @@ function applyLocalOps(
                             if (!id) continue
                             const block = items.line(id)
                             if (!block || block.deletedLength > 0 || !block.line) continue
-                            const translation = block.version.current === 2 && !block.extraData.length &&
-                                (move.exactTranslation || block.version.min === 0 && !block.extraValueData.length) ? it.translation : undefined
+                            const translation = it.translation && (canTranslateInk(block) ||
+                                (move.exactTranslation && block.version.current === 2 && !block.extraData.length)) ? it.translation : undefined
                             const points = translation
                                 ? block.line.points.map((point) => ({
                                     ...point,
@@ -923,8 +953,8 @@ function applyLocalOps(
                                 }))
                                 : it.points.map((point) => ({
                                     ...point,
-                                    x: Math.round(point.x * 100) / 100,
-                                    y: Math.round(point.y * 100) / 100,
+                                    x: stored(point.x),
+                                    y: stored(point.y),
                                 }))
                             const line = { ...block.line, points, moveId: block.line.moveId ?? id }
                             const moved = append(line, block.parentId)
@@ -977,10 +1007,13 @@ function applyLocalOps(
     return result
 }
 
+function stored(n: number) {
+    return Math.fround(Math.round(n * 100) / 100)
+}
+
 // Compare the native representation after coordinate rounding and v2 sample
 // packing. A matching part hash alone cannot establish ownership or exactness.
 export function matchesProjectedStroke(line: Line, stroke: InkStroke, pen = Pen.MARKER_2) {
-    const stored = (n: number) => Math.fround(Math.round(n * 100) / 100)
     return line.tool === (stroke.pen ?? pen) && line.thicknessScale === 2 && line.startingLength === 0 &&
         line.color === tldrawColorToPenColor(stroke.color) && line.points.length === stroke.points.length &&
         stroke.points.every((p, k) => {
@@ -1000,7 +1033,7 @@ export function hashStrokes(strokes: InkStroke[], pen: Pen = Pen.MARKER_2): stri
     let hash = 0x811c9dc5
     const mix = (n: number) => { hash = Math.imul(hash ^ n, 0x01000193) }
     const coord = (n: number) => {
-        f32[0] = Math.round(n * 100) / 100
+        f32[0] = stored(n)
         mix(bits[0]!)
     }
     mix(strokes.length)

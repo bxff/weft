@@ -125,18 +125,20 @@ impl Change {
                 ink::apply_borrowed(None, &[&full]).ok_or(INVALID)?;
                 return Ok(Some(Self::Converted(Sha256::digest(old).into(), full)));
             }
-            let observe = if held.is_some() {
-                ink::snapshot_changes
-            } else {
-                ink::native_changes
+            let observe = |prior: Option<&[u8]>, page: &[u8]| {
+                if held.is_some() {
+                    Ok(ink::snapshot_changes(prior, page))
+                } else {
+                    ink::NativeChange::signed(prior, page)
+                }
             };
-            if let Some(edit) = observe(before, &next) {
+            if let Some(edit) = observe(before, &next)? {
                 if edit.is_empty() {
                     return Ok(None);
                 }
                 Self::Native(edit)
-            } else if let (Some(old), Some(full)) = (before, observe(None, &next)) {
-                if observe(None, old).is_some() {
+            } else if let (Some(old), Some(full)) = (before, observe(None, &next)?) {
+                if observe(None, old)?.is_some() {
                     Self::Opaque(
                         Some(Sha256::digest(old).into()),
                         File::capture(log, next, objects)?,

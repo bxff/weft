@@ -1,7 +1,12 @@
+import { isSavedOverlay, supportsSavedOverlay } from './edit-overlay'
+import { paperProTileBounds, projectTileBounds } from './stroke-bounds'
 import { strokeCos, strokeSin } from './stroke-angle'
 import { PaperProPen, Pen, type Line } from '@weft/rm-format'
 import { PAPER_PRO_PERMUTATION } from './permutation'
 import { viewerInkColor } from './viewer-colors'
+import {
+    beginPaperProLayer, eraserStrokeSpans, restoreLayer, snapshotEntries, supportsSavedEraser, type InkState,
+} from './eraser-stroke'
 import { paintReferenceStroke, type NativeCamera, type NativeStroke } from './rasterize'
 
 type Writer = {
@@ -32,6 +37,7 @@ type Writer = {
         opacity: number,
         anchorX: number,
         anchorY: number,
+        landscape: number,
     ): void
 }
 
@@ -56,6 +62,8 @@ function brushFor({ tool, grainOrigin }: NativeStroke['line'], camera: NativeCam
             return 4
         case Pen.FINELINER_1:
         case Pen.FINELINER_2:
+        case Pen.SOLID_PEN:
+        case Pen.RESERVED_PEN:
         case Pen.CALLIGRAPHY:
             return 2
         default:
@@ -85,34 +93,15 @@ function pack(line: Line) {
         points[i++] = p.direction
         points[i++] = p.width
         points[i++] = p.pressure
-        const radius = line.tool === Pen.MARKER_2 ? Math.abs(p.width) / 8 : 0
-        left = Math.min(left, p.x - radius)
-        right = Math.max(right, p.x + radius)
-        top = Math.min(top, p.y - radius)
-        bottom = Math.max(bottom, p.y + radius)
+        left = Math.min(left, p.x)
+        right = Math.max(right, p.x)
+        top = Math.min(top, p.y)
+        bottom = Math.max(bottom, p.y)
     }
     const extent = { left, right, top, bottom, pad: maxWidth / 8 + 1 }
-    const nominal =
-        line.tool === PaperProPen.PENCIL_2
-            ? 18
-            : line.tool === PaperProPen.MECHANICAL_PENCIL_2
-              ? 4
-              : line.tool === Pen.CALLIGRAPHY
-                ? 6
-                : line.tool === Pen.PAINTBRUSH_2
-                  ? 15
-                  : line.tool === PaperProPen.BALLPOINT_2
-                    ? 2
-                    : 3
-    const margin = Math.fround(Math.fround(line.thicknessScale) * nominal + 2) / 2
-    if (line.tool !== Pen.MARKER_2) {
-        right = left + Math.fround(right - left) + margin
-        bottom = top + Math.fround(bottom - top) + margin
-        left -= margin
-        top -= margin
-    }
-    const magnitude = Math.max(Math.abs(left), Math.abs(right), Math.abs(top), Math.abs(bottom), maxWidth)
-    return { points, left, right, top, bottom, magnitude, distance, valid, extent }
+    const box = paperProTileBounds(line, extent)
+    const magnitude = Math.max(Math.abs(box.left), Math.abs(box.right), Math.abs(box.top), Math.abs(box.bottom), maxWidth)
+    return { points, ...box, magnitude, distance, valid, extent }
 }
 
 // The returned view is valid until the next paint by this worker. The display
@@ -130,6 +119,7 @@ export function compiledInk(module: WebAssembly.Module) {
         sheet?: { foreground?: number | undefined },
     ): Uint8ClampedArray<ArrayBuffer> | undefined => {
         const { width, height, x, y, scale } = camera
+        const landscape = Number(camera.landscape === true)
         if (
             !Number.isInteger(width) ||
             !Number.isInteger(height) ||
@@ -146,6 +136,16 @@ export function compiledInk(module: WebAssembly.Module) {
         let largest = 0
         let mixed = false
         for (const { line, argb } of strokes) {
+            if (isSavedOverlay(line.tool)) {
+                if (!supportsSavedOverlay(line, argb)) return
+                mixed = true
+                continue
+            }
+            if (line.tool === Pen.ERASER) {
+                if (!supportsSavedEraser(line, argb)) return
+                mixed = true
+                continue
+            }
             const brush = brushFor(line, camera)
             needsAlpha ||= viewerInkColor(line.tool, line.color, argb)[3] !== 255
             if (brush < 0) {
@@ -169,16 +169,25 @@ export function compiledInk(module: WebAssembly.Module) {
         const transparent = !!sheet && sheet.foreground === undefined && !mixed
         pixels.fill(transparent ? 0 : 255)
         const scratch = new Float64Array(w.memory.buffer, pointStart, largest * 6)
-        for (const stroke of strokes) {
+        const state: InkState = { alpha }
+        const entries = snapshotEntries(strokes)
+        for (let index = 0; index < strokes.length; index++) {
+            const stroke = strokes[index]!
             const { line, argb } = stroke
+            if (entries?.has(index))
+                beginPaperProLayer(stroke.layer, pixels, state, camera, stroke.layerBounds)
             if (line.points.length < 2) continue
+            if (line.tool === Pen.ERASER) {
+                restoreLayer(eraserStrokeSpans(line, camera), width, pixels, state.saved!, alpha)
+                continue
+            }
             const brush = brushFor(line, camera)
             if (brush < 0) {
-                paintReferenceStroke(stroke, camera, pixels, alpha)
+                paintReferenceStroke(argb === undefined ? { line } : { line, argb }, camera, pixels, alpha)
                 continue
             }
             const entry = packed.get(line)!
-            const { left, right, top, bottom, points } = entry
+            const { points } = entry
             const e = entry.extent
             if (
                 (e.right + e.pad) * scale + x < -2 ||
@@ -187,13 +196,13 @@ export function compiledInk(module: WebAssembly.Module) {
                 (e.top - e.pad) * scale + y > height + 2
             )
                 continue
+            const { left, top, right, bottom } = projectTileBounds(entry, camera)
             scratch.set(points)
             const [red, green, blue, opacity] = viewerInkColor(line.tool, line.color, argb)
             const multiply = brush === 1 || brush === 3 ? 255 : opacity
             const r = Math.trunc((red * multiply) / 255),
                 g = Math.trunc((green * multiply) / 255),
                 b = Math.trunc((blue * multiply) / 255)
-            const pad = line.tool === Pen.MARKER_2 ? 2 : 0
             w.paint(
                 start,
                 width,
@@ -207,15 +216,16 @@ export function compiledInk(module: WebAssembly.Module) {
                 line.startingLength,
                 r | (g << 8) | (b << 16) | 0xff000000,
                 Number(camera.rasterScale !== undefined),
-                Math.floor(left * scale + x) - pad,
-                Math.floor(top * scale + y) - pad,
-                Math.ceil(right * scale + x) + pad,
-                Math.ceil(bottom * scale + y) + pad,
+                left,
+                top,
+                right,
+                bottom,
                 Number(transparent),
                 alpha ? alphaStart : 0,
                 opacity,
                 (line.grainOrigin?.dx ?? 0) * scale,
                 (line.grainOrigin?.dy ?? 0) * scale,
+                landscape,
             )
         }
         if (sheet && !transparent)

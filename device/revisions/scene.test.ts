@@ -1,3 +1,6 @@
+import { addInkGroup } from '../../fixtures/text-group'
+import { applyOps } from '../../packages/sync-engine/src/apply-ops'
+import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { flowSeeds } from '../../scripts/flow-seeds'
 import { typedPageFlow } from '../../packages/rm-format/test/typed-page-flow'
 import { nativePage, widthPage } from '../../packages/rm-format/test/column-fixtures'
@@ -32,6 +35,84 @@ function branches(initial = RmDocument.empty(owner)) {
 
 const inkKey = owner + '/ink'
 const overlayKey = owner + '/overlay'
+
+test('Undo and copy keep native pen samples through signed delivery and a resumed checkpoint', () => {
+    for (const min of [0, 1]) for (const current of [1, 2]) for (const tool of [12, 13, 14, 15, 16, 17, 18, 21, 23]) {
+        const initial = RmDocument.empty(owner)
+        const fraction = current === 1 ? 0.875 : 0
+        const stroke = initial.appendLine({
+            ...line(0), tool, points: Array.from({ length: 3 }, (_, i) => ({
+                x: i * 7.078125, y: i * 5.1328125, speed: 70 + i + fraction,
+                direction: 10 + i + fraction, pressure: 80 + i + fraction, width: 15 + i + fraction,
+            })),
+        }, { authorUuid: owner })
+        stroke.version = { min, current }
+        using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
+        using main = new ClientLog(vault)
+        using cold = new ClientLog(vault)
+        using resumed = new ClientLog(vault)
+        using blobs = new Blobs()
+        const history: string[] = []
+        const seed = () => Buffer.from(Vault.generate_key()).toString('hex')
+        const save = (before: Uint8Array | undefined, doc: RmDocument) => {
+            const edit = new EditSet()
+            edit.put(inkKey, before, doc.serialize())
+            const writer = { seed: seed(), seq: 1, previous: [0, 0], now: history.length + 1, generation: 0, kind: 'edit' }
+            const outgoing = main.prepare(JSON.stringify(writer), edit, '')
+            const signed = outgoing.save()
+            using data = outgoing.blobs()
+            for (const id of data.ids()) blobs.add(id, data.take(id))
+            expect(main.receive(signed, blobs)).toBeTrue()
+            history.push(signed)
+            return main.read('', inkKey, blobs)!
+        }
+        const first = save(undefined, initial)
+        const doc = RmDocument.parse(first)
+        const original = live(doc)[0]!
+        const source = original.line!
+        const item = new RefResolver(doc).toRef(original.itemId)!
+        applyOps(doc, { shapes: [] }, [{ type: 'remove-ink', items: [item] }], { authorUuid: tablet })
+        let bytes = save(first, doc)
+        const snapshot = main.checkpoint(seed(), 0)
+        const id = JSON.parse(snapshot.info()).id
+        using parts = snapshot.blobs()
+        resumed.resume(id, parts)
+        for (const type of ['restore-ink', 'copy-ink'] as const) {
+            const page = RmDocument.parse(bytes)
+            const ref = type === 'restore-ink' ? item : new RefResolver(page).toRef(live(page)[0]!.itemId)!
+            applyOps(page, { shapes: [] }, [{ type, item: ref, source, argb: min ? 0x808000ff : undefined }], { authorUuid: relay })
+            bytes = save(bytes, page)
+            for (const mark of live(RmDocument.parse(bytes))) {
+                expect(mark.version.current).toBe(current)
+                expect(mark.line).toEqual({ ...source, timestamp: mark.itemId })
+            }
+        }
+        const drag = RmDocument.parse(bytes)
+        const refs = new RefResolver(drag)
+        const items = live(drag).map(mark => ({
+            ref: refs.toRef(mark.itemId)!, points: source.points, translation: { x: 2, y: 0 },
+        }))
+        applyOps(drag, { shapes: [] }, [{ type: 'transform-ink', items }], { authorUuid: relay })
+        bytes = save(bytes, drag)
+        for (const signed of history.slice(2).reverse()) expect(resumed.receive(signed, blobs)).toBeTrue()
+        for (const signed of history.reverse()) {
+            expect(cold.receive(signed, blobs)).toBeTrue()
+            expect(cold.receive(signed, blobs)).toBeFalse()
+        }
+        for (const replica of [main, cold, resumed]) {
+            expect(replica.pending()).toEqual([])
+            expect(replica.read('', inkKey, blobs)).toEqual(bytes)
+        }
+        const marks = live(RmDocument.parse(bytes))
+        expect(marks).toHaveLength(2)
+        for (const mark of marks) {
+            expect(mark.version.current).toBe(current)
+            expect(mark.line!.points).toEqual(source.points.map(p => ({ ...p, x: p.x + 2 })))
+            expect(mark.line!.tool).toBe(tool)
+            expect(mark.extraValueData.length > 0).toBe(min === 1)
+        }
+    }
+})
 
 test('signed replay and checkpoint resume preserve every byte of untouched tablet pages', () => {
     using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
@@ -363,8 +444,8 @@ test('new layers and independent visible registers retain their native author an
     expect([...merged.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(2)
 })
 
-test('pen edits preserve formatting when a marker names a missing clock or a tombstone', () => {
-    for (const code of [1, 3]) for (const endpoint of ['missing left', 'missing right', 'deleted', 'end']) {
+test('formatting follows the Paper Pro reader across signed replay and checkpoint restore', () => {
+    for (const code of [1, 3]) for (const endpoint of ['missing left', 'missing right', 'deleted', 'end', 'future left', 'future right']) {
         const initial = RmDocument.empty(owner)
         createRootText(initial)
         const row = (clock: number, left: number, right: number, value: string | number | null, deletedLength = 0) => ({
@@ -374,24 +455,311 @@ test('pen edits preserve formatting when a marker names a missing clock or a tom
         // 990 is the second clock of the deleted run. It is still an anchor.
         if (endpoint === 'deleted') items.push(row(989, 0, 0, null, 2))
         items.push(row(1000, 0, 0, 'A'),
-            row(1010, endpoint === 'missing left' ? 990 : 0, 1000, code),
-            row(1011, 1000, endpoint === 'missing right' || endpoint === 'deleted' ? 990 : 0, code + 1))
+            row(1010, endpoint === 'missing left' ? 990 : endpoint === 'future left' ? 1100 : 0, 1000, code),
+            row(1011, 1000, endpoint === 'missing right' || endpoint === 'deleted' ? 990 : endpoint === 'future right' ? 1100 : 0, code + 1))
         const { base, local, head } = branches(initial)
-        const active = endpoint === 'deleted' || endpoint === 'end'
-        const expected = { bold: active && code === 1, italic: active && code === 3 }
-        const check = (doc: RmDocument) => {
+        // On Paper Pro 3.29.1.0 both references to the absent 990 kept A
+        // styled, just like the tombstone. Later absent clocks did not.
+        const check = (doc: RmDocument, stored: boolean) => {
+            // Replay emits a snapshot in display order. The same tablet
+            // kept a forward reference inactive in the chronological input
+            // and styled A in the resulting open, A, close snapshot.
+            expect(!!doc.rootTextBlock!.storedTextOrder).toBe(stored)
+            const active = stored || !endpoint.startsWith('future')
+            const expected = { bold: active && code === 1, italic: active && code === 3 }
             const text = doc.rootTextBlock!.text
             expect(linearizeRootText(text)[0]!.spans).toEqual([{ text: 'A', ...expected }])
             expect(planFormatEdits(text, [expected])).toEqual({ deleteIds: [], inserts: [] })
         }
-        check(local)
+        check(local, false)
         local.appendLine(line(20), { authorUuid: tablet })
         head.appendLine(line(40), { authorUuid: relay })
-        check(replay(base, [local]).page!)
+        check(replay(base, [local]).page!, true)
         const { page, checkpoint } = replay(base, [local, head], undefined, true)
-        check(page!)
-        check(RmDocument.parse(checkpoint!, { readOnly: true }))
+        check(page!, true)
+        check(RmDocument.parse(checkpoint!, { readOnly: true }), true)
     }
+})
+
+test('signed saves keep peer insertions and formatting on the same side of a split literal', () => {
+    const zero = crdtId(0, 0)
+    const row = (itemId: typeof zero, leftId: typeof zero, rightId: typeof zero, value: string | number) =>
+        ({ itemId, leftId, rightId, value, deletedLength: 0 })
+    const display = (doc: RmDocument) => {
+        const text = doc.rootTextBlock!.text
+        const authors = doc.authorTable()
+        return {
+            spans: linearizeRootText(text).map(p => p.spans),
+            ids: rootTextCharPositions(text, { includeSurrogateTails: true })
+                .map(({ id, paragraphIndex, offset, deleted, displayOnly }) =>
+                    [authors.get(id.part1), id.part2, paragraphIndex, offset, deleted, displayOnly]),
+        }
+    }
+    for (const prefix of ['A', 'ab🖋']) for (const tail of ['B', '\n']) {
+        for (const mode of ['split', 'gap', 'bounded', 'insertion', 'format', 'signature', 'reciprocal']) {
+            const initial = RmDocument.empty(relay)
+            createRootText(initial)
+            const peer = initial.resolveAuthor(tablet)
+            const rows = initial.rootTextBlock!.textItems
+            const bound = mode === 'bounded' ? crdtId(1, 80) : zero
+            if (bound !== zero) rows.push(row(bound, zero, zero, 'Z'))
+            const start = crdtId(1, 100), last = crdtId(1, 99 + prefix.length)
+            const suffix = crdtId(1, last.part2 + (mode === 'gap' ? 2 : 1))
+            const reciprocal = mode === 'reciprocal'
+            rows.push(row(start, zero, reciprocal ? suffix : bound, prefix), row(suffix, last, bound, tail))
+            if (reciprocal) rows.push(row(crdtId(1, suffix.part2 + 1), suffix, zero, 'C'))
+            const signature = mode === 'signature'
+                ? RmDocument.parse(nativePage('\uFEFF' + prefix)).rootTextBlock!.textItems[0]!.valueWire! : undefined
+            if (signature) rows[0]!.valueWire = signature
+            if (mode === 'format') {
+                rows.push(row(crdtId(peer, 300), last, crdtId(1, 200), 1), row(crdtId(peer, 301), suffix, zero, 2))
+            } else {
+                rows.push(row(crdtId(peer, 300), reciprocal ? suffix : last, mode === 'insertion' ? suffix : zero, 'X'))
+            }
+            const { base, local, head } = branches(initial)
+            const expected = display(local)
+            if (reciprocal) {
+                // The prefix was already a separate wire record naming
+                // its future neighbor. The tablet suppresses that record.
+                expect(expected.ids.every(([, clock]) => clock !== start.part2)).toBeTrue()
+            }
+            local.appendLine(line(20), { authorUuid: owner })
+            head.appendLine(line(40), { authorUuid: relay })
+            for (const overlay of [undefined, new TextEncoder().encode('{"shapes":[]}')]) {
+                const { page, checkpoint } = replay(base, [local, head], overlay, true)
+                expect(display(page!), mode).toEqual(expected)
+                expect(display(RmDocument.parse(checkpoint!)), mode).toEqual(expected)
+                expect(live(page!)).toHaveLength(2)
+                if (signature) expect(page!.rootTextBlock!.textItems[0]!.valueWire).toEqual(signature)
+            }
+            const remove = prefix.length === 1 ? suffix : start
+            for (const op of ['type', 'erase']) {
+                const edited = RmDocument.parse(base)
+                if (op === 'type') insertText(edited, null, '!', { authorUuid: owner })
+                else deleteText(edited, [reciprocal ? crdtId(peer, 300) : remove])
+                const wanted = display(edited)
+                for (const docs of [[edited], [edited, head]]) {
+                    const result = replay(base, docs, undefined, true)
+                    if (reciprocal) {
+                        for (const saved of [result.page!, RmDocument.parse(result.checkpoint!)]) {
+                            const block = saved.rootTextBlock!
+                            expect(block.storedTextOrder).toBeFalsy()
+                            const original = block.textItems.find(row => row.itemId.part2 === start.part2)!
+                            expect(original.value).toBe(prefix)
+                            expect(original.rightId.part2).toBe(suffix.part2)
+                        }
+                    }
+                    expect(display(result.page!), mode + op).toEqual(wanted)
+                    expect(display(RmDocument.parse(result.checkpoint!)), mode + op).toEqual(wanted)
+                }
+            }
+            if (mode === 'split' || mode === 'gap') {
+                const unknown = RmDocument.parse(base)
+                unknown.rootTextBlock!.extraData = Uint8Array.of(0x64, 1, 0, 0, 0)
+                const input = unknown.serialize()
+                unknown.appendLine(line(20), { authorUuid: owner })
+                if (mode === 'split') {
+                    expect(() => replay(input, [unknown])).toThrow('Cannot preserve text order')
+                } else {
+                    expect(display(replay(input, [unknown]).page!)).toEqual(display(local))
+                }
+            }
+        }
+    }
+})
+
+test('a peer first seen in the signed edit stays after a split newline', () => {
+    const zero = crdtId(0, 0)
+    for (const count of [-1, 0, 1, 2, 3, 4, 5]) {
+        const initial = RmDocument.empty(relay)
+        const a = crdtId(1, 100), end = crdtId(1, 101), peer = crdtId(initial.resolveAuthor(tablet), 302)
+        const rows = [
+            { itemId: a, leftId: zero, rightId: zero, value: 'A', deletedLength: 0 },
+            { itemId: end, leftId: a, rightId: zero, value: '\n', deletedLength: 0 },
+            { itemId: crdtId(1, 102), leftId: end, rightId: zero, value: 'C', deletedLength: 0 },
+            { itemId: crdtId(1, 103), leftId: crdtId(1, 102), rightId: zero, value: 'D', deletedLength: 0 },
+            { itemId: peer, leftId: a, rightId: zero, value: 'X', deletedLength: 0 },
+        ]
+        if (count >= 0) {
+            createRootText(initial)
+            initial.rootTextBlock!.textItems.push(...rows.slice(0, count))
+        }
+        const { base, local } = branches(initial)
+        if (count < 0) createRootText(local)
+        local.rootTextBlock!.textItems.push(...rows.slice(Math.max(count, 0)))
+        const group = addInkGroup(local, owner)
+        const stamp = (offset: number) => crdtId(group.nodeId.part1, group.nodeId.part2 + offset)
+        group.anchorId = lww(stamp(2), peer)
+        group.anchorType = lww(stamp(3), 2)
+        group.anchorThreshold = lww(stamp(4), 0)
+        group.anchorOriginX = lww(stamp(5), 0)
+        local.appendLine(line(10), { authorUuid: owner, parentId: group.nodeId })
+        for (const overlay of [undefined, new TextEncoder().encode('{"shapes":[]}')]) {
+            expect(replay(base, [RmDocument.parse(base)], overlay, true).checkpoint).toEqual(base)
+            const { page, checkpoint } = replay(base, [local], overlay, true)
+            for (const saved of [page!, RmDocument.parse(checkpoint!)]) {
+                const text = saved.rootTextBlock!.text
+                // A signed continuation can use reciprocal links internally.
+                // A saved chronological page cannot expose those links.
+                expect(saved.rootTextBlock!.textItems.every(row => row.rightId.part2 < row.itemId.part2)).toBeTrue()
+                expect(linearizeRootText(text).map(p => p.spans.map(s => s.text).join(''))).toEqual(['A', 'CDX'])
+                const mark = live(saved)[0]!
+                const node = saved.blocks.find(b => b.type === 'treeNode' && b.anchorId)
+                if (node?.type !== 'treeNode') throw Error('Missing text anchor')
+                expect(mark.parentId).toEqual(node.nodeId)
+                expect(node.anchorId!.value).toEqual(rootTextCharPositions(text).at(-1)!.id)
+                expect(saved.authorTable().get(node.anchorId!.value.part1)).toBe(tablet)
+                expect(node.anchorId!.value.part2).toBe(peer.part2)
+            }
+        }
+    }
+})
+
+test('an empty text record keeps its wire ID without becoming a peer insertion target', () => {
+    const zero = crdtId(0, 0)
+    for (const kind of ['empty', 'absent', 'signature', 'deleted', 'missing', 'adjacent', 'snapshot']) {
+        const doc = RmDocument.empty(relay)
+        createRootText(doc)
+        const peer = doc.resolveAuthor(tablet)
+        const rows = doc.rootTextBlock!.textItems
+        const row = (clock: number, left: number, value: string | null, author = 1) => ({
+            itemId: crdtId(author, clock), leftId: left ? crdtId(1, left) : zero, rightId: zero,
+            value, deletedLength: 0,
+        })
+        rows.push(row(100, 0, 'A'))
+        const marker: typeof rows[number] = row(101, 100, kind === 'absent' || kind === 'deleted' ? null : '')
+        if (kind === 'signature') marker.valueWire = RmDocument.parse(nativePage('\uFEFF')).rootTextBlock!.textItems[0]!.valueWire!
+        if (kind === 'deleted') marker.deletedLength = 1
+        if (kind !== 'missing') rows.push(marker)
+        if (kind === 'adjacent') rows.push(row(102, 101, null))
+        const target = kind === 'adjacent' ? 102 : 101
+        const x = row(360, target, 'X', peer)
+        if (kind === 'snapshot') rows.push(x)
+        rows.push(row(target + 1, target, 'C'), row(target + 2, target + 1, 'D'))
+        if (kind !== 'snapshot') rows.push(x)
+        const { base, local, head } = branches(doc)
+        const text = (d: RmDocument) => linearizeRootText(d.rootTextBlock!.text)[0]!.spans.map(s => s.text).join('')
+        // A deleted character still supplies an origin. A live zero-length
+        // string does not. A stored snapshot already fixes the position.
+        const expected = kind === 'deleted' || kind === 'snapshot' ? 'AXCD' : 'XACD'
+        expect(text(local), kind).toBe(expected)
+        head.appendLine(line(20), { authorUuid: relay })
+        const check = (edits: RmDocument[], wanted: string) => {
+            const { page, checkpoint } = replay(base, edits, undefined, true)
+            for (const saved of [page!, RmDocument.parse(checkpoint!)]) {
+                expect(text(saved), kind).toBe(wanted)
+                const item = saved.rootTextBlock!.textItems.find(r => r.itemId.part2 === 101)
+                expect(item?.value).toBe(kind === 'missing' ? undefined : marker.value)
+                expect(item?.valueWire).toEqual(marker.valueWire)
+            }
+        }
+        check([head], expected)
+        if (kind === 'empty' || kind === 'absent') {
+            insertText(local, null, 'Q', { authorUuid: owner })
+            check([local, head], 'QXACD')
+        }
+    }
+})
+
+test('a concurrent paragraph break keeps the peer’s ink on the same line after a checkpoint', () => {
+    const visible = (doc: RmDocument) => linearizeRootText(doc.rootTextBlock!.text)
+        .map(p => p.spans.map(s => s.text).join(''))
+    for (const prefix of ['AB', 'a😀', 'a\u0301', 'A\uFEFF']) {
+        const initial = RmDocument.empty(relay)
+        createRootText(initial)
+        insertText(initial, null, prefix, { authorUuid: relay })
+        const last = rootTextCharPositions(initial.rootTextBlock!.text).at(-1)!.id
+        const { base, local, head } = branches(initial)
+        insertText(local, last, '\n', { authorUuid: relay })
+        // The peer's pen advances its clock before it types at the same gap.
+        head.appendLine(line(20), { authorUuid: tablet })
+        const x = insertText(head, last, 'X', { authorUuid: tablet })
+        const expected = [prefix, 'X']
+        expect(visible(merge(base, local, head))).toEqual(expected)
+        expect(visible(merge(base, head, local))).toEqual(expected)
+        const group = addInkGroup(head, owner)
+        const stamp = (i: number) => crdtId(group.nodeId.part1, group.nodeId.part2 + i)
+        group.anchorId = lww(stamp(2), x)
+        group.anchorType = lww(stamp(3), 2)
+        group.anchorThreshold = lww(stamp(4), 0)
+        group.anchorOriginX = lww(stamp(5), 0)
+        head.appendLine(line(10), { authorUuid: owner, parentId: group.nodeId })
+        for (const overlay of [undefined, new TextEncoder().encode('{"shapes":[]}')]) {
+            const { page, checkpoint } = replay(base, [local, head], overlay, true)
+            const reopened = RmDocument.parse(checkpoint!)
+            const { base: next, local: pen } = branches(reopened)
+            pen.appendLine(line(50), { authorUuid: relay })
+            for (const doc of [page!, reopened, replay(next, [pen], overlay, true).page!]) {
+                expect(visible(doc)).toEqual(expected)
+                const node = doc.blocks.find(b => b.type === 'treeNode' && b.anchorId)
+                if (node?.type !== 'treeNode') throw Error('Missing text anchor')
+                expect(node.anchorId!.value).toEqual(rootTextCharPositions(doc.rootTextBlock!.text).at(-1)!.id)
+                expect(node.anchorId!.value.part2).toBe(x.part2)
+                expect(doc.authorTable().get(node.anchorId!.value.part1)).toBe(tablet)
+                expect(live(doc).find(p => p.line!.points[0]!.x === 10)!.parentId).toEqual(node.nodeId)
+            }
+        }
+    }
+})
+
+test('a one-letter append and the next pen do not resend a long native literal', () => {
+    function sizes(length: number) {
+        using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
+        using log = new ClientLog(vault)
+        using blobs = new Blobs()
+        const prepare = (prior: Uint8Array | undefined, input: Uint8Array) => {
+            const edit = new EditSet()
+            edit.put(inkKey, prior, input)
+            const seed = Buffer.from(Vault.generate_key()).toString('hex')
+            const writer = { seed, seq: 1, previous: [0, 0], now: 1, generation: 0, kind: 'edit' }
+            const signed = log.prepare(JSON.stringify(writer), edit, '')
+            const save = signed.save()
+            let bytes = save.length
+            using parts = signed.blobs()
+            for (const id of parts.ids()) {
+                const data = parts.take(id)
+                bytes += data.length
+                blobs.add(id, data)
+            }
+            return { save, bytes }
+        }
+        const receive = (packet: ReturnType<typeof prepare>) => {
+            expect(log.receive(packet.save, blobs)).toBeTrue()
+            expect(log.pending()).toEqual([])
+        }
+        const doc = RmDocument.empty(relay)
+        createRootText(doc)
+        const zero = crdtId(0, 0)
+        let seed = 5, value = ''
+        for (let i = 0; i < length; i++) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+            value += String.fromCharCode(65 + (seed >>> 27))
+        }
+        const rows = doc.rootTextBlock!.textItems
+        rows.push({ itemId: crdtId(1, 100), leftId: zero, rightId: zero, value, deletedLength: 0 })
+        const base = doc.serialize()
+        receive(prepare(undefined, base))
+        const leftId = crdtId(1, 99 + length)
+        rows.push({ itemId: crdtId(1, 100 + length), leftId, rightId: zero, value: 'B', deletedLength: 0 })
+        const peer = RmDocument.parse(base)
+        const x = crdtId(peer.resolveAuthor(tablet), 102 + length)
+        peer.rootTextBlock!.textItems.push({ itemId: x, leftId, rightId: zero, value: 'X', deletedLength: 0 })
+        const append = prepare(base, doc.serialize()), remote = prepare(base, peer.serialize())
+        receive(append)
+        receive(remote)
+        const before = log.read('', inkKey, blobs)!
+        const next = RmDocument.parse(before)
+        next.appendLine(line(20), { authorUuid: owner })
+        const pen = prepare(before, next.serialize())
+        receive(pen)
+        const saved = RmDocument.parse(log.read('', inkKey, blobs)!)
+        expect(saved.rootTextBlock!.textItems.map(r => r.value).join('')).toBe(value + 'BX')
+        return { append: append.bytes, pen: pen.bytes }
+    }
+    // Allow for variable-length clocks in the signed frames.
+    const short = sizes(64), long = sizes(32768)
+    expect(long.append).toBeLessThan(short.append + 128)
+    expect(long.pen).toBeLessThan(short.pen + 128)
 })
 
 test('concurrent root text additions retain the original clocks and implicit character history', () => {
@@ -435,6 +803,7 @@ test('two offline deletions can split the same native text at different characte
     deleteText(head, [ids[4]!])
     const check = (saved: RmDocument) => {
         const text = saved.rootTextBlock!.text
+        expect(saved.rootTextBlock!.textItems.every(row => row.rightId.part2 === 0)).toBeTrue()
         expect(linearizeRootText(text)[0]!.spans.map(s => s.text).join('')).toBe('a🖋df')
         expect(rootTextCharPositions(text).map(c => c.id)).toEqual(ids)
         expect(rootTextCharPositions(text).filter(c => c.deleted).map(c => c.id)).toEqual([ids[1]!, ids[4]!])
@@ -785,6 +1154,119 @@ function addImage(doc: RmDocument, author: string, uuid: string, register = true
         indices: [0, 1, 2, 2, 3, 0],
     }, { authorUuid: author })
 }
+
+test('concurrent drags keep ink and photos on either side of a nested group', () => {
+    for (const sorted of [false, true]) for (const photo of [false, true]) {
+        const doc = RmDocument.empty(owner)
+        const bottom = photo ? addImage(doc, owner, localImage) : doc.appendLine(line(0), { authorUuid: owner })
+        const group = addInkGroup(doc, owner)
+        doc.appendLine({ ...line(0), color: PenColor.BLUE }, { authorUuid: owner, parentId: group.nodeId })
+        const top = doc.appendLine({ ...line(0), color: PenColor.RED }, { authorUuid: owner })
+        doc.appendLine({ ...line(0), color: PenColor.GREEN }, { authorUuid: owner })
+        if (sorted) doc.normalizeLayout()
+        const { base, local, head } = branches(doc)
+        const lower = new RefResolver(doc).toRef(bottom.itemId)!
+        const upper = new RefResolver(doc).toRef(top.itemId)!
+        applyOps(local, { shapes: [] }, [bottom.type === 'sceneImageItem'
+            ? { type: 'move-image', item: lower, vertices: bottom.image!.vertices.map((v, i) => i % 4 ? v : v + 1) }
+            : { type: 'transform-ink', items: [{ ref: lower, points: line(1).points, translation: { x: 1, y: 0 } }] }],
+            { authorUuid: tablet })
+        applyOps(head, { shapes: [] }, [{ type: 'transform-ink',
+            items: [{ ref: upper, points: line(2).points, translation: { x: 2, y: 0 } }] }], { authorUuid: relay })
+        const result = replay(base, [local, head], undefined, true)
+        expect(result.pending).toEqual([])
+        for (const page of [result.page!, RmDocument.parse(result.checkpoint!)]) {
+            const marks = [...page.tree().walk()].flatMap(([, item]) =>
+                item.kind === 'line' ? [[item.color, item.points[0]!.x]]
+                : item.kind === 'image' ? [[item.filename, item.vertices[0]]] : [])
+            expect(marks).toEqual([
+                [photo ? localImage + '.png' : PenColor.BLACK, 1], [PenColor.BLUE, 0], [PenColor.RED, 2], [PenColor.GREEN, 0],
+            ])
+        }
+    }
+})
+
+test('three-way import accepts an unchanged group to the left of a moved pen', () => {
+    const doc = RmDocument.empty(owner)
+    const group = addInkGroup(doc, owner)
+    doc.appendLine(line(0), { authorUuid: owner, parentId: group.nodeId })
+    const prior = doc.appendLine(line(1), { authorUuid: owner })
+    const { base, local, head } = branches(doc)
+    const next = local.insertLineAt({ ...line(2), moveId: prior.itemId }, { authorUuid: tablet, beforeIndex: 1 })
+    expect(next.leftId).toEqual(prior.leftId)
+    expect(next.rightId).toEqual(prior.itemId)
+    local.tombstone(prior.itemId)
+    head.appendLine(line(3), { authorUuid: relay })
+
+    for (const observed of [false, true]) for (const [a, b] of [[local, head], [head, local]] as const) {
+        const bytes = resolve(base, a, b, observed)
+        expect(bytes).toBeDefined()
+        const page = RmDocument.parse(bytes!)
+        const authors = page.authorTable()
+        const marks = [...page.tree().walk()].flatMap(([id, mark]) => mark.kind === 'line'
+            ? [[authors.get(id.part1), mark.points[0]!.x, mark.moveId?.part2]] : [])
+        expect(marks).toEqual([[owner, 0, undefined], [tablet, 2, prior.itemId.part2], [relay, 3, undefined]])
+    }
+    const link = (d: RmDocument) => d.blocks.filter(b => b.type === 'sceneGroupItem').at(-1)!
+    link(head).rightId = prior.itemId
+    expect(resolve(base, local, head)).toBeUndefined()
+    // Equal membership records alone cannot establish a missing group.
+    for (const page of [doc, local, head]) {
+        link(page).rightId = crdtId(0, 0)
+        link(page).nodeId = crdtId(1, 999)
+    }
+    expect(resolve(doc.serialize(), local, head)).toBeUndefined()
+})
+
+test('moving the last pen above a group leaves the append gap for another writer', () => {
+    const a = '00000000-0000-4000-8000-000000000001'
+    const b = 'ffffffff-0000-4000-8000-000000000001'
+    for (const [writer, peer] of [[a, b], [b, a]] as const) {
+        const doc = RmDocument.empty(owner)
+        const group = addInkGroup(doc, owner)
+        doc.appendLine(line(0), { authorUuid: owner, parentId: group.nodeId })
+        const prior = doc.appendLine(line(1), { authorUuid: owner })
+        const { base, local, head } = branches(doc)
+        head.appendLine(line(4), { authorUuid: peer })
+        let ref = new RefResolver(local).toRef(prior.itemId)!
+        for (const x of [2, 3]) {
+            applyOps(local, { shapes: [] }, [{ type: 'transform-ink', items: [{ ref, points: line(x).points }] }],
+                { authorUuid: writer })
+            local.normalizeLayout()
+            const result = replay(base, [local, head], undefined, true)
+            expect(result.pending).toEqual([])
+            for (const page of [result.page!, RmDocument.parse(result.checkpoint!)]) {
+                const xs = [...page.tree().walk()].flatMap(([, mark]) => mark.kind === 'line' ? [mark.points[0]!.x] : [])
+                expect(xs).toEqual([0, x, 4])
+            }
+            const moved = live(local).find(item => item.line!.points[0]!.x === x)!
+            ref = new RefResolver(local).toRef(moved.itemId)!
+        }
+    }
+})
+
+test('an unrelated group sharing a gap cannot reorder a directly linked run', () => {
+    for (const side of ['before', 'after'] as const) {
+        const doc = RmDocument.empty(owner)
+        const lower = doc.appendLine(line(1), { authorUuid: owner })
+        const group = addInkGroup(doc, owner)
+        doc.appendLine(line(2), { authorUuid: owner, parentId: group.nodeId })
+        const upper = doc.appendLine(line(3), { authorUuid: side === 'before' ? owner : tablet })
+        const limit = side === 'before' ? upper : doc.appendLine(line(4), { authorUuid: owner })
+        const other = addInkGroup(doc, owner)
+        doc.appendLine(line(5), { authorUuid: owner, parentId: other.nodeId })
+        doc.appendLine(line(6), { authorUuid: relay }).leftId = limit.itemId
+        const ref = new RefResolver(doc).toRef((side === 'before' ? lower : upper).itemId)!
+        doc.normalizeLayout()
+        const page = RmDocument.parse(doc.serialize())
+        const order = (d: RmDocument) => [...d.tree().walk()].flatMap(([, item]) =>
+            item.kind === 'line' ? [item.points[0]!.x] : [])
+        const expected = order(page).map(x => x === (side === 'before' ? 1 : 3) ? 9 : x)
+        applyOps(page, { shapes: [] }, [{ type: 'transform-ink', items: [{ ref, points: line(9).points }] }],
+            { authorUuid: tablet })
+        expect(order(RmDocument.parse(page.serialize()))).toEqual(expected)
+    }
+})
 
 test('unassigned timestamps stay on the original strokes and photos', () => {
     const initial = RmDocument.empty(owner)

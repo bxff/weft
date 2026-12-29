@@ -93,6 +93,76 @@ test('chronological independent runs compare the mapped native UUID bytes', () =
     expect(textOf(roundtrip(copy))).toBe('CDB')
 })
 
+// These v6 rows reproduce three sets of Paper Pro 3.29 export controls.
+test('chronological text omits a run with a future origin but preserves its bytes and clocks', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const zero = crdtId(0, 0), a = crdtId(1, 100), b = crdtId(1, 101)
+    doc.rootTextBlock!.textItems.push(
+        { itemId: a, leftId: zero, rightId: b, deletedLength: 0, value: 'A' },
+        { itemId: b, leftId: a, rightId: crdtId(1, 300), deletedLength: 0, value: 'BC' },
+        { itemId: crdtId(1, 103), leftId: crdtId(1, 102), rightId: zero, deletedLength: 0, value: 'D' },
+    )
+    const bytes = doc.serialize()
+    const copy = RmDocument.parse(bytes)
+    expect(textOf(copy)).toBe('D')
+    expect(copy.serialize()).toEqual(bytes)
+    expect(rootTextCharPositions(copy.tree().rootText!).map(p => p.id)).toEqual([crdtId(1, 103)])
+    const id = insertText(copy, null, 'X', { authorUuid: TABLET })
+    expect(id.part2).toBeGreaterThan(300)
+    expect(textOf(copy)).toBe('XD')
+    expect(textOf(roundtrip(copy))).toBe('XD')
+    deleteText(copy, [id])
+    expect(textOf(roundtrip(copy))).toBe('D')
+    expect(copy.rootTextBlock!.textItems.slice(0, 3)).toEqual(doc.rootTextBlock!.textItems)
+
+    // An inversion identifies a stored snapshot, where physical order wins.
+    doc.rootTextBlock!.textItems.unshift({
+        itemId: crdtId(1, 400), leftId: zero, rightId: zero, deletedLength: 0, value: 'S',
+    })
+    expect(textOf(roundtrip(doc))).toBe('SABCD')
+})
+
+test('a same-clock predecessor from another author cannot supply a chronological character', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const zero = crdtId(0, 0), a = crdtId(1, 100), b = crdtId(1, 101)
+    const writer = doc.resolveAuthor(TABLET)
+    const foreign = doc.resolveAuthor('ffffffff-ffff-4fff-8fff-ffffffffffff')
+    doc.rootTextBlock!.textItems.push(
+        { itemId: a, leftId: zero, rightId: zero, value: 'A', deletedLength: 0 },
+        { itemId: crdtId(foreign, 100), leftId: a, rightId: zero, value: 'E', deletedLength: 0 },
+        { itemId: b, leftId: a, rightId: zero, value: 'B', deletedLength: 0 },
+        { itemId: crdtId(1, 102), leftId: b, rightId: zero, value: 'C', deletedLength: 0 },
+        { itemId: crdtId(writer, 302), leftId: a, rightId: crdtId(1, 234), value: 'X', deletedLength: 0 },
+    )
+    const bytes = doc.serialize()
+    const copy = RmDocument.parse(bytes)
+    expect(textOf(copy)).toBe('ABCX')
+    expect(() => deleteText(copy, [a])).toThrow(/would move or restyle/)
+    expect(copy.serialize()).toEqual(bytes)
+})
+
+test('a deleted row pointing forward cannot move the opening style past the suffix', () => {
+    const zero = crdtId(0, 0), a = crdtId(1, 100), b = crdtId(1, 101)
+    for (const code of [1, 3]) for (const reverse of [false, true]) {
+        const doc = RmDocument.empty(reverse ? TABLET : WEB)
+        createRootText(doc)
+        const writer = doc.resolveAuthor(reverse ? WEB : TABLET)
+        doc.rootTextBlock!.textItems.push(
+            { itemId: a, leftId: zero, rightId: b, deletedLength: 1, value: null },
+            { itemId: b, leftId: a, rightId: zero, deletedLength: 0, value: 'BC' },
+            { itemId: crdtId(writer, 300), leftId: a, rightId: crdtId(1, 109), deletedLength: 0, value: code },
+            { itemId: crdtId(writer, 301), leftId: b, rightId: zero, deletedLength: 0, value: code + 1 },
+        )
+        const copy = roundtrip(doc)
+        expect(linearizeRootText(copy.tree().rootText!)[0]!.spans).toEqual([
+            { text: 'BC', bold: !reverse && code === 1, italic: !reverse && code === 3 },
+        ])
+        expect(copy.serialize()).toEqual(doc.serialize())
+    }
+})
+
 test('snapshot detection uses all clock bits and reads missing authors as the system UUID', () => {
     const { doc } = independentRuns()
     const [a, b] = doc.rootTextBlock!.textItems
@@ -256,6 +326,166 @@ describe('inline format codes (bold/italic)', () => {
             p.spans.map((s) => ({ text: s.text, bold: s.bold, italic: s.italic })),
         )
     }
+
+    test('a terminal format pair can outlive the left clock of its closer', () => {
+        // Synthetic reduction of native range controls. The closer names
+        // another author's earlier, absent clock. It has no right neighbour.
+        const zero = crdtId(0, 0)
+        const plain = { bold: false, italic: false }
+        for (const code of [1, 3]) for (const left of [15, 16, 299, 300, 301, 302]) for (const reversed of [true, false]) {
+            // With the opposite author priority a disconnected closer sorts
+            // before its opener. Never promote it to a terminal marker.
+            const initial = RmDocument.empty(reversed ? WEB : TABLET)
+            createRootText(initial)
+            const writer = initial.resolveAuthor(reversed ? TABLET : WEB)
+            initial.rootTextBlock!.textItems.push(
+                { itemId: crdtId(1, 14), leftId: zero, rightId: zero, value: 'AB', deletedLength: 0 },
+                { itemId: crdtId(writer, 300), leftId: crdtId(1, 14), rightId: crdtId(1, 15), value: code, deletedLength: 0 },
+                { itemId: crdtId(writer, 301), leftId: crdtId(1, left), rightId: zero, value: code + 1, deletedLength: 0 },
+            )
+            const active = left === 15 || (!reversed && left < 301)
+            const marked = { bold: code === 1, italic: code === 3 }
+            const doc = roundtrip(initial)
+            const expected = active ? [{ text: 'A', ...plain }, { text: 'B', ...marked }] : [{ text: 'AB', ...plain }]
+            expect(spansOf(doc)).toEqual([expected])
+            expect(planFormatEdits(doc.rootTextBlock!.text, [plain, active ? marked : plain]))
+                .toEqual({ deleteIds: [], inserts: [] })
+            expect(doc.serialize()).toEqual(initial.serialize())
+            const id = insertText(doc, crdtId(1, 14), 'X', { authorUuid: WEB })
+            const edited = roundtrip(doc)
+            // Moving the disconnected closer behind the text materialises
+            // a snapshot. Paper Pro 3.29.1.0 uses the stored pair there,
+            // even if the original link referred to a later clock.
+            const snapshot = !reversed && left >= 301
+            expect(!!edited.rootTextBlock!.storedTextOrder).toBe(snapshot)
+            deleteText(edited, [id])
+            const after = snapshot ? [{ text: 'A', ...plain }, { text: 'B', ...marked }] : expected
+            expect(spansOf(roundtrip(edited))).toEqual([after])
+        }
+    })
+
+    test('later characters cannot supply either origin of a chronological marker', () => {
+        const zero = crdtId(0, 0), a = crdtId(1, 100), b = crdtId(1, 101), c = crdtId(1, 102)
+        for (const code of [1, 3]) for (const side of [0, 1, 2, 3]) for (const deleted of [false, true]) {
+            const doc = RmDocument.empty(WEB)
+            createRootText(doc)
+            const writer = doc.resolveAuthor(TABLET)
+            const d = crdtId(1, 410)
+            const edge = (i: number, id: typeof a) => i === side ? d : id
+            doc.rootTextBlock!.textItems.push(
+                { itemId: a, leftId: zero, rightId: zero, value: 'ABC', deletedLength: 0 },
+                { itemId: crdtId(writer, 300), leftId: edge(0, a), rightId: edge(1, b), value: code, deletedLength: 0 },
+                { itemId: crdtId(writer, 301), leftId: edge(2, b), rightId: edge(3, c), value: code + 1, deletedLength: 0 },
+                { itemId: d, leftId: c, rightId: zero, value: deleted ? null : 'D', deletedLength: +deleted },
+            )
+            const copy = roundtrip(doc)
+            expect(spansOf(copy)).toEqual([[{ text: deleted ? 'ABC' : 'ABCD', bold: false, italic: false }]])
+            expect(copy.serialize()).toEqual(doc.serialize())
+        }
+    })
+
+    test('Paper Pro joins consecutive letters before resolving an interior insertion', () => {
+        // The same X was exported on a Paper Pro running 3.29.1.0.
+        const zero = crdtId(0, 0), a = crdtId(1, 100)
+        for (const kind of ['joined', 'gap', 'author', 'bounded', 'deleted']) {
+            const doc = RmDocument.empty(WEB)
+            createRootText(doc)
+            const writer = doc.resolveAuthor(TABLET)
+            const other = doc.resolveAuthor('ffffffff-ffff-4fff-8fff-ffffffffffff')
+            const b = crdtId(kind === 'author' ? other : 1, kind === 'gap' ? 102 : 101)
+            const deleted = kind === 'deleted'
+            doc.rootTextBlock!.textItems.push(
+                { itemId: a, leftId: zero, rightId: zero, value: deleted ? null : 'A', deletedLength: +deleted },
+                { itemId: b, leftId: a, rightId: zero, value: 'B', deletedLength: 0 },
+                { itemId: crdtId(writer, 300), leftId: a, rightId: kind === 'bounded' ? b : zero, value: 'X', deletedLength: 0 },
+            )
+            const copy = roundtrip(doc)
+            const expected = kind === 'joined' ? 'ABX' : deleted ? 'XB' : 'AXB'
+            expect(textOf(copy)).toBe(expected)
+            expect(copy.serialize()).toEqual(doc.serialize())
+            const x = insertText(copy, b, 'Z', { authorUuid: WEB })
+            deleteText(copy, [x])
+            expect(textOf(roundtrip(copy))).toBe(expected)
+        }
+    })
+
+    test('deleting a prefix cannot move a concurrent insertion to the front of the word', () => {
+        const zero = crdtId(0, 0), a = crdtId(1, 100), b = crdtId(1, 101)
+        for (const split of [true, false]) for (const letter of ['X', 'B']) {
+            const doc = RmDocument.empty(WEB)
+            createRootText(doc)
+            const writer = doc.resolveAuthor(TABLET)
+            const rows = doc.rootTextBlock!.textItems
+            rows.push({ itemId: a, leftId: zero, rightId: zero, value: split ? 'A' : 'ABB', deletedLength: 0 })
+            if (split) rows.push({ itemId: b, leftId: a, rightId: zero, value: 'BB', deletedLength: 0 })
+            const inserted = crdtId(writer, 300)
+            rows.push({ itemId: inserted, leftId: a, rightId: zero, value: letter, deletedLength: 0 })
+            const copy = roundtrip(doc)
+            const bytes = copy.serialize()
+            expect(textOf(copy)).toBe('ABB' + letter)
+            expect(() => deleteText(copy, [a])).toThrow(/would move or restyle/)
+            expect(copy.serialize()).toEqual(bytes)
+            expect(textOf(copy)).toBe('ABB' + letter)
+            deleteText(copy, [inserted])
+            expect(textOf(roundtrip(copy))).toBe('ABB')
+        }
+    })
+
+    test('splitting a run never extends an empty formatting range over the suffix', () => {
+        const zero = crdtId(0, 0), a = crdtId(1, 100), b = crdtId(1, 101)
+        for (const code of [1, 3]) for (const low of [true, false]) for (const split of [false, true]) {
+            const doc = RmDocument.empty(low ? WEB : TABLET)
+            createRootText(doc)
+            const writer = doc.resolveAuthor(low ? TABLET : WEB)
+            doc.rootTextBlock!.textItems.push(
+                { itemId: a, leftId: zero, rightId: zero, value: split ? 'A' : 'ABC', deletedLength: 0 },
+                ...(split ? [{ itemId: b, leftId: a, rightId: zero, value: 'BC', deletedLength: 0 }] : []),
+                { itemId: crdtId(writer, 300), leftId: a, rightId: crdtId(1, 109), value: code, deletedLength: 0 },
+                { itemId: crdtId(writer, 301), leftId: b, rightId: zero, value: code + 1, deletedLength: 0 },
+            )
+            const copy = roundtrip(doc)
+            const plain = { bold: false, italic: false }
+            expect(spansOf(copy)).toEqual([[{ text: 'ABC', ...plain }]])
+            deleteText(copy, [a])
+            const reopened = roundtrip(copy)
+            expect(spansOf(reopened)).toEqual([[{ text: 'BC', ...plain }]])
+            const rows = reopened.rootTextBlock!.textItems
+            expect(rows.slice(-2).map(r => r.deletedLength)).toEqual(low ? [1, 1] : [0, 0])
+            expect(rows.slice(-2).map(r => [r.itemId, r.leftId, r.rightId]))
+                .toEqual(doc.rootTextBlock!.textItems.slice(-2).map(r => [r.itemId, r.leftId, r.rightId]))
+            expect(planFormatEdits(reopened.rootTextBlock!.text, [plain, plain])).toEqual({ deleteIds: [], inserts: [] })
+        }
+    })
+
+    test('Paper Pro keeps the style between paired markers in a stored text snapshot', () => {
+        // The same A, open, B, close, C order was exported on Paper Pro
+        // with missing neighbours. Display order supplies the links.
+        const zero = crdtId(0, 0)
+        const a = crdtId(1, 100), b = crdtId(1, 101), c = crdtId(1, 102)
+        for (const code of [1, 3]) for (const gap of [109, 500]) for (const side of [0, 1, 2, 3]) {
+            const doc = RmDocument.empty(TABLET)
+            createRootText(doc)
+            const writer = doc.resolveAuthor(WEB)
+            const edge = (i: number, boundary: typeof a) => i === side ? crdtId(1, gap) : boundary
+            const row = (itemId: typeof a, leftId: typeof a, rightId: typeof a, value: string | number) =>
+                ({ itemId, leftId, rightId, value, deletedLength: 0 })
+            doc.rootTextBlock!.textItems.push(
+                row(a, zero, b, 'A'),
+                row(crdtId(writer, 300), edge(0, a), edge(1, b), code),
+                row(b, a, c, 'B'),
+                row(crdtId(writer, 301), edge(2, b), edge(3, c), code + 1),
+                row(c, b, zero, 'C'),
+            )
+            const copy = roundtrip(doc)
+            const plain = { bold: false, italic: false }
+            const target = [plain, { bold: code === 1, italic: code === 3 }, plain]
+            const expected = Array.from('ABC', (text, i) => ({ text, ...target[i] }))
+            expect(copy.rootTextBlock!.storedTextOrder).toBe(true)
+            expect(spansOf(copy)).toEqual([expected])
+            expect(planFormatEdits(copy.rootTextBlock!.text, target)).toEqual({ deleteIds: [], inserts: [] })
+            expect(copy.serialize()).toEqual(doc.serialize())
+        }
+    })
 
     function applyPlan(doc: RmDocument, target: { bold: boolean; italic: boolean }[]) {
         const plan = planFormatEdits(doc.tree().rootText!, target)!

@@ -1,5 +1,6 @@
 import { Rectangle2d, ShapeUtil, SVGContainer, T, type TLBaseShape, type TLPageId, type TLShapeId } from 'tldraw'
 import type { GlyphRange, Rectangle } from '@weft/rm-format'
+import { paperProHighlights } from './ink-ownership'
 import { RM_SCALE } from '@weft/rm-ink'
 import { viewerGlyphColor } from '@weft/rm-ink/paper-pro'
 
@@ -76,6 +77,7 @@ export class PdfHighlightShapeUtil extends ShapeUtil<PdfHighlightShape> {
     }
 
     override component(shape: PdfHighlightShape) {
+        if (paperProHighlights(this.editor).get()) return <></>
         return <SVGContainer className="weft-highlighter" style={{ pointerEvents: 'none' }}>
             {this.toSvg(shape)}
         </SVGContainer>

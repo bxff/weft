@@ -68,11 +68,25 @@ The comparison renders the 14 pages with the [ink renderer](https://github.com/b
 
 The benchmark also reads and writes all 105 `.rm` files from librm_lines and verifies that every byte survives. Of those, 57 contain visible ink we can test on a blank sheet. We compare both the reference renderer and the browser worker’s renderer with two matching captures of each region. Pages with text, images or no visible strokes are outside this ink test.
 
-We also [generate strokes](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#fuzzing-and-stroke-endpoints) that are hard to draw by hand. For example, a pen can turn exactly 180° or stop half a pixel from a tile boundary. We captured 27 pages of these tests twice on a Paper Pro. The benchmark checks both weft renderers against the saved pixels. The worker shares the reference code for highlighters and shaders, so the tablet supplies the independent check for those tools.
+We also [generate strokes](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#fuzzing-and-stroke-endpoints) that are hard to draw by hand. For example, a pen can turn exactly 180° or stop half a pixel from a tile boundary. We captured 31 pages twice on a Paper Pro. Four of them isolate problems we found by generating short strokes, including a missing corner where a highlighter stroke closed. The benchmark checks both weft renderers against the saved pixels. The worker shares the reference code for highlighters and shaders, so the tablet supplies the independent check for those tools.
 
 At 2×, a marker crossed a tile boundary and the browser drew a black pixel where the software renderer left white. A test at 1× missed it. `bun run bench:ink:gpu` checks that marker and compares six zoom levels on each generated page in Chromium. These extra views compare two browser renderers. The tablet measurements above stay at their original zoom.
 
 To regenerate all three renders, follow the [build instructions](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#rebuild-the-other-renders) and run `bun run bench:ink --rebuild /path/to/librm_lines.dylib`. If you have a Paper Pro, you can also [check your own captures](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#check-your-own-tablet-captures) against the published references.
+
+## Handwriting that follows text
+
+A stroke beside a word can move when you edit the text above it. The page stores the pen samples relative to an anchor, such as a character or the end of the text. If a word wraps onto another line, weft has to find the new position of the anchor before drawing the stroke.
+
+We test this by editing two copies of a page. For example, we paste a word into one copy and type it a character at a time into the other, then save and reopen the second copy. The letters may have different IDs, but the lines should break in the same places and the ink should land on the same pixels.
+
+```sh
+bun run bench:ink:explore --text --seed 7 --runs 128
+```
+
+Run this from the repository root after installing the dependencies above. The fuzzer generates 128 sequences of edits. After each edit it checks the text layout and compares the ink drawn by weft’s reference renderer and browser worker. If a check fails, it removes edits and characters to isolate the problem. The [benchmark instructions](https://github.com/bxff/weft/tree/main/apps/web/bench/ink-parity#fuzz-typed-text-and-anchored-ink) explain how to replay a failure and how to try six independent edits in all 720 orders.
+
+The editor and the code that positions handwriting use the same line breaker. That once hid a bug. After erasing one line of text, the pencil stroke moved up two lines and still lined up with the text. We now check that removing the first line of a paragraph leaves the same line breaks and widths in the rest of the paragraph.
 
 ## How we made the comparison
 

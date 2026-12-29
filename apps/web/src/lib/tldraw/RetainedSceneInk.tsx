@@ -1,4 +1,3 @@
-import { Pen } from '@weft/rm-format'
 import type { NativeStroke } from '@weft/rm-ink/paper-pro'
 import { useLayoutEffect, useRef } from 'react'
 import { react, useEditor } from 'tldraw'
@@ -6,19 +5,7 @@ import type { StudioController } from './controller'
 import { inkPlacement, viewportCamera } from './ink-camera-placement'
 import { paperProOpeningReservation, paperProPaint } from './ink-ownership'
 import { meshSurface } from './scene-mesh'
-
-const retainedPens = new Set([
-    Pen.PENCIL_2,
-    Pen.MARKER_2,
-    Pen.BALLPOINT_2,
-    Pen.FINELINER_2,
-    Pen.FINELINER_1,
-    Pen.CALLIGRAPHY,
-    Pen.MECHANICAL_PENCIL_2,
-    Pen.PAINTBRUSH_2,
-    Pen.HIGHLIGHTER_2,
-    Pen.SHADER,
-])
+import { canRetainStroke } from './retained-pens'
 
 export function RetainedSceneInk({
     controller,
@@ -91,10 +78,10 @@ export function RetainedSceneInk({
             onFallback()
         }
 
-        function prepare(scale: number) {
+        function prepare(view: ReturnType<typeof viewportCamera>) {
             mesh ??= meshSurface(surface)
             if (loaded !== strokes) {
-                mesh.load(strokes, scale)
+                mesh.load(strokes, view.scale, view.landscape)
                 loaded = strokes
             }
             return mesh
@@ -113,7 +100,7 @@ export function RetainedSceneInk({
                 return
             }
             try {
-                prepare(view.scale)
+                prepare(view)
                 const gl = surface.getContext('webgl2')
                 if (!gl || gl.isContextLost() || gl.getError() !== gl.NO_ERROR) {
                     throw Error('Unable to prepare ink geometry')
@@ -135,7 +122,7 @@ export function RetainedSceneInk({
             if (loaded === strokes && previous === camera) return
             const resized = surface.width !== view.width || surface.height !== view.height
             try {
-                const currentMesh = prepare(view.scale)
+                const currentMesh = prepare(view)
                 if (resized) {
                     surface.width = view.width
                     surface.height = view.height
@@ -168,7 +155,7 @@ export function RetainedSceneInk({
             if (!active || fallingBack) return
             const scene = blank.current || controller.hasBlankInkPage() ? controller.paperProInkScene() : undefined
             const next = scene?.strokes ?? []
-            if (scene?.foreground || next.some(({ line }) => line.grainOrigin || !retainedPens.has(line.tool))) {
+            if (scene?.foreground || !next.every(canRetainStroke)) {
                 fallback()
                 return
             }

@@ -105,7 +105,7 @@ for (const { name, input, hash, path } of generatedCases()) {
     strictEqual(changed, 0, name + ": " + backend + " differs from Paper Pro by " + changed + " pixels");
   }
 }
-console.log("Paper Pro: 18 seeded pages and 9 endpoint grids matched (reference + worker)");
+console.log("Paper Pro: 18 seeded pages, 9 endpoint grids and 4 regression pages matched (reference + worker)");
 const suite = new Map(capturesByFile.map(row => [row.file, row]));
 strictEqual(suite.size, 57);
 let mismatched = 0;
@@ -164,7 +164,7 @@ let mismatch = 0;
 let failed = false;
 for (const { input, bounds, sample, homeCrop, differences } of cases) {
   const page = RmDocument.parse(await Bun.file(join(root, "inputs", input + ".rm")).bytes());
-  const strokes = Array.from(visibleLines(page.tree().root), line => ({ line }));
+  const strokes = Array.from(visibleLines(page.tree("display").root), line => ({ line }));
   // These fixtures are flat pages with palette colours, no text or custom colours.
   const rgba = rasterizePaperProInk(strokes, camera);
   const tablet = await loadRGB(join(root, "../../static/ink/pages", sample + "-paper-pro.png"));

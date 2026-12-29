@@ -3,7 +3,10 @@
  * ink and apply as LocalOps. Journal refreshes use mergeRemoteChanges.
  */
 
-import { placeNativeLine, readViewerInkArgb, paperProMaskColor, supportsPaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
+import { needsTextPaint, sheetScaleOverText } from './ink-over-text'
+import type { DeviceTextShape } from './DeviceTextShapeUtil'
+import type { InkHighlight } from './pdf-ink'
+import { isSavedEditTool, walkPagePaint, placeNativeLine, readViewerInkArgb, paperProMaskColor, supportsPaperProStroke, type NativeStroke } from '@weft/rm-ink/paper-pro'
 
 import {
     AssetRecordType,
@@ -15,6 +18,7 @@ import {
     Mat,
     T,
     getIndexBelow,
+    getHashForObject,
     getIndicesBetween,
     isPageId,
     type IndexKey,
@@ -33,6 +37,7 @@ import {
 } from 'tldraw'
 import {
     OfflineSession,
+    canTranslateInk,
     hasLayer,
     itemRefKey,
     layerIdToRef,
@@ -48,6 +53,7 @@ import {
 } from '@weft/sync-engine'
 import {
     decodeRmPointData,
+    encodeRmPointData,
     readRmPointData,
     penToBrush,
     penColorName,
@@ -66,11 +72,14 @@ import {
     RootTextWireConflict,
     rootTextCharPositions,
     paragraphStyleShadows,
+    encodeStyleExtra,
     END_MARKER,
+    ROOT_ID,
     Pen,
     PenColor,
     type Line,
     type SceneLineItemBlock,
+    type RmDocument,
     type CrdtId,
     type GlyphRange,
     type SceneItem,
@@ -82,7 +91,6 @@ import {
     paragraphsToRichText,
     richTextToLines,
     styleForNodeKind,
-    isNativeIndentedPlain,
     listDepthForParagraph,
     type RichLine,
 } from './device-text-richtext'
@@ -90,12 +98,14 @@ import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-p
 import { ImageLoads, imageDataUrl } from './image-load'
 import {
     nativeTextFontSpecs,
+    lineBox,
     canvasMeasure,
     layoutText,
     metricsFor,
     DEVICE_TEXT_LEFT_MARGIN_INK,
 } from './text-metrics'
-import { computeAnchorOffsets } from './text-anchor-layout'
+import { rowProvider } from './native-row-provider'
+import { computeAnchorOffsets, displayParagraphs } from './text-anchor-layout'
 import { PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT, LEGACY_NOTEBOOK_HEIGHT, LEGACY_NOTEBOOK_WIDTH,
     PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
 import { drawableRect, pdfHighlightRecord, type PdfHighlightShape } from './PdfHighlightShapeUtil'
@@ -105,9 +115,20 @@ import { canvasGroups, displayStack, validIndex } from './canvas-order'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments, react } from 'tldraw'
-import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
+import { bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
 type InitialInk = [CrdtId, SceneItem][]
+
+// Resolve repeated visibility records before applying an ancestor's mask.
+// Most pages contain no hidden groups and need no extra tree.
+function hiddenGroups(doc: RmDocument) {
+    const candidates: CrdtId[] = []
+    for (const block of doc.blocks) {
+        if (block.type === 'treeNode' && !block.visible.value) candidates.push(block.nodeId)
+    }
+    const tree = candidates.length ? doc.tree() : undefined
+    return new Set(candidates.filter(id => tree?.get(id)?.visible?.value === false).map(crdtIdKey))
+}
 
 // A frame callback runs before paint. Start the next store transaction
 // after paint, with a deadline for throttled or hidden tabs.
@@ -130,12 +151,91 @@ const EMPTY_PHOTO_SRC = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABC
 type AnchorOffset = { dx: number; dy: number }
 const NO_ANCHOR: AnchorOffset = { dx: 0, dy: 0 }
 
+type InkBinding = AnchorOffset & { x?: number; y?: number; path?: string | undefined }
+
 function shapeAnchor(shape: TLShape): AnchorOffset {
     const { weftAnchorX, weftAnchorY } = shape.meta
     return {
         dx: typeof weftAnchorX === 'number' ? weftAnchorX : 0,
         dy: typeof weftAnchorY === 'number' ? weftAnchorY : 0,
     }
+}
+
+// A draw segment stores float16 deltas. Carry the uncompressed positions
+// only while a selection is on the clipboard, in page space so the paste
+// doesn't depend on the original notebook's text or author table.
+function plainStroke(shape: TLShape): shape is TLDrawShape {
+    return shape.type === 'draw' && shape.rotation === 0 &&
+        shape.props.scaleX === 1 && shape.props.scaleY === 1 && shape.props.scale === 1 &&
+        shape.props.segments.length === 1 && shape.props.segments[0]!.type === 'free'
+}
+
+function isTranslation(xf: Mat) {
+    return xf.a === 1 && xf.d === 1 && xf.b === 0 && xf.c === 0
+}
+
+// Only v1 stores angle and pressure as floats. Their conversion to display
+// units needs more precision than rmPointData's Float32 fields. Speed and
+// width scale by four, so the existing fields retain those values exactly.
+type V1Copy = { min: 0 | 1; directionPressure: number[] }
+
+function v1Sources(doc: RmDocument) {
+    // A save can reparse the page without changing an existing shape.
+    const sources = new Map<string, 0 | 1>()
+    const resolver = new RefResolver(doc)
+    for (const block of doc.blocks) {
+        if (block.type !== 'sceneLineItem' || !block.line || block.deletedLength || block.version.current !== 1) continue
+        const { min } = block.version
+        const ref = resolver.toRef(block.itemId)
+        if (ref && (min === 0 || min === 1) && canTranslateInk(block)) sources.set(itemRefKey(ref), min)
+    }
+    return sources
+}
+
+// A partial stroke starts partway through the brush texture. Bind that
+// distance to the exact geometry, keeping older zero-offset copies valid.
+function positionCheck(shape: TLDrawShape, x: number, y: number, xy: number[], startingLength: number, v1?: V1Copy) {
+    const fields = [shape.props.segments[0]!.path, x, y, xy]
+    if (startingLength) fields.push(startingLength)
+    if (v1) fields.push(v1.min, v1.directionPressure, String(shape.meta.rmPointData))
+    return getHashForObject(fields)
+}
+
+function copyPositions(shape: TLDrawShape, xf: Mat, line: Line, binding: InkBinding, min: 0 | 1 | undefined) {
+    if (!isTranslation(xf) || binding.x === undefined || binding.y === undefined ||
+        binding.path !== shape.props.segments[0]!.path) return
+    if (min !== undefined && shape.meta.rmPointData !== encodeRmPointData(line.points)) return
+    const { dx, dy } = shapeAnchor(shape)
+    const tx = (xf.e - binding.x) / RM_SCALE
+    const ty = (xf.f - binding.y) / RM_SCALE
+    const xy = line.points.flatMap(p => [Math.fround(p.x + tx) + dx, Math.fround(p.y + ty) + dy])
+    // Detect stale samples if another editor changes the selection. The
+    // segment is already in props, so don't send its full path twice.
+    const v1 = min !== undefined ? { min, directionPressure: line.points.flatMap(p => [p.direction, p.pressure]) } : undefined
+    const check = positionCheck(shape, xf.e, xf.f, xy, line.startingLength, v1)
+    return { x: xf.e, y: xf.f, xy, startingLength: line.startingLength, ...(v1 && { v1 }), check }
+}
+
+function readPositions(shape: TLDrawShape, count: number) {
+    const data = shape.meta.weftPositions
+    if (!data || typeof data !== 'object' || Array.isArray(data) ||
+        typeof data.x !== 'number' || typeof data.y !== 'number' ||
+        !Number.isFinite(data.x) || !Number.isFinite(data.y) || !Array.isArray(data.xy) ||
+        data.xy.length !== 2 * count || !data.xy.every(v => typeof v === 'number' && Number.isFinite(Math.fround(v)))) return
+    const startingLength = data.startingLength === undefined ? 0 : data.startingLength
+    const xy = data.xy as number[]
+    let v1: V1Copy | undefined
+    if (data.v1 !== undefined) {
+        const record = data.v1
+        if (!record || typeof record !== 'object' || Array.isArray(record) ||
+            (record.min !== 0 && record.min !== 1) || !Array.isArray(record.directionPressure) ||
+            record.directionPressure.length !== 2 * count ||
+            !record.directionPressure.every(v => typeof v === 'number' && Number.isFinite(Math.fround(v)))) return
+        v1 = { min: record.min, directionPressure: record.directionPressure as number[] }
+    }
+    if (typeof startingLength !== 'number' || !Number.isFinite(Math.fround(startingLength)) ||
+        data.check !== positionCheck(shape, data.x, data.y, xy, startingLength, v1)) return
+    return { x: data.x, y: data.y, xy, startingLength, ...(v1 && { v1 }) }
 }
 
 // One gesture can update content, opacity and paint order together. Retain
@@ -195,6 +295,7 @@ function plainParagraph(line: RichLine) {
 }
 
 export interface NotebookPage {
+    returned?: boolean
     tools?: {
         saved?: Pick<TLInstance, 'stylesForNextShape' | 'opacityForNextShape' | 'isToolLocked'> & { tool: string }
     } | undefined
@@ -202,6 +303,7 @@ export interface NotebookPage {
     templates?: {
         current: string
         readOnly?: boolean
+        published?: boolean
         load(): Promise<Uint8Array | undefined>
         pick(name: string): void
         changed?: (name: string) => void
@@ -255,12 +357,12 @@ export interface PageGeometry {
     templateSize?: [number, number]
 }
 
-function sameNativeLine(a: Line, b: Line): boolean {
+function sameNativeLine(a: Line, b: Line, dx = 0, dy = 0): boolean {
     return a.tool === b.tool && a.color === b.color && a.thicknessScale === b.thicknessScale &&
         a.points.length === b.points.length && a.points.every((point, i) => {
             const other = b.points[i]!
-            return Math.fround(point.x) === Math.fround(other.x) &&
-                Math.fround(point.y) === Math.fround(other.y) &&
+            return Math.fround(point.x + dx) === Math.fround(other.x) &&
+                Math.fround(point.y + dy) === Math.fround(other.y) &&
                 point.width === other.width && point.pressure === other.pressure &&
                 point.speed === other.speed && point.direction === other.direction
         })
@@ -291,7 +393,11 @@ export class StudioController {
     private readonly orderedInk = new Set<TLShapeId>()
     private browserOrderNeedsRefresh = false
     private detachedErasePending = false
-    private erased = new Map<TLShapeId, { placement: NativePlacement; interrupted?: Gesture | undefined }>()
+    private erased = new Map<TLShapeId, {
+        placement: NativePlacement
+        interrupted?: Gesture | undefined
+        binding?: InkBinding | undefined
+    }>()
     private issuedShapeVersions = new Map<string, number>()
     /** Shapes this session flushed into the overlay. The reconcile delete rule
      *  removes a shape absent from the overlay only if it ever round-tripped
@@ -299,7 +405,7 @@ export class StudioController {
     private projectedShapeIds = new Set<string>()
     /** Anchor offset (ink units) each rendered ink shape was placed with —
      *  renderInkItems shifts the shape by the DELTA when the text reflows. */
-    private inkShapeOff = new Map<string, { dx: number; dy: number }>()
+    private inkShapeOff = new Map<string, InkBinding>()
     private disposed = false
     private flushing: Promise<void> | null = null
     private sceneRebuildPending = false
@@ -379,6 +485,7 @@ export class StudioController {
         // Pasted HTML can carry link marks or remote resources.
         if (notebook.sharedEditor) editor.registerExternalContentHandler('text', ({ text, point }) =>
             defaultHandleExternalTextContent(editor, { text, ...point && { point } }))
+        if (rowProvider.prepare) await rowProvider.prepare()
         const drawFont = this.ensureFont()
         this.registerImageDrop()
         // Select All bypasses the SDK visibility callback. Keep canvas
@@ -726,7 +833,7 @@ export class StudioController {
                 const text = this.session.visibleText
                 let bottom = -Infinity
                 if (text) {
-                    const paragraphs = linearizeRootText(text)
+                    const paragraphs = displayParagraphs(text)
                     const layout = layoutText(paragraphs, text.width, canvasMeasure())
                     bottom = text.posY + layout.bottomInk
                 }
@@ -781,12 +888,12 @@ export class StudioController {
     private async stageInitialInk(): Promise<InitialInk | undefined> {
         const doc = this.session.document
         if (this.editor.getCurrentPageShapeIds().size || this.session.currentOverlay.shapes.some(s => s.kind === 'group') ||
-            doc.layers().some(layer => !layer.visible)) return
+            hiddenGroups(doc).size) return
         const view = this.session.viewKey
         const current = () => !this.disposed && this.opts.notebook.current() && this.session.viewKey === view
         await yieldForPaint()
         if (!current()) return
-        const rows = [...doc.tree().walk()].filter(([, item]) => paintItem(item))
+        const rows = [...doc.tree('display').walk()].filter(([, item]) => paintItem(item))
         // Preserve the existing all-or-nothing capacity and identity rules.
         if (rows.length < 1024 || rows.length >= this.editor.options.maxShapesPerPage ||
             rows.some(([, item]) => item.kind !== 'line') || new RefResolver(doc).ambiguousAuthors ||
@@ -816,7 +923,7 @@ export class StudioController {
     private async settleDeviceFonts(): Promise<void> {
         const text = this.session?.visibleText
         if (!text || typeof document === 'undefined' || !document.fonts) return
-        const specs = [...nativeTextFontSpecs(linearizeRootText(text))]
+        const specs = [...nativeTextFontSpecs(displayParagraphs(text))]
             .filter(spec => !this.settlingDeviceFonts.has(spec) && !document.fonts.check(spec))
         if (!specs.length) return
         for (const spec of specs) this.settlingDeviceFonts.add(spec)
@@ -1108,7 +1215,7 @@ export class StudioController {
             }
         }
         const ordered: TLShapeId[] = []
-        for (const [id, item] of prepared ?? doc.tree().walk()) {
+        for (const [id, item] of prepared ?? doc.tree('display').walk()) {
             if (!paintItem(item)) continue
             const ref = refs.toRef(id)
             const owner = ref && owners.get(itemRefKey(ref))
@@ -1171,19 +1278,23 @@ export class StudioController {
 
     readonly initialCameraReady = atom('Notebook camera restored', false)
     onPaperProInkImported?: () => void
-    private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; anchor: AnchorOffset; line: Line } }>()
+    private readonly dragSources = new WeakMap<Line, Line>()
+    private readonly nativePlacements = new WeakMap<Line, { dx: number; dy: number; anchor: AnchorOffset; line: Line }>()
     private paintColors?: {
         document: OfflineSession['document']
         values: Map<string, number | undefined>
         opaqueImages: Set<string>
+        erasers?: { resolver: RefResolver; root: ReturnType<RmDocument['tree']>['root'] }
     }
 
     private nativeColors(document: OfflineSession['document']) {
         if (this.paintColors?.document !== document) {
             const values = new Map<string, number | undefined>()
             const opaqueImages = new Set<string>()
+            let hasEraser = false
             const resolver = new RefResolver(document)
             for (const b of document.blocks) {
+                if (b.type === 'sceneLineItem' && b.line && isSavedEditTool(b.line.tool) && !b.deletedLength) hasEraser = true
                 if (b.type === 'sceneImageItem' && b.image) {
                     // Undo cannot recover unknown inner fields from a tombstone.
                     // Some older photos also have two unbound stamps. A new
@@ -1195,19 +1306,67 @@ export class StudioController {
                 const ref = resolver.toRef(b.itemId)
                 if (ref) values.set(itemRefKey(ref), readViewerInkArgb(b.extraValueData, b.type === 'sceneGlyphItem' ? 10 : 8))
             }
-            this.paintColors = { document, values, opaqueImages }
+            const erasers = hasEraser ? { resolver, root: document.tree('display').root } : undefined
+            this.paintColors = { document, values, opaqueImages, erasers }
         }
         return this.paintColors.values
+    }
+
+    returnedPageText() {
+        // A live TipTap draft can wrap differently from the saved text.
+        if (!this.opts.notebook.returned || this.editor.getEditingShapeId() === 'shape:device-text' ||
+            this.textCommands.length || this.deviceTextConflict?.editable) return
+        return this.session.visibleText
     }
 
     hasBlankInkPage(): boolean {
         return this.opts.notebook.journal.source?.fileIndex == null
     }
 
+    // Keep the SDK origin of a settled stroke separate from its native anchor.
+    // Preserve page coordinates if the user later ungroups the stroke.
+    private inkBinding(shape: TLShape, offset = shapeAnchor(shape)): InkBinding {
+        if (shape.type !== 'draw') return offset
+        const { x, y } = isPageId(shape.parentId) ? shape
+            : this.editor.getShapePageTransform(shape).applyToPoint({ x: 0, y: 0 })
+        // A reference to the original immutable path is enough to detect
+        // shape edits between native projection and clipboard preparation.
+        return { dx: offset.dx, dy: offset.dy, x, y, path: plainStroke(shape) ? shape.props.segments[0]!.path : undefined }
+    }
+
+    withInkPositions(content: TLContent): TLContent {
+        if (!content.shapes.some(plainStroke)) return content
+        const keys = new Map<TLShapeId, string>()
+        for (const [key, id] of this.inkShapes) keys.set(id, key)
+        const sources = v1Sources(this.session.document)
+        const shapes = content.shapes.map(shape => {
+            const key = keys.get(shape.id)
+            if (!key || !plainStroke(shape)) return shape
+            const line = this.inkLineSources.get(key)
+            const binding = this.inkShapeOff.get(key)
+            const positions = line && binding && copyPositions(shape, this.editor.getShapePageTransform(shape), line, binding, sources.get(key))
+            return positions ? { ...shape, meta: { ...shape.meta, weftPositions: positions } } : shape
+        })
+        return { ...content, shapes }
+    }
+
+    // Undo can restore a line without a transform. Capture every submitted
+    // placement before awaiting the journal, including those restores.
+    private submittedInk(...batches: ReadonlyMap<TLShapeId, unknown>[]) {
+        const origins = new Map<TLShapeId, InkBinding>()
+        for (const batch of batches) for (const id of batch.keys()) {
+            if (origins.has(id)) continue
+            const shape = this.editor.getShape(id)
+            if (shape?.type === 'draw') origins.set(id, this.inkBinding(shape))
+        }
+        return origins
+    }
+
     /** Original native records for an ordered ink layer beneath ordinary shapes. */
-    paperProInkScene(withTextPaint = false): {
+    paperProInkScene(withTextPaint = false, withPaper = false): {
         strokes: PaintStroke[]
-        foreground?: { rgb: number; zIndex: number }
+        highlights?: InkHighlight[]
+        foreground?: { rgb?: number; zIndex: number; minScale?: number }
         textZIndex?: number
     } | undefined {
         if (!this.session || this.disposed) return
@@ -1215,8 +1374,12 @@ export class StudioController {
         const document = this.session.document
         const colors = this.nativeColors(document)
         const strokes: PaintStroke[] = []
+        const erasers = this.paintColors?.erasers
+        const byKey = (erasers || withPaper) && new Map<string, PaintStroke>()
+        const glyphs = withPaper ? new Map<string, PdfHighlightShape>() : undefined
+        const highlights = withPaper ? [] as InkHighlight[] : undefined
         let aboveInk = false
-        let textBelow = false
+        let textBelow: DeviceTextShape | undefined
         let firstInk: TLShapeId | undefined
         for (const shape of this.editor.getCurrentPageShapesSorted()) {
             if (!shape.opacity || this.isLayerHidden(shape.id)) continue
@@ -1224,67 +1387,125 @@ export class StudioController {
             const line = key && this.inkLineSources.get(key)
             if (!line) {
                 if (shape.meta.rmBrush) return
-                // Blank paragraph and heading records carry native ink anchors even
-                // when the column has no glyphs, list markers or other paint.
-                if (shape.type === 'device-text' &&
-                    shape.props.richText.content.every(node => {
-                        if (!node || typeof node !== 'object' || !('type' in node)) return false
-                        if (node.type !== 'paragraph' && node.type !== 'heading') return false
-                        return !('content' in node) || (Array.isArray(node.content) && !node.content.length)
-                    })) continue
-                if (shape.type === 'device-text' && !firstInk) {
-                    textBelow = true
+                if (glyphs && shape.type === 'pdf-highlight') {
+                    if (!key || aboveInk || !isPageId(shape.parentId) || shape.rotation || shape.opacity !== 1 ||
+                        !shape.isLocked || shape.meta.weftReadOnlyNative !== true) return
+                    glyphs.set(key, shape)
+                    firstInk ??= shape.id
                     continue
                 }
-                if (textBelow) return
+                // Blank paragraph and heading records carry native ink anchors even
+                // when the column has no glyphs, list markers or other paint.
+                if (shape.type === 'device-text' && !needsTextPaint(shape.props.richText)) continue
+                if (shape.type === 'device-text' && !firstInk) {
+                    if (withPaper && aboveInk) return
+                    textBelow = shape
+                    continue
+                }
+                if (textBelow && !withTextPaint) return
                 aboveInk = true
                 continue
             }
             if (aboveInk || shape.type !== 'draw' || !isPageId(shape.parentId) || shape.opacity !== 1 ||
                 shape.rotation || shape.props.scaleX !== 1 || shape.props.scaleY !== 1 || shape.props.scale !== 1) return
             const argb = colors.get(key)
-            if (!supportsPaperProInk(line.tool, line.color, argb)) return
+            if (!supportsPaperProStroke(line, argb)) return
             firstInk ??= shape.id
-            let origin = this.nativePaintBounds.get(line)
-            if (!origin) {
-                origin = { x: Infinity, y: Infinity }
-                for (const p of line.points) {
-                    origin.x = Math.min(origin.x, p.x)
-                    origin.y = Math.min(origin.y, p.y)
-                }
-                this.nativePaintBounds.set(line, origin)
-            }
-            const { x, y } = origin
-            const dx = (shape.x - x * RM_SCALE) / RM_SCALE
-            const dy = (shape.y - y * RM_SCALE) / RM_SCALE
-            let placed = line
+            const origin = this.inkShapeOff.get(key)
+            if (origin?.x === undefined || origin.y === undefined) return
+            // Scaling the absolute position back into ink units can move a
+            // sample across a pixel boundary, even after a text-only edit.
             const anchor = shapeAnchor(shape)
-            if (dx || dy || anchor.dx || anchor.dy) {
-                if (origin.placement?.dx !== dx || origin.placement.dy !== dy ||
-                    origin.placement.anchor.dx !== anchor.dx || origin.placement.anchor.dy !== anchor.dy) {
-                    origin.placement = { dx, dy, anchor, line: placeNativeLine(line, dx, dy, anchor) }
+            const dx = (shape.x - origin.x) / RM_SCALE
+            const dy = (shape.y - origin.y) / RM_SCALE
+            let placement = this.nativePlacements.get(line)
+            let placed = line
+            if (placement || dx || dy || anchor.dx || anchor.dy) {
+                if (placement?.dx !== dx || placement.dy !== dy ||
+                    placement.anchor.dx !== anchor.dx || placement.anchor.dy !== anchor.dy) {
+                    // The journal narrows translated samples before adding the
+                    // text offset. Preview that same drawing while it saves.
+                    const moved = dx || dy ? { ...line, points: line.points.map(p => ({
+                        ...p, x: Math.fround(p.x + dx), y: Math.fround(p.y + dy),
+                    })) } : line
+                    placement = { dx, dy, anchor, line: placeNativeLine(moved, anchor.dx, anchor.dy) }
+                    this.nativePlacements.set(line, placement)
                 }
-                placed = origin.placement.line
+                placed = placement.line
             }
-            strokes.push({ line: placed, argb, source: line })
+            const stroke = { line: placed, argb, source: this.dragSources.get(line) ?? line }
+            if (byKey) byKey.set(key, stroke)
+            else strokes.push(stroke)
+        }
+        if (byKey) {
+            // Saved erasers and edit overlays have no editable SDK shape. Interleave them with
+            // the live placements before the worker applies its viewport.
+            const offsets = this.anchorOffsetByItem()
+            const resolver = erasers?.resolver ?? new RefResolver(document)
+            let unsupported = false
+            walkPagePaint(erasers?.root ?? document.tree('display').root, (_, id, item, snapshot) => {
+                const ref = resolver.toRef(id)
+                if (item.kind === 'glyphRange' && ref && glyphs && highlights) {
+                    const key = itemRefKey(ref)
+                    const shape = glyphs.get(key)
+                    if (!shape) return
+                    glyphs.delete(key)
+                    const { dx, dy } = shapeAnchor(shape)
+                    const rectangles = item.rectangles.filter(drawableRect).map(r => ({ ...r, x: r.x + dx, y: r.y + dy }))
+                    highlights.push({ before: strokes.length, fill: shape.props.fill, rectangles, ...snapshot })
+                    return { left: shape.x / RM_SCALE, top: shape.y / RM_SCALE,
+                        right: (shape.x + shape.props.w) / RM_SCALE, bottom: (shape.y + shape.props.h) / RM_SCALE }
+                }
+                if (item.kind !== 'line') return
+                if (isSavedEditTool(item.tool)) {
+                    if (!ref || !supportsPaperProStroke(item, colors.get(itemRefKey(ref)))) {
+                        unsupported = true
+                        return
+                    }
+                    const anchor = offsets.get(crdtIdKey(id)) ?? NO_ANCHOR
+                    let placement = this.nativePlacements.get(item)
+                    if (placement?.anchor.dx !== anchor.dx || placement.anchor.dy !== anchor.dy) {
+                        placement = { dx: 0, dy: 0, anchor, line: placeNativeLine(item, anchor.dx, anchor.dy) }
+                        this.nativePlacements.set(item, placement)
+                    }
+                    strokes.push({ line: placement.line, source: item, ...snapshot })
+                    return placement.line
+                }
+                if (!ref) return
+                const key = itemRefKey(ref)
+                const stroke = byKey.get(key)
+                if (!stroke) return
+                byKey.delete(key)
+                strokes.push(Object.assign(stroke, snapshot))
+                return stroke.line
+            }, undefined, (_, id) => offsets.get(crdtIdKey(id)))
+            if (unsupported || glyphs?.size) return
+            // An in-flight write may already have a shape and a provisional ID.
+            for (const stroke of byKey.values()) strokes.push(stroke)
         }
         if (withTextPaint) {
             if (!textBelow) return
             const text = this.editor.getRenderingShapes().find(shape => shape.id === 'shape:device-text')
             if (!text) return
-            return { strokes, textZIndex: text.index }
+            return { strokes, highlights, textZIndex: text.index }
         }
+        // A PDF viewport is opaque. Never cover an unprojected SDK text layer.
+        if (withPaper) return textBelow ? undefined : { strokes, highlights }
         if (!textBelow || !firstInk) return { strokes }
-        // A one-color source-over group can retain its exact coverage above live
-        // text. Destination-dependent brushes still need the real backdrop.
+        const slot = this.editor.getRenderingShapes().find(s => s.id === firstInk)
+        if (!slot) return
         let rgb: number | undefined
         for (const { line, argb } of strokes) {
+            if (line.tool === Pen.ERASER) continue
             const color = paperProMaskColor(line.tool, line.color, argb)
-            if (color === undefined || (rgb !== undefined && color !== rgb)) return
+            if (color === undefined || (rgb !== undefined && color !== rgb)) {
+                if (this.editor.getEditingShapeId() === textBelow.id) return
+                const minScale = sheetScaleOverText(textBelow, strokes)
+                if (minScale === undefined) return
+                return { strokes, foreground: { zIndex: slot.index, minScale } }
+            }
             rgb = color
         }
-        const slot = this.editor.getRenderingShapes().find(s => s.id === firstInk)
-        if (rgb === undefined || !slot) return
         return { strokes, foreground: { rgb, zIndex: slot.index } }
     }
 
@@ -1380,7 +1601,7 @@ export class StudioController {
         const moves: { key: string; offset: AnchorOffset; change: TLShapePartial }[] = []
         const selected = this.editor.inputs.getIsPointing() ? new Set(this.editor.getSelectedShapeIds()) : null
         const reserved = new Set(this.session.currentOverlay.shapes.map(s => s.shapeId))
-        for (const [itemId, item] of initial ?? doc.tree().walk()) {
+        for (const [itemId, item] of initial ?? doc.tree('display').walk()) {
             if (!paintItem(item)) continue
             // Empty paths and eraser gestures intentionally have no canvas shape.
             if (this.previewPhotos && item.kind === 'line' && (!item.points.length || !penToBrush(item.tool))) continue
@@ -1541,7 +1762,7 @@ export class StudioController {
             for (const { shape, key, offset, line, image } of records) {
                 if (created.has(shape.id)) {
                     this.inkShapes.set(key, shape.id)
-                    this.inkShapeOff.set(key, offset)
+                    this.inkShapeOff.set(key, line ? this.inkBinding(this.editor.getShape(shape.id)!, offset) : offset)
                     if (line) this.inkLineSources.set(key, line)
                     if (image) this.inkImageSources.set(key, image)
                 } else if (this.previewPhotos) throw Error('Incomplete ink preview')
@@ -1559,7 +1780,7 @@ export class StudioController {
             for (const { key, offset, change } of moves) {
                 const shape = this.editor.getShape(change.id)
                 if (shape && shape.meta.weftAnchorX === offset.dx && shape.meta.weftAnchorY === offset.dy) {
-                    this.inkShapeOff.set(key, offset)
+                    this.inkShapeOff.set(key, this.inkBinding(shape, offset))
                 }
             }
         }
@@ -2063,6 +2284,7 @@ export class StudioController {
         }
         if (moving) this.schedule() // pointer release may emit no store change
         const transforms = this.projectInkTransforms(ops, inkMoves, replacements)
+        const submittedInk = this.submittedInk(inkMoves, replacements)
         for (const id of this.projectionOrder(replacements)) ops.push(replacements.get(id)!)
         const detachedErase = deleting && this.inkShapes.size > 0 && this.eraseNative(batch, ops)
         const projected: string[] = []
@@ -2108,8 +2330,8 @@ export class StudioController {
                 // The session now owns this batch, including on a failed
                 // commit. A preview during planning cannot consume the flag.
                 if (detachedErase) this.detachedErasePending = true
-                if (transforms.length) this.rebindTransformedInk(transforms)
-                if (replacements.size) this.rebindNative(replacements)
+                if (transforms.length) this.rebindTransformedInk(transforms, submittedInk)
+                if (replacements.size) this.rebindNative(replacements, submittedInk)
                 for (const id of projected) this.projectedShapeIds.add(id)
                 const accepted = this.session.currentOverlay
                 const wonByPeer = ops.some(op => {
@@ -2133,6 +2355,9 @@ export class StudioController {
                 if (orderChanged || this.browserOrderNeedsRefresh) {
                     this.remote(() => this.applyBrowserOrder())
                 }
+                // Rebinding changes the stored samples without touching the
+                // editor record, so the SDK's change listener will not fire.
+                if (transforms.length || replacements.size) this.onPaperProInkImported?.()
             })
         }
         if (!this.disposed && !this.pending.size && !this.session.pendingCount) await this.opts.notebook.pendingText?.('')
@@ -2176,6 +2401,7 @@ export class StudioController {
             detached ||= this.detachedInk.has(shape)
             this.erased.set(shape, {
                 placement: { type: 'restore-ink', source, item, argb: this.nativeColors(doc).get(key) },
+                binding: this.inkShapeOff.get(key),
                 interrupted: edit.interrupted,
             })
             this.dropInkBinding(key)
@@ -2262,7 +2488,7 @@ export class StudioController {
             if (existing) this.remote(() => this.editor.deleteShapes([id]))
             return
         }
-        const paragraphs = linearizeRootText(text)
+        const paragraphs = displayParagraphs(text)
         const richText = paragraphsToRichText(paragraphs)
         const measure = canvasMeasure()
         const layout = layoutText(paragraphs, text.width, measure)
@@ -2286,11 +2512,12 @@ export class StudioController {
                         : m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK
                 const textStartInk = m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK
                 const wInk = textStartInk - leftInk + para.lineWidthsInk[li]!
+                const box = lineBox(para, li)
                 lines.push({
                     x: Math.round(leftInk * RM_SCALE * 100) / 100,
-                    y: Math.round((para.topInk + li * para.lineStrideInk) * RM_SCALE * 100) / 100,
+                    y: Math.round(box.top * RM_SCALE * 100) / 100,
                     w: Math.round(wInk * RM_SCALE * 100) / 100,
-                    h: Math.round(para.lineStrideInk * RM_SCALE * 100) / 100,
+                    h: Math.round(box.height * RM_SCALE * 100) / 100,
                 })
             })
         })
@@ -2309,7 +2536,7 @@ export class StudioController {
                 richText,
                 lines,
             },
-            meta: { weft: true, layoutGen: this.layoutGen },
+            meta: { weft: true, layoutGen: this.layoutGen, weftTextX: text.posX, weftTextY: text.posY },
         }
         this.remote(() => {
             if (existing) this.editor.updateShape(record as never)
@@ -2508,9 +2735,7 @@ export class StudioController {
         stage: (edit: Extract<LocalOp, { type: 'edit-root-text' }>) => void,
     ) {
         if (!after) throw new Error('Missing native text')
-        const paras = linearizeRootText(after)
-        // TipTap displays one empty paragraph for a native column with no items.
-        if (!paras.length && lines.length === 1 && !lines[0]!.text) return
+        const paras = displayParagraphs(after)
         if (paras.length !== lines.length) throw new PageTextError(422, 'Weft couldn’t save this paragraph layout.')
         const anchors: string[] = [crdtIdKey(END_MARKER)]
         for (const c of rootTextCharPositions(after)) {
@@ -2528,30 +2753,24 @@ export class StudioController {
         const styles: NonNullable<Extract<LocalOp, { type: 'edit-root-text' }>['styles']> = []
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i]!
-            const old = line.deviceStyle ?? paras[i]!.style
             const prior = paras[i]!
             const priorKind = nodeKindForParagraph(prior)
             const bullet = line.kind === 'bullet' || line.kind === 'bullet2'
             const priorDepth = listDepthForParagraph(prior, priorKind)
             const sameStyle = priorKind === line.kind && (!bullet || priorDepth === line.listDepth)
-            const nativeList = (priorKind === 'bullet' || priorKind === 'bullet2') &&
-                isNativeIndentedPlain(prior.style, prior.indentLevel)
+            if (sameStyle && !shadowsByPara.has(i)) continue
             const deeperBullet = bullet && (line.listDepth ?? 0) >= 2
-            const write = (sameStyle && nativeList) || deeperBullet
-                ? { value: nativeList ? prior.style : 1 }
-                : styleForNodeKind(line.kind, old)
+            // A tombstoned opener can still supply the device's style.
+            // Match the live paragraph there, including any masked style.
+            const write = sameStyle
+                ? { value: prior.style, extra: encodeStyleExtra({ size: prior.sizeCode }) }
+                : deeperBullet ? { value: 1, extra: undefined } : styleForNodeKind(line.kind, null)
             const extra = write.extra ? [...write.extra] : undefined
-            // Numbered lists ignore a carried bullet depth, but leaving it on
-            // an explicitly unlisted paragraph would turn it back into a bullet.
-            const unlisting = line.kind === 'paragraph' && priorDepth !== undefined &&
-                prior.indentLevel !== undefined
-            const indent = bullet && !sameStyle
-                ? deeperBullet ? line.listDepth : null
-                : unlisting ? null : undefined
-            // Omit an unspecified indent so a local JSON draft keeps it
-            // unspecified. A null fourth slot deliberately clears indentation.
+            // Even an explicit zero overrides numbered lists, legacy
+            // headings and checkboxes. Remove it when changing kind.
+            const indent = sameStyle ? prior.indentLevel ?? null : deeperBullet ? line.listDepth! : null
             const styleEdit = (key: string): (typeof styles)[number] =>
-                indent === undefined ? [key, write.value, extra] : [key, write.value, extra, indent]
+                [key, write.value, extra, indent]
             if (!sameStyle) styles.push(styleEdit(anchors[i]!))
             // Reconcile this paragraph's shadow anchors. Fires independent of
             // the kind-diff above, since the device can disagree with our
@@ -2562,6 +2781,11 @@ export class StudioController {
                 // value 1 + a size extra, so a shadow already at value 1
                 // (plain) still needs the extra or it renders as plain.
                 const curExtra = cur?.extra
+                // The displayed style can hide a second selector. An opener
+                // that already matches the full record needs no repair.
+                const source = sameStyle ? after.styles.get(anchors[i]!)?.extra : undefined
+                if (source && cur?.value === prior.style && source.length === curExtra?.length &&
+                    source.every((b, j) => b === curExtra[j])) continue
                 const expected = paragraphStyleWriteExtra(curExtra, write.extra, indent)
                 const differs =
                     !cur ||
@@ -2741,7 +2965,9 @@ export class StudioController {
                 if (id) this.detachedInk.add(id)
             }
         }
-        this.hasHiddenLayers = layers.some(layer => !layer.visible)
+        const hidden = hiddenGroups(doc)
+        const rootHidden = hidden.has(crdtIdKey(ROOT_ID))
+        this.hasHiddenLayers = hidden.size > 0
         this.multiLayer = layers.length > 1
         if (!this.hasHiddenLayers && layers.length < 2) {
             this.overlayLayers.clear()
@@ -2786,19 +3012,21 @@ export class StudioController {
             const parent = pending.pop()!
             for (const group of children.get(parent) ?? []) {
                 if (owners.has(group)) continue
-                owners.set(group, owners.get(parent)!)
+                const owner = owners.get(parent)!
+                owners.set(group, hidden.has(group) ? { ...owner, visible: false } : owner)
                 pending.push(group)
             }
         }
         const masked = new Set<TLShapeId>()
         const layerOf = (key: string) => owners.get(parentOf.get(key) ?? '')
         for (const [key, id] of this.inkShapes) {
-            if (layerOf(key)?.visible === false) masked.add(id)
+            if (rootHidden || layerOf(key)?.visible === false) masked.add(id)
         }
         // An overlay edit can replace all of its native parts together.
         for (const shape of this.session.currentOverlay.shapes) {
             // Refresh live placements, leaving erased shapes for local Undo.
             this.overlayLayers.delete(shape.shapeId)
+            if (rootHidden) masked.add(shape.shapeId as TLShapeId)
             for (const part of shape.rendered) for (const item of part.items) {
                 const owner = layerOf(itemRefKey(item))
                 if (!owner) continue
@@ -2924,8 +3152,12 @@ export class StudioController {
 
     /** Keep the exact replacement bound to its editor ID and Undo history.
      * One asset may have many placements. Never borrow a sibling's ID. */
-    private rebindNative(replacements: ReadonlyMap<TLShapeId, NativeReplacement>): void {
+    private rebindNative(
+        replacements: ReadonlyMap<TLShapeId, NativeReplacement>,
+        submitted: ReadonlyMap<TLShapeId, InkBinding>,
+    ): void {
         const copied: TLShapeId[] = []
+        const placed = new Set<string>()
         let needsRefresh = false
         for (const [id, op] of replacements) {
             const replacement = this.session.nativeTarget(op)
@@ -2938,10 +3170,10 @@ export class StudioController {
                 }
                 const shape = this.editor.getShape(id)
                 if (shape) {
-                    this.inkShapeOff.set(key, shapeAnchor(shape))
+                    this.inkShapeOff.set(key, submitted.get(id) ?? this.inkBinding(shape))
                     if (shape.meta.weftCopyOf) copied.push(id)
                 }
-                if (op.source.kind === 'line') this.inkLineSources.set(key, op.source)
+                if (op.source.kind === 'line') placed.add(key)
                 else this.inkImageSources.set(key, op.source)
             } else {
                 const oldKey = itemRefKey(op.item)
@@ -2960,6 +3192,20 @@ export class StudioController {
             }
             this.inkShapes.set(key, id)
         }
+        // Bind the accepted samples, which can differ from the clipboard's
+        // double coordinates. Newly appended blocks are usually at the end.
+        if (placed.size) {
+            const doc = this.session.document
+            const resolver = new RefResolver(doc)
+            for (let i = doc.blocks.length - 1; i >= 0 && placed.size; i--) {
+                const block = doc.blocks[i]!
+                if (block.type !== 'sceneLineItem' || block.deletedLength || !block.line) continue
+                const ref = resolver.toRef(block.itemId)
+                const key = ref && itemRefKey(ref)
+                if (key && placed.delete(key)) this.inkLineSources.set(key, block.line)
+            }
+            if (placed.size) needsRefresh = true
+        }
         // The pasted marks now have native IDs. Clear their source links
         // together so tldraw runs its selection and layout effects once.
         if (copied.length) this.remote(() => {
@@ -2969,6 +3215,7 @@ export class StudioController {
                 if (!shape?.meta.weftCopyOf) continue
                 const meta = { ...shape.meta }
                 delete meta.weftCopyOf
+                delete meta.weftPositions
                 updates.push({ ...shape, meta })
             }
             if (updates.length) this.editor.store.put(updates)
@@ -2997,6 +3244,7 @@ export class StudioController {
         for (const sh of this.session.currentOverlay.shapes)
             for (const part of sh.rendered) for (const i of part.items) referenced.add(itemRefKey(i))
         const items: InkTransform[] = []
+        let sources: ReturnType<typeof v1Sources> | undefined
         const lines = new Map<string, SceneLineItemBlock>()
         if (moves.size > 1) for (const block of doc.blocks) {
             if (block.type === 'sceneLineItem') lines.set(crdtIdKey(block.itemId), block)
@@ -3012,11 +3260,10 @@ export class StudioController {
             const id = ref && resolver.toId(ref)
             const block = id ? moves.size > 1 ? lines.get(crdtIdKey(id)) : doc.findLineItem(id) : null
             if (key && (!block?.line || block.deletedLength > 0)) continue
-            // Portable replay can represent a plain v2 block exactly.
-            // Other native records still use the existing transform path.
+            // Read movement from the gesture. Rebuilding points from the
+            // editor shape would also quantize the pen's original samples.
             if (key && ref && block?.line && before && before.parentId === shape.parentId && before.rotation === shape.rotation &&
-                sameNativeShapeGeometry(before, shape) && block.version.min === 0 && block.version.current === 2 &&
-                block.extraData.length === 0 && block.extraValueData.length === 0) {
+                sameNativeShapeGeometry(before, shape) && canTranslateInk(block)) {
                 const dx = shape.x - before.x
                 const dy = shape.y - before.y
                 if (dx !== 0 || dy !== 0) {
@@ -3057,22 +3304,55 @@ export class StudioController {
             const rm = meta.rmPointData ? decodeRmPointData(meta.rmPointData) : []
             const orig = block?.line?.points ?? (restore?.source.kind === 'line' ? restore.source.points : rm)
             if (!orig.length) continue
+            let positions: ReturnType<typeof readPositions>
+            if (!key && plainStroke(shape) && isTranslation(xf) && rel.length === orig.length) {
+                if (restore?.source.kind === 'line') {
+                    const binding = this.erased.get(shapeId)?.binding
+                    if (binding?.x !== undefined && binding.y !== undefined && binding.path === shape.props.segments[0]!.path) {
+                        // A drag during Undo changes only position. Preserve the original
+                        // pen samples, including v1 widths and pressures.
+                        const dx = (xf.e - binding.x) / RM_SCALE
+                        const dy = (xf.f - binding.y) / RM_SCALE
+                        const points = restore.source.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy }))
+                        placements.set(shapeId, { ...restore, source: { ...restore.source, points } })
+                        continue
+                    }
+                } else if (shape.meta.weftCopyOf) {
+                    positions = readPositions(shape, rel.length)
+                    // Duplicate doesn't go through the browser clipboard.
+                    const from = shape.meta.weftCopyOf
+                    const src = typeof from === 'string' && isShapeId(from) && this.editor.getShape(from)
+                    const sourceKey = src && keyByShape.get(src.id)
+                    if (!positions && src && plainStroke(src) && sourceKey &&
+                        src.meta.rmPointData === shape.meta.rmPointData &&
+                        src.props.segments[0]!.path === shape.props.segments[0]!.path) {
+                        const line = this.inkLineSources.get(sourceKey)
+                        const binding = this.inkShapeOff.get(sourceKey)
+                        if (line?.points.length === rel.length && binding) {
+                            sources ??= v1Sources(doc)
+                            positions = copyPositions(src, this.editor.getShapePageTransform(src), line, binding, sources.get(sourceKey))
+                        }
+                    }
+                }
+            }
             const points: Point[] = rel.map((v, i) => {
                 const abs = xf.applyToPoint(v)
                 const base = orig[Math.min(i, orig.length - 1)]!
                 const src = rm[Math.min(i, rm.length - 1)]
+                const v1 = positions?.v1
+                const sample = src && v1
+                    ? { ...src, direction: v1.directionPressure[2 * i]!, pressure: v1.directionPressure[2 * i + 1]! }
+                    : src ? {
+                        speed: Math.round(src.speed),
+                        direction: Math.round(src.direction),
+                        pressure: Math.round(src.pressure),
+                        // Preserve a tapered tip on an unchanged native copy.
+                        width: positions && src.width === 0 ? 0 : Math.max(1, Math.round(src.width * wScale)),
+                    } : { width: Math.max(1, Math.round(base.width * wScale)) }
                 return {
-                    ...base,
-                    ...(src
-                        ? {
-                              speed: Math.round(src.speed),
-                              direction: Math.round(src.direction),
-                              pressure: Math.round(src.pressure),
-                              width: Math.max(1, Math.round(src.width * wScale)),
-                          }
-                        : { width: Math.max(1, Math.round(base.width * wScale)) }),
-                    x: abs.x / RM_SCALE - (off?.dx ?? 0),
-                    y: abs.y / RM_SCALE - (off?.dy ?? 0),
+                    ...base, ...sample,
+                    x: positions ? positions.xy[2 * i]! + (xf.e - positions.x) / RM_SCALE : abs.x / RM_SCALE - (off?.dx ?? 0),
+                    y: positions ? positions.xy[2 * i + 1]! + (xf.f - positions.y) / RM_SCALE : abs.y / RM_SCALE - (off?.dy ?? 0),
                 }
             })
             if (key && ref) {
@@ -3086,7 +3366,9 @@ export class StudioController {
                 if (pen) placements.set(shapeId, {
                     type: 'paste-ink', argb: typeof argb === 'number' && argb === (argb >>> 0) ? argb : undefined,
                     ...(layer && { layer }),
-                    source: { kind: 'line', ...pen, points, startingLength: 0, moveId: null, timestamp: { part1: 0, part2: 0 } },
+                    ...(positions?.v1 && { v1Min: positions.v1.min }),
+                    source: { kind: 'line', ...pen, points, startingLength: positions?.startingLength ?? 0,
+                        moveId: null, timestamp: { part1: 0, part2: 0 } },
                 })
             }
         }
@@ -3095,11 +3377,11 @@ export class StudioController {
     }
 
     /** Bind the exact allocation, even when a fork remapped the move's source. */
-    private rebindTransformedInk(items: InkTransform[]): void {
-        const wanted = new Map<string, string>()
+    private rebindTransformedInk(items: InkTransform[], submitted: ReadonlyMap<TLShapeId, InkBinding>): void {
+        const wanted = new Map<string, InkTransform>()
         for (const item of items) {
             const target = this.session.nativeTarget(item)
-            if (target) wanted.set(itemRefKey(target), itemRefKey(item.ref))
+            if (target) wanted.set(itemRefKey(target), item)
         }
         const doc = this.session.document
         const resolver = new RefResolver(doc)
@@ -3108,11 +3390,26 @@ export class StudioController {
             const ref = resolver.toRef(block.itemId)
             if (!ref) continue
             const newKey = itemRefKey(ref)
-            const oldKey = wanted.get(newKey)
-            if (!oldKey) continue
+            const move = wanted.get(newKey)
+            if (!move) continue
+            const oldKey = itemRefKey(move.ref)
             const shapeId = this.inkShapes.get(oldKey)
             if (shapeId === undefined) continue
-            const off = this.inkShapeOff.get(oldKey)
+            // An autosave can land between two drag frames. Only inherit the
+            // pending bitmap's identity if the saved samples are a pure move.
+            const prior = this.inkLineSources.get(oldKey)
+            const delta = move.translation
+            if (prior && delta && prior.startingLength === block.line.startingLength &&
+                sameNativeLine(prior, block.line, delta.x, delta.y)) {
+                this.dragSources.set(block.line, this.dragSources.get(prior) ?? prior)
+                // The worker already has this placement. A later drag or
+                // changed anchor still needs a new set of samples.
+                const sent = this.nativePlacements.get(prior)
+                if (sent?.dx === delta.x && sent.dy === delta.y) {
+                    this.nativePlacements.set(block.line, { ...sent, dx: 0, dy: 0 })
+                }
+            }
+            const off = submitted.get(shapeId) ?? this.inkShapeOff.get(oldKey)
             this.dropInkBinding(oldKey)
             this.inkShapes.set(newKey, shapeId)
             this.inkLineSources.set(newKey, block.line)

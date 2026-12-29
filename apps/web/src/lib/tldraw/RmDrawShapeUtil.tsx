@@ -24,7 +24,8 @@ const f = (v: number) => v.toFixed(2)
 export class RmDrawShapeUtil extends DrawShapeUtil {
     override onBeforeDuplicate(source: TLDrawShape, copy: TLDrawShape) {
         if (source.meta.rmBrush) {
-            return { ...copy, meta: { ...copy.meta, weftCopyOf: true, weftAnchorX: 0, weftAnchorY: 0 } }
+            const from = this.editor.getShape(source.id) === source ? source.id : true
+            return { ...copy, meta: { ...copy.meta, weftCopyOf: from, weftAnchorX: 0, weftAnchorY: 0 } }
         }
     }
 

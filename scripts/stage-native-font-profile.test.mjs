@@ -33,7 +33,28 @@ test('only stages complete, hash-pinned font data', () => {
         expect(notoLayout).toMatchObject({
             geometryOnly: true, advances: data.advances, staticAdvances: data.staticAdvances, kerning: data.kerning,
         })
-        expect(notoLayout.notesRaster).toBeUndefined()
+        expect(Object.keys(notoLayout).sort()).toEqual([
+            'advances', 'geometryOnly', 'kerning', 'latinKerning', 'numberedMarkerBounds', 'staticAdvances',
+        ])
+        expect(JSON.stringify(notoLayout)).not.toContain(font.toString('base64').slice(0, 48))
+        // These measurements come from the supplied open test face.
+        const { parse } = require('opentype.js')
+        const face = parse(Uint8Array.from(font).buffer)
+        const pairs = notoLayout.latinKerning.sansRegular
+        expect(pairs.unitsPerEm).toBe(2048)
+        // The rounded advance and right ink edge coincide at one size only.
+        expect(pairs.overhang[32].A).toBe(1)
+        expect(pairs.overhang[36].A).toBeUndefined()
+        expect(pairs.overhang[32].f).toBeUndefined()
+        expect(pairs.overhang[36].f).toBe(1)
+        for (const a of ['A','W','Á','é','ø']) {
+            const glyph = face.charToGlyph(a)
+            if (a !== 'W') expect(notoLayout.staticAdvances.sansRegular[a]).toBe(glyph.advanceWidth / face.unitsPerEm)
+            for (const b of ['A','Y','î','ø','V']) {
+                expect(pairs.values[pairs.left[a]][pairs.right[b]])
+                    .toBe(face.getKerningValue(glyph, face.charToGlyph(b)) * 1000 / face.unitsPerEm)
+            }
+        }
         expect(existsSync(join(dir,'apps/web/static/fonts/native-profile'))).toBe(false)
         expect(readFileSync(join(dir,'apps/web/src/native-font-profile.generated.css'),'utf8')).not.toContain('@font-face')
         const italicFonts = { ...fonts, 'serif-italic': fonts.italic, 'serif-bold-italic': fonts['bold-italic'] }

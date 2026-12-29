@@ -6,7 +6,7 @@
  */
 
 import { type CrdtId, type LwwValue, crdtId, crdtIdKey, isEndMarker } from './crdt-id.js'
-import { CrdtSequence, sequenceAuthors, type AuthorMap, type CrdtSequenceItem } from './crdt-sequence.js'
+import { CrdtSequence, sequenceAuthors, toposortItems, type AuthorMap, type CrdtSequenceItem } from './crdt-sequence.js'
 import { imageMoveOrigin, membershipWins, stampWins } from './codec.js'
 import { displayedRootTextBlock } from './root-text.js'
 import { type Group, type Text, type Image, type SceneItem, isGroup } from './scene-items.js'
@@ -25,8 +25,8 @@ export class SceneTree {
     rootText: Text | null = null
     readonly imageRegistry = new Map<string, ImageInfoEntry>()
 
-    constructor(private readonly authors?: AuthorMap) {
-        this.nodes.set(crdtIdKey(ROOT_ID), emptyGroup(ROOT_ID, authors))
+    constructor(private readonly authors?: AuthorMap, private readonly display = false) {
+        this.nodes.set(crdtIdKey(ROOT_ID), emptyGroup(ROOT_ID, authors, display))
     }
 
     get root(): Group {
@@ -41,7 +41,7 @@ export class SceneTree {
         const key = crdtIdKey(nodeId)
         let node = this.nodes.get(key)
         if (!node) {
-            node = emptyGroup(nodeId, this.authors)
+            node = emptyGroup(nodeId, this.authors, this.display)
             this.nodes.set(key, node)
         }
         return node
@@ -59,8 +59,19 @@ export class SceneTree {
 /** Resolve competing memberships only within this parent, after exact
  * and compact erasures. Keep every link as a sequence anchor and on disk. */
 export class SceneSequence<T> extends CrdtSequence<T> {
-    constructor(authors: AuthorMap | undefined, private readonly groupId: (value: T) => CrdtId | null) {
+    constructor(authors: AuthorMap | undefined, private readonly groupId: (value: T) => CrdtId | null, private readonly display = false) {
         super(undefined, authors, true)
+    }
+
+    override orderedIds(): CrdtId[] {
+        if (!this.display) return super.orderedIds()
+        const items = this.allItems()
+        // The native writer stores memberships with the page metadata,
+        // ahead of their pen origins. Reopen those mixed parents in file
+        // order. A layer of marks alone still uses chronological replay.
+        const mixed = items.some(i => i.value && this.groupId(i.value))
+            && items.some(i => i.value && !this.groupId(i.value))
+        return toposortItems(items, this.authors, { scene: mixed ? 'file' : true })
     }
 
     override entries(): [CrdtId, T][] {
@@ -84,11 +95,11 @@ export class SceneSequence<T> extends CrdtSequence<T> {
     }
 }
 
-function emptyGroup(nodeId: CrdtId, authors?: AuthorMap): Group {
+function emptyGroup(nodeId: CrdtId, authors?: AuthorMap, display = false): Group {
     return {
         kind: 'group',
         nodeId,
-        children: new SceneSequence<SceneItem>(authors, item => isGroup(item) ? item.nodeId : null),
+        children: new SceneSequence<SceneItem>(authors, item => isGroup(item) ? item.nodeId : null, display),
         label: null,
         visible: null,
         anchorId: null,
@@ -133,10 +144,10 @@ export function resolvedNodes(blocks: readonly RmBlock[], authors = sequenceAuth
     return nodes
 }
 
-export function buildTree(input: Iterable<RmBlock>, readOnly = false): SceneTree {
+export function buildTree(input: Iterable<RmBlock>, readOnly = false, display = false): SceneTree {
     const blocks: readonly RmBlock[] = Array.isArray(input) ? input : [...input]
     const authors = sequenceAuthors(blocks)
-    const tree = new SceneTree(authors)
+    const tree = new SceneTree(authors, display)
     tree.rootText = displayedRootTextBlock(blocks, readOnly)?.text ?? null
 
     for (const block of resolvedNodes(blocks, authors).values()) {

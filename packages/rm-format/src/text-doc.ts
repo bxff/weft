@@ -126,6 +126,18 @@ export function expandRootTextSequence<T extends CrdtSequenceItem<string | numbe
         // With no author mapping an old copied run has no stable identity
         // for comparison. Only these views retain the historical wire fallback.
         const textRun = item.deletedLength > 0 || (typeof item.value === 'string' && item.value.length > 0)
+        // Paper Pro joins adjacent pieces of one insertion before looking
+        // up interior origins. A single left link into AB then lands after
+        // both letters. A gap, a deletion or a new writer keeps them apart.
+        // Rebuild the internal edge only in this expanded view.
+        if (!scalarIds && typeof item.value === 'string' && item.value && !item.deletedLength &&
+            item.leftId.part1 === item.itemId.part1 && item.leftId.part2 + 1 === item.itemId.part2) {
+            const previous = expanded.getItem(item.leftId)
+            if (previous && !previous.deletedLength && typeof previous.value === 'string' &&
+                previous.value && crdtIdEquals(previous.rightId, item.rightId)) {
+                previous.rightId = item.itemId
+            }
+        }
         const independent = !authors?.has(item.itemId.part1) && textRun && isEndMarker(item.leftId) && isEndMarker(item.rightId)
         const continuation = textRun && previousRootTail && isEndMarker(item.rightId) &&
             crdtIdEquals(item.leftId, previousRootTail) &&
@@ -151,8 +163,7 @@ export function expandRootTextSequence<T extends CrdtSequenceItem<string | numbe
 }
 
 /** Native formatting ranges use consecutive clocks from the same author.
- * Tombstones resolve origins. Ignore unpaired or unresolved endpoints during
- * painting while retaining their original records for editing and merging. */
+ * Retain all wire records for editing and merging. */
 export function rootTextFormatState(seq: CrdtSequence<string | number>, order: CrdtId[]) {
     const pending = new Set<CrdtSequenceItem<string | number>>()
     const valid = new Set<CrdtSequenceItem<string | number>>()
@@ -160,8 +171,10 @@ export function rootTextFormatState(seq: CrdtSequence<string | number>, order: C
         const item = seq.getItem(id)!
         const code = item.value
         if (typeof code !== 'number' || item.deletedLength) continue
-        const { leftId, rightId } = item.formatOrigins ?? item
-        if ((!isEndMarker(leftId) && !seq.has(leftId)) || (!isEndMarker(rightId) && !seq.has(rightId))) continue
+        // A stored snapshot already supplies its display neighbours. In an
+        // edit log an older origin can be absent. An equal or later clock
+        // blocks the marker even if the referenced character arrives later.
+        if (!item.storedMarker && (item.leftId.part2 >= id.part2 || item.rightId.part2 >= id.part2)) continue
         if (code === 1 || code === 3) {
             pending.add(item)
         } else if ((code === 2 || code === 4) && id.part2 > 0) {

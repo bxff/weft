@@ -1,6 +1,6 @@
-import { crdtIdKey, linearizeRootText, type Group, type Image as Photo, type Line, type RmDocument, type SceneItem } from '@weft/rm-format'
-import { placeNativeLine, progressivePaperProInk, readViewerInkArgb, supportsPaperProInk, viewerGlyphColor,
-    type NativeStroke } from '@weft/rm-ink/paper-pro'
+import { crdtIdKey, type Group, type Image as Photo, type Line, type RmDocument, type SceneItem } from '@weft/rm-format'
+import { walkPagePaint, beginPaperProLayer, placeNativeLine, progressivePaperProInk, readViewerInkArgb, supportsPaperProStroke, viewerGlyphColor,
+    type NativeRasterRegion, type NativeStroke } from '@weft/rm-ink/paper-pro'
 import { getStyleFn, penColorRgb, penToBrush } from '@weft/rm-ink/pure'
 import { requireTextLayout } from '@weft/sync-engine'
 import type { CoverRenderer } from '../../../../device/revisions/client'
@@ -8,9 +8,10 @@ import { NotebookPdf, whileOpen } from './pdf-render'
 import { imageFaces, imageFrame } from './tldraw/image-texture'
 import { PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
 import { paragraphsToRichText } from './tldraw/device-text-richtext'
-import { buildSvgLines, checkboxBounds } from './tldraw/device-text-svg'
-import { MARKER_BASELINE_DROP_INK, nativeTextFontSpecs } from './tldraw/text-metrics'
-import { computeAnchorOffsets } from './tldraw/text-anchor-layout'
+import { buildSvgLines } from './tldraw/device-text-svg'
+import { paintTextRows } from './tldraw/device-text-canvas'
+import { nativeTextFontSpecs } from './tldraw/text-metrics'
+import { computeAnchorOffsets, displayParagraphs } from './tldraw/text-anchor-layout'
 
 type Context = CanvasRenderingContext2D
 
@@ -19,47 +20,25 @@ type Context = CanvasRenderingContext2D
 async function textLayout(doc: RmDocument) {
     const text = requireTextLayout(doc, true)
     if (!text) return
-    const paragraphs = linearizeRootText(text)
+    const paragraphs = displayParagraphs(text)
     await Promise.all([...nativeTextFontSpecs(paragraphs)].map(font => document.fonts.load(font).catch(() => {})))
     const lines = buildSvgLines(paragraphsToRichText(paragraphs), text.width)
-    return (ctx: Context) => {
-        ctx.save()
-        ctx.translate(text.posX, text.posY)
-        ctx.fillStyle = ctx.strokeStyle = '#000'
-        for (const line of lines) {
-            const { y, family, emInk, marker, checkbox, strike } = line
-            if (marker) {
-                ctx.font = emInk + 'px ' + family
-                ctx.fillText(marker.text, marker.x, y + MARKER_BASELINE_DROP_INK)
-            }
-            if (checkbox) {
-                const { top, size } = checkboxBounds(line)
-                ctx.lineWidth = 2.5
-                if (checkbox.checked) ctx.fillRect(checkbox.x, top, size, size)
-                else ctx.strokeRect(checkbox.x, top, size, size)
-            }
-            for (const run of line.runs) {
-                ctx.font = (run.italic ? 'italic ' : '') + (run.bold ? 700 : line.weight) + ' ' + emInk + 'px ' + family
-                if (run.xs.length === 1) ctx.fillText(run.text, run.xs[0]!, y)
-                else run.xs.forEach((x, i) => ctx.fillText(run.text[i]!, x, y))
-            }
-            if (strike) ctx.fillRect(strike.x0, y - 10, strike.x1 - strike.x0, 1.6)
-        }
-        ctx.restore()
-    }
+    return (ctx: Context) => paintTextRows(ctx, lines, text.posX, text.posY)
 }
 
-async function photo(ctx: Context, item: Photo, read: Parameters<CoverRenderer>[1], signal: AbortSignal) {
+async function photo(contexts: Context[], item: Photo, read: Parameters<CoverRenderer>[1], signal: AbortSignal) {
     const frame = imageFrame(item)
     if (!frame || !item.filename) return
     const bytes = await read(item.filename)
     signal.throwIfAborted()
     if (!bytes) return
     const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)]))
-    ctx.save()
     try {
         signal.throwIfAborted()
-        const { origin, right, bottom, texture, mesh } = frame
+        for (const ctx of contexts) draw(ctx, frame)
+    } finally { bitmap.close() }
+
+    function draw(ctx: Context, { origin, right, bottom, texture, mesh }: NonNullable<typeof frame>) {
         ctx.transform(right.x - origin.x, right.y - origin.y, bottom.x - origin.x, bottom.y - origin.y, origin.x, origin.y)
         if (mesh) {
             for (const { paths, matrix } of imageFaces(mesh)) {
@@ -74,7 +53,7 @@ async function photo(ctx: Context, item: Photo, read: Parameters<CoverRenderer>[
             if (texture.flipY) ctx.transform(1, 0, 0, -1, 0, 1)
             ctx.drawImage(bitmap, 0, 0, 1, 1)
         }
-    } finally { bitmap.close(); ctx.restore() }
+    }
 }
 
 // Older tool IDs use the editor's brush styles instead of the Paper Pro raster.
@@ -98,6 +77,7 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
     const pdf = new NotebookPdf()
     const close = () => pdf.close()
     const canvas = document.createElement('canvas')
+    let matte: Context | undefined
     signal.addEventListener('abort', close, { once: true })
     try {
         signal.throwIfAborted()
@@ -111,19 +91,8 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
                 colors.set(crdtIdKey(block.itemId), readViewerInkArgb(block.extraValueData, block.type === 'sceneGlyphItem' ? 10 : 8))
         }
 
-        const tree = doc.tree()
-        const seen = new Set<Group>()
-        const items: { item: Exclude<SceneItem, Group>; dx: number; dy: number; argb: number | undefined }[] = []
-        function visit(group: Group, depth = 0) {
-            if (group.visible?.value === false) return
-            if (depth > 128 || seen.has(group)) throw Error('Invalid preview group')
-            seen.add(group)
-            const { dx, dy } = anchors.get(crdtIdKey(group.nodeId)) ?? { dx: 0, dy: 0 }
-            for (const [id, item] of group.children.entries()) {
-                if (item.kind === 'group') { visit(item, depth + 1); continue }
-                items.push({ item, dx, dy, argb: colors.get(crdtIdKey(id)) })
-            }
-        }
+        const tree = doc.tree('display')
+        const items: { item: Exclude<SceneItem, Group>; dx: number; dy: number; argb?: number; layer?: string; layerBounds?: NativeRasterRegion }[] = []
         // Traversing a dense layer and the first brush pass each take
         // a frame on their own. Leave room for a click between them.
         async function pause() {
@@ -131,7 +100,31 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
             signal.throwIfAborted()
         }
         if (doc.blocks.length >= 512) await pause()
-        visit(tree.root)
+        walkPagePaint(tree.root, (group, id, item, snapshot) => {
+            const { dx, dy } = anchors.get(crdtIdKey(group.nodeId)) ?? { dx: 0, dy: 0 }
+            const argb = colors.get(crdtIdKey(id))
+            if (item.kind === 'line') {
+                const line = placeNativeLine(item, dx, dy)
+                items.push({ item: line, dx: 0, dy: 0, argb, ...snapshot })
+                return line
+            }
+            items.push({ item, dx, dy, argb, ...snapshot })
+            if (!snapshot) return
+            const box = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity }
+            function add(x: number, y: number) {
+                box.left = Math.min(box.left, x + dx)
+                box.top = Math.min(box.top, y + dy)
+                box.right = Math.max(box.right, x + dx)
+                box.bottom = Math.max(box.bottom, y + dy)
+            }
+            if (item.kind === 'image') {
+                const v = item.vertices
+                for (let i = 0; i + 1 < v.length; i += 4) add(v[i]!, v[i + 1]!)
+            } else if (item.kind === 'glyphRange') {
+                for (const { x, y, w, h } of item.rectangles) { add(x, y); add(x + w, y + h) }
+            }
+            return box
+        }, undefined, group => anchors.get(crdtIdKey(group.nodeId)))
         if (fits && !await fits(items.flatMap(({ item }) =>
             item.kind === 'image' && item.filename && imageFrame(item) ? [item.filename] : []))) return
         const paper = source?.fileIndex != null
@@ -161,12 +154,22 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
 
         if (items.length >= 512) await pause()
         const strokes: NativeStroke[] = []
-        const camera = { x, y: 0, scale, width: canvas.width, height: canvas.height }
-        async function flush() {
-            if (!strokes.length) return
+        const camera = { x, y: 0, scale, landscape, width: canvas.width, height: canvas.height }
+        const state: { alpha?: Uint8Array } = {}
+        const contexts = [ctx]
+        function backing() {
             const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height)
+            if (matte && state.alpha) {
+                const { data } = matte.getImageData(0, 0, canvas.width, canvas.height)
+                for (let i = 0; i < state.alpha.length; i++) state.alpha[i] = data[i * 4 + 3]!
+            }
+            return pixels
+        }
+        async function flush(last = false) {
+            if (!strokes.length) return
+            const pixels = backing()
             let start = performance.now()
-            const passes = progressivePaperProInk(strokes, camera, pixels.data)
+            const passes = progressivePaperProInk(strokes, camera, pixels.data, state)
             while (!passes.next().done) {
                 if (performance.now() - start < 8) continue
                 await pause()
@@ -174,27 +177,51 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
             }
             ctx.putImageData(pixels, 0, 0)
             strokes.length = 0
+            // Mirror intervening canvas paints only when ink has stored alpha.
+            // An opaque white glyph in darken mode can change alpha without changing RGB.
+            if (state.alpha && !last) {
+                if (!matte) {
+                    const mask = document.createElement('canvas')
+                    mask.width = canvas.width
+                    mask.height = canvas.height
+                    matte = mask.getContext('2d', { willReadFrequently: true })!
+                    matte.setTransform(scale, 0, 0, scale, x, 0)
+                    contexts.push(matte)
+                }
+                for (let i = 0; i < state.alpha.length; i++) pixels.data[i * 4 + 3] = state.alpha[i]!
+                matte.putImageData(pixels, 0, 0)
+            }
         }
-        for (const { item, dx, dy, argb } of items) {
-            if (item.kind === 'line' && supportsPaperProInk(item.tool, item.color, argb)) {
-                const line = placeNativeLine(item, dx, dy)
-                strokes.push({ line, ...argb !== undefined && { argb } })
+        let active: string | undefined
+        for (const { item, dx, dy, argb, layer, layerBounds } of items) {
+            // Photos and highlights can paint before the first line in a group.
+            if (layer !== undefined && layer !== active) {
+                await flush()
+                beginPaperProLayer(layer, backing().data, state, camera, layerBounds)
+                active = layer
+            }
+            if (item.kind === 'line' && supportsPaperProStroke(item, argb)) {
+                strokes.push({ line: item, layer, layerBounds, ...argb !== undefined && { argb } })
                 continue
             }
             await flush()
-            ctx.save()
-            ctx.translate(dx, dy)
-            if (item.kind === 'image') await whileOpen(photo(ctx, item, read, signal), signal)
-            if (item.kind === 'line') legacyInk(ctx, item)
+            for (const target of contexts) {
+                target.save()
+                target.translate(dx, dy)
+            }
+            if (item.kind === 'image') await whileOpen(photo(contexts, item, read, signal), signal)
+            if (item.kind === 'line') for (const target of contexts) legacyInk(target, item)
             if (item.kind === 'glyphRange') {
                 const [r, g, b, a] = viewerGlyphColor(item.color, argb)
-                ctx.globalCompositeOperation = 'darken'
-                ctx.fillStyle = 'rgba(' + [r, g, b, a / 255].join(',') + ')'
-                for (const rect of item.rectangles) if (rect.w > 0 && rect.h > 0) ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
+                for (const target of contexts) {
+                    target.globalCompositeOperation = 'darken'
+                    target.fillStyle = 'rgba(' + [r, g, b, a / 255].join(',') + ')'
+                    for (const rect of item.rectangles) if (rect.w > 0 && rect.h > 0) target.fillRect(rect.x, rect.y, rect.w, rect.h)
+                }
             }
-            ctx.restore()
+            for (const target of contexts) target.restore()
         }
-        await flush()
+        await flush(true)
         signal.throwIfAborted()
         const small = document.createElement('canvas')
         small.width = width
@@ -210,6 +237,7 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
     } finally {
         close()
         signal.removeEventListener('abort', close)
+        if (matte) matte.canvas.width = 0
         canvas.width = 0
     }
 }

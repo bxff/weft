@@ -1,4 +1,5 @@
 import type { Editor } from 'tldraw'
+import { PAPER_PRO_SCREEN_WIDTH } from '@weft/rm-ink/sheet'
 import type { NotesCamera } from './paper-pro.worker'
 import { paperProViewRaster } from './page-camera'
 
@@ -11,7 +12,11 @@ export function viewportCamera(editor: Editor): NotesCamera {
     const { scale, facePhases, landscape } = paperProViewRaster(editor, pixelRatio, width, height)
     return {
         width,
-        height,
+        // Xochitl rotates the logical paper before presenting it. On the
+        // landscape panel the two 810-row tiles start at row zero. The
+        // remaining framebuffer rows are outside the drawing surface.
+        // Budget the same surface for retained ink, worker bands and text.
+        height: landscape ? PAPER_PRO_SCREEN_WIDTH : height,
         scale,
         rasterScale: scale,
         facePhases,

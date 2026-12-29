@@ -69,6 +69,15 @@ pub struct NativeChange {
 }
 
 impl NativeChange {
+    // Only a new writer may add split evidence. Historical recapture and
+    // checkpoint verification use the exact original observation rules.
+    pub(crate) fn signed(
+        installed: Option<&[u8]>,
+        observed: &[u8],
+    ) -> Result<Option<Self>, &'static str> {
+        capture(installed, observed, |_| true, true).transpose()
+    }
+
     // Only an actual row of a signed observation is erase evidence. A
     // materialized checkpoint can also contain hidden competing strokes.
     pub(crate) fn erased_pens(
@@ -1060,6 +1069,15 @@ fn observe(
     observed: &[u8],
     accept: fn(&Page) -> bool,
 ) -> Option<NativeChange> {
+    capture(installed, observed, accept, false)?.ok()
+}
+
+fn capture(
+    installed: Option<&[u8]>,
+    observed: &[u8],
+    accept: fn(&Page) -> bool,
+    signed: bool,
+) -> Option<Result<NativeChange, &'static str>> {
     let names = authors(observed)?;
     let mut table = names.clone();
     table.insert(0, SYSTEM);
@@ -1101,6 +1119,19 @@ fn observe(
             let mut any = false;
             let images_changed = page.images != old.images;
             let mut emitted_text = false;
+            let repeated =
+                |p: &Page| p.order.iter().filter(|r| matches!(r, Record::Text)).count() > 1;
+            let linked = if signed && !repeated(&old) && !repeated(&page) {
+                page.text.as_ref().and_then(|text| {
+                    text.signed_difference(
+                        old.text.as_ref(),
+                        &table,
+                        !page.extensions.contains_key(&Record::Text),
+                    )
+                })
+            } else {
+                None
+            };
             for &record in &page.order {
                 let before = data;
                 let frame = read_block(&mut data)?;
@@ -1115,7 +1146,7 @@ fn observe(
                 if matches!(record, Record::Text) && frame.extension.is_empty() {
                     // Repeated roots integrate in physical order within this
                     // observation. Emit their joint delta exactly once.
-                    if !emitted_text {
+                    if !emitted_text && linked.is_none() {
                         let mut writer = Writer::default();
                         let text = page.text.as_ref()?;
                         match &old.text {
@@ -1130,6 +1161,15 @@ fn observe(
                 bytes.extend_from_slice(&before[..before.len() - data.len()]);
             }
             if any {
+                if let Some(edit) = linked {
+                    if page.extensions.contains_key(&Record::Text) {
+                        return Some(Err("Cannot preserve text order with this page extension"));
+                    }
+                    match edit {
+                        Ok(frame) => bytes.extend(frame),
+                        Err(message) => return Some(Err(message)),
+                    }
+                }
                 // A body author table remains opaque in the original file.
                 // Carry any genuinely new bindings it supplied in the
                 // delta's leading dictionary so the delta stands alone.
@@ -1155,7 +1195,7 @@ fn observe(
                 change.records.bytes = bytes;
             } else {
                 change.records.evidence = Evidence::default();
-                return Some(change);
+                return Some(Ok(change));
             }
         }
     }
@@ -1176,7 +1216,7 @@ fn observe(
         page.pin_stamps(&table, &mut fixed)?;
     }
     evidence.pinned = fixed.into_iter().collect();
-    Some(change)
+    Some(Ok(change))
 }
 
 /// Join verified changes in any delivery order, including explicit erases

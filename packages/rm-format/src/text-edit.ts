@@ -6,9 +6,12 @@ import type { Text } from './scene-items.js'
 import { expandItem, expandRootTextSequence, isSurrogateTail, paragraphStyleWriteExtra, rootTextFormatState, rootTextView } from './text-doc.js'
 import { checkTextBoundary, checkTextPiece, RootTextIdentityConflict, RootTextWireConflict, sliceStoredText } from './root-text.js'
 import type { RmDocument } from './document.js'
-import { BlockType, storedTextSequence, textActors, usesStoredTextOrder, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
+import { BlockType, chronologicalTextRow, storedTextSequence, textActors, usesStoredTextOrder, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
 
 export { RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict } from './root-text.js'
+
+/** The surviving IDs or their visible formatting would change after reopening. */
+export class RootTextOrderConflict extends RootTextIdentityConflict {}
 
 const ZERO = crdtId(0, 0)
 
@@ -19,7 +22,7 @@ const ZERO = crdtId(0, 0)
 function reindex(block: RootTextBlock, authors = block.text.items.authors): void {
     block.text.items = block.storedTextOrder
         ? storedTextSequence(block.textItems, authors)
-        : expandRootTextSequence(block.textItems, charsIn, authors)
+        : expandRootTextSequence(block.textItems, replayChars, authors)
 }
 
 function isOpaqueRootText(block: RmDocument['blocks'][number]): block is RawBlock {
@@ -85,7 +88,7 @@ function saveColumn(doc: RmDocument, column: RootTextBlock): void {
 /** Expanded (per-char) ids in document order, tombstones included. */
 function expandedIds(block: RootTextBlock, authors = block.text.items.authors): CrdtId[] {
     if (block.storedTextOrder) return block.textItems.flatMap(item => charsIn(item).map(c => c.itemId))
-    return expandRootTextSequence(block.textItems, charsIn, authors).orderedIds()
+    return expandRootTextSequence(block.textItems, replayChars, authors).orderedIds()
 }
 
 /**
@@ -190,11 +193,16 @@ function insertTextItem(
     value: string | number,
     authorUuid: string,
 ): CrdtId {
-    const block = doc.rootTextBlock
-    if (!block) throw new Error('no root text (createRootText first)')
+    const original = doc.rootTextBlock
+    if (!original) throw new Error('no root text (createRootText first)')
     doc.assertWritable()
     const before = doc.authorTable()
-    checkTextIds(block, before)
+    checkTextIds(original, before)
+    // A snapshot would reveal rows the chronological reader ignores.
+    // Stage the author and draft on these pages until the order is safe.
+    const stage = !original.storedTextOrder && original.textItems.some(row => !chronologicalTextRow(row))
+    const draft = stage ? doc.forkForInkEdits() : doc
+    const block = stage ? { ...original, text: { ...original.text }, textItems: [...original.textItems] } : original
     if (afterId) afterId = insertionAnchor(block, afterId)
     const ids = expandedIds(block, before)
     const at = afterId ? ids.findIndex(id => crdtIdEquals(id, afterId)) + 1 : 0
@@ -203,8 +211,8 @@ function insertTextItem(
     // Reserve every clock before creating any rows. Leave a spare clock
     // between pieces so a subsequent native save cannot join them again.
     const count = typeof value === 'string' ? value.length : 1
-    const first = doc.nextId(authorUuid, count + gap! + spans.length - 1)
-    const authors = doc.authorTable()
+    const first = draft.nextId(authorUuid, count + gap! + spans.length - 1)
+    const authors = draft.authorTable()
     const inserted: TextItem[] = []
     let leftId = ids[at - 1] ?? ZERO
     const rightId = ids[at] ?? ZERO
@@ -222,9 +230,14 @@ function insertTextItem(
     reindex(block, authors)
     // A trailing format code can also attach to the last physical run.
     if (!block.storedTextOrder && (at < ids.length || typeof value === 'number')) {
-        preserveOrder(doc, block, ids.slice(0, at).concat(inserted.flatMap(charsIn).map(c => c.itemId), ids.slice(at)))
+        preserveOrder(draft, block, ids.slice(0, at).concat(inserted.flatMap(charsIn).map(c => c.itemId), ids.slice(at)))
     }
-    saveColumn(doc, block)
+    if (stage) {
+        doc.resolveAuthor(authorUuid)
+        original.textItems = block.textItems
+        original.text.items = block.text.items
+    }
+    saveColumn(doc, original)
     return inserted[0]!.itemId
 }
 
@@ -264,29 +277,97 @@ export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
     if (!ids.length) return
     doc.assertWritable()
     checkTextIds(block, doc.authorTable())
-    const before = block.textItems
-    deleteTextFromBlock(block, ids)
-    if (block.storedTextOrder || before.length < 2) return saveColumn(doc, block)
-    // Only the last fragment keeps a run's right origin. Splitting an
-    // insertion can move its surviving text even with increasing clocks.
-    // Compare the full order, including tombstones, before saving.
-    const split = before.length < block.textItems.length
-    const roots = (items: TextItem[]) => items.filter(item => isEndMarker(item.leftId) && isEndMarker(item.rightId)).length
-    const prefix = split && roots(before) < roots(block.textItems)
-    const snapshot = prefix || usesStoredTextOrder(block.textItems, doc.authorTable())
-    if (snapshot || split || before.some(item => typeof item.value === 'number' && isEndMarker(item.rightId))) {
-        preserveOrder(doc, block, expandRootTextSequence(before, charsIn, doc.authorTable()).orderedIds(), snapshot)
+    // Tombstoning a whole row can split an implicit run just as deleting
+    // part of a string can. Stage the new rows until their order is safe.
+    const edit = { ...block, text: { ...block.text } }
+    deleteTextFromBlock(edit, ids)
+    if (!block.storedTextOrder && block.textItems.length > 1) {
+        const authors = doc.authorTable()
+        const prior = expandRootTextSequence(block.textItems, replayChars, authors)
+        const order = prior.orderedIds()
+        const roots = (items: TextItem[]) => items.filter(item => isEndMarker(item.leftId) && isEndMarker(item.rightId)).length
+        const prefix = block.textItems.length < edit.textItems.length && roots(block.textItems) < roots(edit.textItems)
+        const ignored = block.textItems.some(row => !chronologicalTextRow(row))
+        const snapshot = usesStoredTextOrder(edit.textItems, authors)
+        if (ignored && snapshot) throw new RootTextOrderConflict('Reordering this text would reveal ignored rows on the tablet')
+        // Ignore movement of deleted IDs if the remaining visible characters keep their IDs and style.
+        if (ignored || preserveOrder(doc, edit, order, prefix || snapshot)) {
+            if (!edit.storedTextOrder) retireDisplacedEmptyRanges(edit, order)
+            // A requested formatting change can legitimately affect survivors.
+            for (const id of ids) {
+                const item = prior.getItem(id)
+                if (item && typeof item.value === 'number') prior.merge({ ...item, deletedLength: 1 })
+            }
+            checkSurvivors(prior, order, edit.text)
+        }
     }
+    block.textItems = edit.textItems
+    block.text.items = edit.text.items
+    if (edit.storedTextOrder) block.storedTextOrder = true
+    saveColumn(doc, block)
 }
 
-function preserveOrder(doc: RmDocument, block: RootTextBlock, order: CrdtId[], snapshot = false) {
+// If all clocks still increase, saving in physical order may fail to
+// force a snapshot. Equal-looking letters still have different anchors.
+function checkSurvivors(prior: CrdtSequence<string | number>, order: CrdtId[], edited: Text) {
+    const { expanded, ids } = rootTextView(edited)
+    function* visible(seq: CrdtSequence<string | number>, keys: CrdtId[]) {
+        const format = rootTextFormatState(seq, keys)
+        for (const id of keys) {
+            const row = seq.getItem(id)!
+            if (typeof row.value === 'number') format.advance(row)
+            else if (row.value && !expanded.getItem(id)?.deletedLength) {
+                yield { id, style: row.value === '\n' ? 0 : Number(format.bold) + 2 * Number(format.italic) }
+            }
+        }
+    }
+    const after = visible(expanded, ids)
+    for (const { id, style } of visible(prior, order)) {
+        const next = after.next()
+        if (next.done || !crdtIdEquals(id, next.value.id) || style !== next.value.style) {
+            throw new RootTextOrderConflict('Deleting this text would move or restyle other characters on the tablet')
+        }
+    }
+    if (!after.next().done) throw new RootTextOrderConflict('The deletion would change the remaining text')
+}
+
+function preserveOrder(doc: RmDocument, block: RootTextBlock, order: CrdtId[], snapshot = false): boolean {
     if (!snapshot) {
         const actual = block.text.items.orderedIds()
-        if (actual.length === order.length && order.every((id, i) => crdtIdEquals(id, actual[i]!))) return
+        if (actual.length === order.length && order.every((id, i) => crdtIdEquals(id, actual[i]!))) return false
+    }
+    if (block.textItems.some(row => !chronologicalTextRow(row))) {
+        throw new RootTextOrderConflict('Reordering this text would reveal ignored rows on the tablet')
     }
     saveTextInDisplayOrder(block, order)
     if (usesStoredTextOrder(block.textItems, doc.authorTable())) block.storedTextOrder = true
     reindex(block)
+    return true
+}
+
+// Deleting A from AB can move an empty pair after AB around B. If the
+// saved rows still have increasing clocks the tablet will replay the
+// original links. Retire only pairs that used to be adjacent and would
+// now style surviving text. Their clocks and origins stay in the file.
+function retireDisplacedEmptyRanges(block: RootTextBlock, before: CrdtId[]) {
+    const seq = block.text.items
+    const positions = new Map<string, number>()
+    let offset = 0
+    for (const id of seq.orderedIds()) {
+        const row = seq.getItem(id)!
+        if (row.deletedLength) continue
+        if (typeof row.value === 'number') positions.set(crdtIdKey(id), offset)
+        else if (row.value && row.value !== '\n') offset++
+    }
+    const empty: CrdtId[] = []
+    for (let i = 1; i < before.length; i++) {
+        const a = before[i - 1]!, b = before[i]!
+        const code = seq.get(a)
+        if ((code !== 1 && code !== 3) || a.part1 !== b.part1 || a.part2 + 1 !== b.part2 || seq.get(b) !== code + 1) continue
+        const start = positions.get(crdtIdKey(a)), end = positions.get(crdtIdKey(b))
+        if (start !== undefined && end !== undefined && start < end) empty.push(a, b)
+    }
+    if (empty.length) deleteTextFromBlock(block, empty)
 }
 
 function deleteTextFromBlock(block: RootTextBlock, ids: CrdtId[]): void {
@@ -432,6 +513,10 @@ function saveTextInDisplayOrder(block: RootTextBlock, order: CrdtId[]): void {
 }
 
 type TextCharacter = CrdtSequenceItem<string | number>
+
+function replayChars(item: TextItem): TextCharacter[] {
+    return chronologicalTextRow(item) ? charsIn(item) : []
+}
 
 function charsIn(item: TextItem): TextCharacter[] {
     return item.deletedLength === 0 && item.value === null ? [] : [...expandItem(item as TextCharacter)]

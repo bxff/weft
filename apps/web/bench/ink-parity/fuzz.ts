@@ -6,6 +6,7 @@ import { parseArgs } from "node:util";
 import { END_MARKER, PaperProPen, Pen, PenColor, RmDocument, type Line } from "@weft/rm-format";
 import { rasterizePaperProInk } from "@weft/rm-ink/paper-pro";
 import { compiledInk } from "@weft/rm-ink/paper-pro/compiled";
+import { explorer } from "./scenes";
 import { strokesFor } from "./strokes";
 
 const authorUuid = "88d9ec19-979a-4d44-8056-bfd889d42f93";
@@ -109,6 +110,32 @@ export function endpoints(index: number) {
   return page.serialize();
 }
 
+// Pack fresh short paths into the test area. Translate by whole pixels so
+// fractional positions survive, and skip editor-only placement and colours.
+export function mixed(seed: number) {
+  const draw = explorer(seed, "fixture");
+  const lines: Line[] = [];
+  // Sweep offsets on both sides of the central tile boundaries. A stroke
+  // can reach the next tile while all its sample centres stay in this one.
+  for (let row = -10; row <= 10; row++) {
+    for (let col = -9; col <= 9; col++) {
+      const x = col ? col * 69 : ((seed + 5 * (row + 10)) % 37) - 18;
+      const y = 1080 + (row ? row * 82 : ((seed + 7 * (col + 9)) % 37) - 18);
+      for (const { line, argb } of draw([]).strokes) {
+        if (line.points.length < 2 || argb !== undefined || line.grainOrigin || line.color === PenColor.WHITE) continue;
+        const dx = x - Math.round(line.points[0]!.x);
+        const dy = y - Math.round(line.points[0]!.y);
+        const points = line.points.map((p) => ({ ...p, x: Math.fround(p.x + dx), y: Math.fround(p.y + dy) }));
+        if (points.some((p) => Math.abs(p.x - x) > 25 || Math.abs(p.y - y) > 27)) continue;
+        lines.push({ ...line, points });
+      }
+    }
+  }
+  const page = RmDocument.empty(authorUuid);
+  page.appendLines(lines, { authorUuid });
+  return page.serialize();
+}
+
 // A hardware run compares the full test area, including white pixels.
 // The camera corresponds to an imported blank portrait notebook at 1×.
 export const generatedBounds = [125, 150, 1530, 1990] as const;
@@ -143,6 +170,7 @@ if (import.meta.main) {
     args: Bun.argv.slice(2),
     options: {
       endpoints: { type: "boolean" },
+      mixed: { type: "boolean" },
       captures: { type: "string" },
       repeat: { type: "string" },
       seed: { type: "string", default: "1" },
@@ -161,6 +189,7 @@ if (import.meta.main) {
   )
     throw Error("Expected a range of unsigned 32-bit seeds");
   if (!!values.captures !== !!values.repeat) throw Error("Supply both --captures and --repeat");
+  if (values.mixed && values.endpoints) throw Error("Choose either --mixed or --endpoints");
   if (values.endpoints && (start !== 1 || pages !== 9))
     throw Error("Endpoint mode uses one page for each of the nine tools");
   const paint = compiledInk(
@@ -170,10 +199,11 @@ if (import.meta.main) {
   );
   let count = 0;
   for (let seed = start; seed < start + pages; seed++) {
-    const bytes = values.endpoints ? endpoints(seed) : generate(seed);
+    const bytes = values.mixed ? mixed(seed) : values.endpoints ? endpoints(seed) : generate(seed);
     if (values.export) await Bun.write(join(values.export, seed.toString().padStart(10, "0") + ".rm"), bytes);
     const strokes = strokesFor(RmDocument.parse(bytes));
-    if (strokes.length !== (values.endpoints ? 323 : 108)) throw Error("Missing strokes at seed " + seed);
+    if (!strokes.length || (!values.mixed && strokes.length !== (values.endpoints ? 323 : 108)))
+      throw Error("Missing strokes at seed " + seed);
     if (values.captures && values.repeat) {
       const name = String(seed - start + 1).padStart(3, "0") + ".png";
       const first = join(values.captures, name),
@@ -185,6 +215,7 @@ if (import.meta.main) {
       await checkFrame(first, ref, worker);
       await checkFrame(second, ref, worker);
     }
+    let visible = false;
     for (const scale of [0.5, 0.75, 45 / 52, 1, 1.4375, 2, 5]) {
       const width = 769,
         height = 691;
@@ -192,7 +223,9 @@ if (import.meta.main) {
       const ref = rasterizePaperProInk(strokes, view);
       const expected = new Uint32Array(ref.buffer, ref.byteOffset, width * height);
       if (expected.length !== width * height) throw Error("Wrong reference size at seed " + seed);
-      if (expected.every((p) => p === 0xffffffff)) throw Error("Blank seed " + seed);
+      const blank = expected.every((p) => p === 0xffffffff);
+      if (blank && !values.mixed) throw Error("Blank seed " + seed);
+      visible ||= !blank;
       for (const [top, bottom] of [
         [0, height],
         [0, 231],
@@ -212,6 +245,7 @@ if (import.meta.main) {
       }
       count++;
     }
+    if (!visible) throw Error("Blank seed " + seed);
   }
   if (values.captures) console.log(`${pages} pages matched both Paper Pro captures`);
   console.log(

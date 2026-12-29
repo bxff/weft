@@ -79,6 +79,7 @@
         const load = (key: string, request?: AbortSignal) => book.read(version, key, request)
         const view = await pageView(selected, journal, load, pdf, active, viewer,
             () => load('templates'))
+        if (view.templates) view.templates.published = true
         if (signal.aborted || blocked) return
         view.assetFingerprint = name => book.fileFingerprint(version, selected + '/' + name)
         const draft = viewer ? undefined : book.localText(selected)

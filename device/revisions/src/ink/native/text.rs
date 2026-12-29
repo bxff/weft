@@ -477,8 +477,11 @@ impl Runs<'_> {
             })
             .collect();
         let spans: Ranges = old.0.iter().map(|(&id, r)| (id, r.end())).collect();
-        let mut result = head.partition(&cuts, stored)?;
-        let mut edits = self.partition(&cuts, stored)?;
+        // Partitioning here produces wire records directly. Save left-only
+        // splits even in clock order. Reciprocal links are internal replay
+        // evidence, and would hide the front fragment on the next read.
+        let mut result = head.partition(&cuts, true)?;
+        let mut edits = self.partition(&cuts, true)?;
         // Splitting a prefix can put a page in physical display order.
         // Preserve it. If both editors use display order, their shared
         // runs must occur in the same order before any peer additions.
@@ -925,6 +928,240 @@ impl<'a> Text<'a> {
                 };
                 !crate::codec::style::known(&raw[7..])
             })
+    }
+
+    // The tablet joins successive live literals before resolving peer
+    // origins. Send the reciprocal links as sparse evidence, keeping the
+    // original observation and every character ID intact.
+    fn continuations(&self, table: &Table, unchanged: bool) -> Option<BTreeMap<Key, Links>> {
+        let rows = &self.runs.0;
+        if rows.len() < 3 || self.runs.stored(table) {
+            return None;
+        }
+        let mut links = BTreeMap::new();
+        for run in rows.values() {
+            let l = run.links;
+            let end = (l.id.0, run.end());
+            let next = rows
+                .get(&end)
+                .filter(|r| r.links.left == (end.0, end.1 - 1));
+            // The ordering engine coalesces reciprocal links in the expanded
+            // replay graph. Materialized wire rows must still obey chronology.
+            if l.left.1 >= l.id.1 || l.right.1 >= l.id.1 && (l.right != end || next.is_none()) {
+                return None;
+            }
+            let Some(next) = next else {
+                continue;
+            };
+            if !run.value.is_empty()
+                && !next.value.is_empty()
+                && run.encoding != Encoding::Opaque
+                && next.encoding != Encoding::Opaque
+                && next.links.right == l.right
+            {
+                links.insert(end, l);
+            }
+        }
+        // Do not resend unaffected text on each pen edit. Retain evidence
+        // only if an interior origin would actually move an existing row.
+        let order = |selected: Option<&BTreeMap<Key, Links>>| {
+            let items = rows
+                .values()
+                .map(|run| {
+                    let mut l = run.links;
+                    let end = (l.id.0, run.end());
+                    if selected.is_some_and(|s| s.contains_key(&end)) {
+                        l.right = end;
+                    }
+                    changes::sequence_item(l, run.len, table)
+                })
+                .collect::<Vec<_>>();
+            crate::order::native_text_runs(&items, &[]).ok()
+        };
+        if links.is_empty() {
+            return None;
+        }
+        let joined = order(Some(&links))?;
+        if joined == order(None)? {
+            return None;
+        }
+        // A pen on an already merged page can otherwise echo the entire
+        // prefix again. Try only the boundaries named by another row,
+        // and accept them only if every projected piece stays in order.
+        if unchanged && links.len() > 1 {
+            let mut shared = BTreeMap::new();
+            for run in rows.values() {
+                let left = run.links.left;
+                let end = (left.0, left.1 + 1);
+                if end != run.links.id {
+                    if let Some(&l) = links.get(&end) {
+                        shared.insert(end, l);
+                    }
+                }
+            }
+            if !shared.is_empty()
+                && shared.len() < links.len()
+                && order(Some(&shared)).as_ref() == Some(&joined)
+            {
+                return Some(shared);
+            }
+        }
+        Some(links)
+    }
+
+    // The next writer can be offline and name the tail before seeing this
+    // append. Preserve that last boundary even when neither local view
+    // currently disagrees. Only accept a plain chronological extension.
+    fn append_links(&self, prior: &Self, table: &Table) -> Option<BTreeMap<Key, Links>> {
+        let old = &prior.runs.0;
+        let rows = &self.runs.0;
+        if rows.len() <= old.len()
+            || self.runs.stored(table)
+            || old
+                .values()
+                .any(|r| r.links.left.1 >= r.links.id.1 || r.links.right.1 >= r.links.id.1)
+            || self.has_extra()
+            || prior.has_extra()
+            || !rows.values().take(old.len()).eq(old.values())
+        {
+            return None;
+        }
+        let mut last = old.last()?.1;
+        require(!last.value.is_empty() && last.links.right == END)?;
+        let mut links = BTreeMap::new();
+        for next in rows.values().skip(old.len()) {
+            let end = (last.links.id.0, last.end());
+            require(
+                next.links.id == end
+                    && next.links.left == (end.0, end.1 - 1)
+                    && next.links.right == END
+                    && !next.value.is_empty(),
+            )?;
+            links.insert(end, last.links);
+            last = next;
+        }
+        Some(links)
+    }
+
+    // An erase can hide a former continuation and a new peer can expose
+    // one for the first time. Check both chronological observations.
+    pub(super) fn signed_difference(
+        &self,
+        prior: Option<&Self>,
+        table: &Table,
+        plain_root: bool,
+    ) -> Option<Result<Vec<u8>, &'static str>> {
+        let mut links = prior
+            .and_then(|old| old.continuations(table, old.runs == self.runs))
+            .unwrap_or_default();
+        if prior.is_none_or(|old| old.runs != self.runs && !old.runs.stored(table)) {
+            if let Some(incoming) = self.continuations(table, false) {
+                links.extend(incoming);
+            }
+        }
+        let append = links.is_empty();
+        if append {
+            require(plain_root)?;
+            links = self.append_links(prior?, table)?;
+        }
+        let mut joined = BTreeMap::new();
+        let mut edit = prior.map_or_else(|| self.clone(), |old| self.difference(old));
+        // Replay removes the reciprocal edge when a previous observation
+        // proves a split. A new suffix has no such observation. Keep its
+        // contiguous literals as one insertion so a mixture of links
+        // cannot break that same word again on reopen.
+        {
+            let mut absorbed = BTreeSet::new();
+            let mut chain = None;
+            for (&end, l) in &links {
+                if prior.is_some_and(|old| {
+                    old.runs.0.contains_key(&l.id) || old.runs.0.contains_key(&end)
+                }) {
+                    continue;
+                }
+                let first = edit.runs.0.get(&l.id)?;
+                let next = edit.runs.0.get(&end)?;
+                if first.encoding != Encoding::Plain || next.encoding != Encoding::Plain {
+                    continue;
+                }
+                let head = match chain {
+                    Some((head, last)) if last == l.id => head,
+                    _ => l.id,
+                };
+                let value = joined.entry(head).or_insert_with(|| first.value.to_owned());
+                value.push_str(next.value);
+                absorbed.insert(end);
+                chain = Some((head, end));
+            }
+            edit.runs.0.retain(|id, _| !absorbed.contains(id));
+            links.retain(|_, l| !absorbed.contains(&l.id) && !joined.contains_key(&l.id));
+            for (id, value) in &joined {
+                if !crate::codec::safe_literal(value.as_bytes()) {
+                    if append {
+                        return None;
+                    }
+                    return Some(Err("Cannot preserve text order across this UTF-8 boundary"));
+                }
+                let run = edit.runs.0.get_mut(id)?;
+                run.value = value;
+                run.len = value.encode_utf16().count() as u64;
+            }
+        }
+        for mut current in self.runs.0.values().copied() {
+            let start = current.links.id;
+            let end = (start.0, current.end());
+            let Some(old) = links.remove(&end) else {
+                continue;
+            };
+            // An erase can partition the old prefix. Keep the final
+            // piece at its original boundary, even if it is a tombstone.
+            let left = if start == old.id {
+                old.left
+            } else {
+                (start.0, start.1.checked_sub(1)?)
+            };
+            if start.1 < old.id.1
+                || current.links.left != left
+                || current.links.right != old.right
+                || current.encoding == Encoding::Opaque
+            {
+                return None;
+            }
+            // The original retains its UTF-8 signature. Repeating it on
+            // the witness would also pin every new writer slot.
+            if current.encoding == Encoding::Utf8Bom
+                && prior.is_some_and(|p| p.runs.0.get(&start) == Some(&current))
+            {
+                current.wire = &[];
+                current.encoding = Encoding::Plain;
+            }
+            if append && current.len > 1 {
+                // The earlier observation supplies the rest. A new slice
+                // must begin at a scalar and cannot start with a BOM.
+                // Keep at most two scalars to cover a final U+FEFF.
+                let (at, _) = current
+                    .value
+                    .char_indices()
+                    .rev()
+                    .take(2)
+                    .find(|&(_, ch)| ch != '\u{feff}')?;
+                current.value = &current.value[at..];
+                current.len = current.value.encode_utf16().count() as u64;
+                current.links.id = (start.0, end.1 - current.len);
+                if at > 0 {
+                    current.links.left = (start.0, current.links.id.1 - 1);
+                }
+            }
+            current.links.right = end;
+            edit.runs.0.insert(current.links.id, current);
+        }
+        require(links.is_empty())?;
+        if edit.has_extra() {
+            return Some(Err("Cannot preserve text order with this page extension"));
+        }
+        let mut writer = Writer::default();
+        edit.write(&mut writer);
+        Some(Ok(writer.data))
     }
 
     pub(super) fn difference(&self, old: &Self) -> Self {

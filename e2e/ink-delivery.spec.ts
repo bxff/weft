@@ -2,6 +2,7 @@ import { expect, type Page } from '@playwright/test'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { polylineToPoints } from '../packages/rm-ink/src/pure'
 import { createLibrary, openNotebook, test } from './notebook'
+import { directoryId, notebookAppend } from './v3'
 
 type Editor = Parameters<typeof import('../apps/web/src/lib/tldraw/ink-ownership').paperProPaint>[0]
 
@@ -30,6 +31,12 @@ async function holdPaint(page: Page, count: number) {
     await page.waitForFunction(() => 'editor' in window)
     const detail = page.locator('[data-weft-ink-ready] canvas[data-weft-paper-pro-ink][data-camera]')
     await expect(detail).toBeVisible()
+    // The first move gets a new native line ID on save. Hold its bitmap
+    // across that boundary before checking the next dense-page edit.
+    const directory = directoryId(page)
+    const saved = count >= 160
+        ? page.waitForResponse(r => r.ok() && notebookAppend(r.request(), directory))
+        : undefined
     const burst = await detail.evaluateHandle((canvas: HTMLCanvasElement) => {
         const editor = (window as unknown as { editor: Editor }).editor
         const lines = editor.getCurrentPageShapesSorted().filter(s => s.type === 'draw')
@@ -68,7 +75,7 @@ async function holdPaint(page: Page, count: number) {
             restore: () => { Worker.prototype.postMessage = original },
         }
     })
-    await expect.poll(() => burst.evaluate(b => b.held())).toBe(true)
+    await Promise.all([saved, expect.poll(() => burst.evaluate(b => b.held())).toBe(true)])
     return { burst, detail }
 }
 

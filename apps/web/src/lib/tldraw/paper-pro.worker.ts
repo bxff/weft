@@ -1,17 +1,22 @@
+import { paperViewport, type InkPaper, type InkHighlight } from './pdf-ink'
 import { inkBitmapWriter, presentOnSheet } from './ink-bitmap'
-import { hasPaperProGrain, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
-import { PenColor, type Line } from '@weft/rm-format'
+import { paintReturnedInk, returnSurface } from './return-ink'
+import { sameSnapshot, hasPaperProGrain, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
+import { Pen, PenColor, type Line } from '@weft/rm-format'
+import { PAPER_PRO_SCREEN_WIDTH } from '@weft/rm-ink/sheet'
 import { clearOutsideViewport, createGlyphRaster } from './native-glyph-raster.mjs'
 import type { InkBand } from './ink-band.worker'
 import type { NotesTextPaint, NotesFacePhase } from './native-notes-text'
 import type { NativeNotesRaster } from './native-font-profile'
 
 export type PackedStroke = { line: Omit<Line, 'points'>; points: Float64Array }
-type Scene = { revision: number; foreground?: number; notes?: NotesTextPaint; order: { id: number; argb?: number }[]; insert: { id: number; stroke: PackedStroke }[] }
-export type NotesCamera = NativeCamera & { facePhases?: Record<string, NotesFacePhase>; landscape?: boolean }
-type RasterRequest = Scene | { id: number; camera: NotesCamera; skipEmpty?: boolean; liveInk?: boolean; retain?: { baseId?: number } }
-export type InkRequest = RasterRequest | { primeNotesRaster: NativeNotesRaster }
-type Entry = { line: Line; left: number; right: number; top: number; bottom: number }
+type Scene = { revision: number; highlights?: InkHighlight[]; foreground?: number; notes?: NotesTextPaint; order: (Omit<NativeStroke, 'line'> & { id: number })[]; insert: { id: number; stroke: PackedStroke }[] }
+export type NotesCamera = NativeCamera & { facePhases?: Record<string, NotesFacePhase> }
+type RasterRequest = Scene | { id: number; camera: NotesCamera; paperText?: ImageBitmap; skipEmpty?: boolean; liveInk?: boolean; retain?: { baseId?: number } }
+export type InkRequest = RasterRequest | { primeNotesRaster: NativeNotesRaster } | { paper: InkPaper }
+let paper: InkPaper | undefined
+let highlights: InkHighlight[] = []
+type Entry = { line: Line; left: number; right: number; top: number; bottom: number; outline?: { width: number; pad: number } }
 let foreground: number | undefined
 let notes: NotesTextPaint | undefined
 let wasmUrl: string | undefined
@@ -29,7 +34,7 @@ let retainedInk: {revision: number; viewKey: string; paint: ReturnType<typeof re
 function unpack({ line, points: packed }: PackedStroke): Entry {
     const points = []
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
-    let pad = 32 + Math.abs(line.thicknessScale) * 20
+    let maxWidth = 0
     for (let i = 0; i < packed.length; i += 6) {
         const x = packed[i]!, y = packed[i + 1]!, width = packed[i + 4]!
         points.push({ x, y, speed: packed[i + 2]!, direction: packed[i + 3]!, width, pressure: packed[i + 5]! })
@@ -37,9 +42,14 @@ function unpack({ line, points: packed }: PackedStroke): Entry {
         right = Math.max(right, x)
         top = Math.min(top, y)
         bottom = Math.max(bottom, y)
-        pad = Math.max(pad, Math.abs(width) + 32)
+        maxWidth = Math.max(maxWidth, Math.abs(width))
     }
-    return { line: { ...line, points }, left: left - pad, right: right + pad, top: top - pad, bottom: bottom + pad }
+    const pad = 32 + Math.max(Math.abs(line.thicknessScale) * 20, maxWidth)
+    const outline = line.tool === Pen.ERASER_AREA || line.tool === Pen.ZOOM || line.tool === Pen.SELECTION
+    return {
+        line: { ...line, points }, left: left - pad, right: right + pad, top: top - pad, bottom: bottom + pad,
+        ...(outline && { outline: { width: maxWidth, pad } }),
+    }
 }
 
 function browserFace(directory: string, name: string): Promise<string> {
@@ -119,20 +129,22 @@ async function drawBrowserGlyphs(frame: ImageData, text: NotesTextPaint, x: numb
         for (let from = row * tileWidth * 4 + 3; from < end; from += 4, to += 4) {
             const coverage = overlay[from]!
             if (!coverage) continue
-            const gray = Math.round(frame.data[to]! * (255 - coverage) / 255)
-            frame.data.fill(gray, to, to + 3)
+            if (paper) {
+                for (let c = to; c < to + 3; c++)
+                    frame.data[c] = Math.round(frame.data[c]! * (255 - coverage) / 255)
+            } else frame.data.fill(Math.round(frame.data[to]! * (255 - coverage) / 255), to, to + 3)
         }
     }
     return frame
 }
 
-// A Paper Pro paints a 1620 × 2160 logical sheet into a 1632 × 2154 framebuffer.
-// A native landscape viewport has the extra twelve rows outside the active
-// area. Use a bottom-aligned fit paint for the cold landscape cache seed.
+// The fit pass seeds the glyph cache. Its translation is independent of
+// the active framebuffer used for final presentation.
 function nativeNotesViewport(camera: NotesCamera) {
     const landscape = camera.landscape
     const fit = landscape ? {x:2160/2,y:1632-2160,scale:1} : {x:1620/2,y:0,scale:1}
-    const clip = landscape ? {left:0,top:1632-1620,right:2154,bottom:1632} : undefined
+    const clip = landscape && camera.width === 2154 && camera.height === 1632
+        ? {left:0,top:0,right:camera.width,bottom:PAPER_PRO_SCREEN_WIDTH} : undefined
     return { fit, clip, tileWidth: landscape ? 1080 : 810, tileHeight: landscape ? 810 : 1080 }
 }
 
@@ -141,13 +153,14 @@ function glyphRaster(config: NativeNotesRaster) {
         wasmUrl = config.wasmUrl
         drawNativeText = createGlyphRaster({
             wasmUrl,
+            weights: config.weights,
             fontUrl: (name: string) => config.fontBase + name + '.ttf',
         })
     }
     return drawNativeText
 }
 
-async function paintNotes(text: NotesTextPaint, camera: NotesCamera, retain?: { id: number; baseId?: number }) {
+async function paintNotes(text: NotesTextPaint, camera: NotesCamera, retain?: { id: number; baseId?: number }, backing?: ImageData) {
     const { textOrigin } = text
     const rasterizer = glyphRaster(text.raster)
     const { scale } = camera
@@ -166,14 +179,17 @@ async function paintNotes(text: NotesTextPaint, camera: NotesCamera, retain?: { 
         const fitY = (textY + y) * fit.scale
         return { ...glyph, x: fit.x + fitX, y: fit.y + fitY, tileX: Math.floor(fitX / tileWidth), tileY: Math.floor(fitY / tileHeight) }
     }).sort((a, b) => a.tileY - b.tileY || a.tileX - b.tileX || Number(a.marker) - Number(b.marker))
-    const boxes = text.boxes.map(box => ({ x: baseX + box.x * scale, y: baseY + box.y * scale, size: box.size * scale }))
+    const boxes = text.boxes.map(box => ({
+        x: baseX + box.x * scale, y: baseY + box.y * scale, size: box.size * scale,
+        scriptBox: box.scriptBox, checked: box.checked, height: box.height === undefined ? undefined : box.height * scale,
+    }))
     const captured = camera.facePhases
     const activeFaces = captured && new Set(text.glyphs.map(glyph => glyph.font))
     const phases = captured && Object.fromEntries(
         Object.entries(captured).filter(([font]) => activeFaces?.has(font)),
     )
     const raster = await rasterizer({
-        rows, fitRows, boxes, textOrigin, camera, w: width, h: height, scale, retain,
+        rows, fitRows, boxes, missingGlyphs: text.raster.missingGlyphs, textOrigin, camera, w: width, h: height, scale, retain, backing,
         measuredGlyphPhases: phases ?? {},
     })
     if (raster.frame && text.browserGlyphs.length) await drawBrowserGlyphs(raster.frame, text, baseX, baseY, scale)
@@ -201,7 +217,22 @@ function postNotes(id: number, pixels: Uint8ClampedArray, hasGrain: boolean, sta
 
 // Bounds are in page coordinates. Changing the budget changes the extent we
 // prepaint, never the scale used to generate stroke edges or Pencil grain.
-let sceneBounds: NativeRasterRegion
+let pageBounds: NativeRasterRegion
+let hasOutlines = false
+
+// The three saved dashed outlines unscale the feathered nib. At low zoom
+// its radius in screen pixels can exceed the packed page-space padding.
+// Use the same extent for pan coverage, viewport culling and worker bands.
+function atViewScale(s: SceneStroke, scale: number): SceneStroke {
+    if (!s.outline) return s
+    // visitSolidTriangles adds a 0.75 px feather to the diameter before
+    // dividing out the scale. Leave one extra pixel for rounding.
+    const radius = (s.outline.width / 4 + 0.75 / scale) / 2
+    const extra = (radius + 1) / scale - s.outline.pad
+    if (extra <= 0) return s
+    return { ...s, left: s.left - extra, right: s.right + extra, top: s.top - extra, bottom: s.bottom + extra }
+}
+
 function boundsOf(strokes: Entry[]) {
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
     for (const s of strokes) {
@@ -221,7 +252,10 @@ async function paintInkBitmap(strokes: SceneStroke[], camera: NotesCamera) {
     const {width, height, scale} = camera
     const count = Math.min(3, Math.max(1, (navigator.hardwareConcurrency || 2) - 2), Math.ceil(height / 256))
     const single = () => writeBitmap(strokes, camera, foreground)
-    if (strokes.length < 160 || count < 2 || !parallelInk || typeof Worker === 'undefined') return single()
+    // A culled child may still replace its parent's eraser snapshot in a
+    // neighbouring tile. Keep the complete sequence for the rasterizer.
+    if (strokes.length < 160 || count < 2 || !parallelInk || typeof Worker === 'undefined' ||
+        strokes.some(s => s.layerBounds)) return single()
     const surface = inkSurface ??= new OffscreenCanvas(width,height)
     if (surface.width !== width) surface.width = width
     if (surface.height !== height) surface.height = height
@@ -236,7 +270,7 @@ async function paintInkBitmap(strokes: SceneStroke[], camera: NotesCamera) {
         }
         const {worker} = band
         const order = part.map(s => s.id)
-        const insert: InkBand['insert'] = part.filter(s => !band.ids.has(s.id)).map(s => [s.id,{line:s.line,argb:s.argb}])
+        const insert: InkBand['insert'] = part.filter(s => !band.ids.has(s.id)).map(s => [s.id,{line:s.line,argb:s.argb,layer:s.layer,layerBounds:s.layerBounds}])
         band.ids = new Set(order)
         return new Promise<void>((resolve, reject) => {
             worker.onmessage = ({data}: MessageEvent<ImageBitmap | null>) => {
@@ -267,7 +301,8 @@ async function paintInkBitmap(strokes: SceneStroke[], camera: NotesCamera) {
     return surface.transferToImageBitmap()
 }
 
-async function paintLiveInk(id: number, view: NotesCamera) {
+async function paintLiveInk(id: number, view: NotesCamera, scene: SceneStroke[]) {
+    const sceneBounds = hasOutlines ? boundsOf(scene) : pageBounds
     const {scale} = view
     let coverage = {
         left: -view.x, right: view.width - view.x,
@@ -295,39 +330,51 @@ async function paintLiveInk(id: number, view: NotesCamera) {
     const width = Math.min(coverage.right, Math.ceil(bounds.right * scale)) + x
     const height = Math.min(coverage.bottom, Math.ceil(bounds.bottom * scale)) + y
     const camera = {...view, x, y, width, height}
-    const bitmap = await paintInkBitmap(strokes,camera)
+    const bitmap = await paintInkBitmap(scene.some(s => s.layerBounds) ? scene : strokes,camera)
     self.postMessage({id,bitmap,camera,coverage,sceneBounds},{transfer:[bitmap]})
 }
 
 async function onInkRequest(data: RasterRequest) {
     if ('order' in data) {
+        highlights = data.highlights ?? []
         foreground = data.foreground
         notes = data.notes
         for (const { id, stroke } of data.insert) lines.set(id, unpack(stroke))
         const retained = new Map<number, Entry>()
-        const next = data.order.map<SceneStroke>(({ id, argb }) => {
+        const next = data.order.map<SceneStroke>(({ id, argb, layer, layerBounds }) => {
             const entry = lines.get(id)!
             retained.set(id, entry)
-            return foreground === undefined ? { ...entry, id, argb } :
-                { ...entry, id, line: { ...entry.line, color: PenColor.BLACK } }
+            return foreground === undefined ? { ...entry, id, argb, layer, layerBounds } :
+                { ...entry, id, layer, layerBounds, line: { ...entry.line, color: PenColor.BLACK } }
         })
         if (next.length !== scene.length ||
-            next.some((entry, i) => entry.line !== scene[i]?.line || entry.argb !== scene[i]?.argb)) inkRevision++
+            next.some((entry, i) => entry.line !== scene[i]?.line || entry.argb !== scene[i]?.argb || !sameSnapshot(entry, scene[i]!))) inkRevision++
         for (const band of bands) band?.ids.clear()
         scene = next
-        sceneBounds = boundsOf(next)
+        hasOutlines = next.some(s => s.outline)
+        pageBounds = boundsOf(next)
         lines = retained
         return
     }
     const { camera, id } = data
     try {
+        if (paper) {
+            const started = performance.now()
+            const surface = paperViewport(paper, camera, data.paperText)
+            if (notes) await paintNotes(notes, camera, undefined, surface.frame)
+            const pixels = surface.compose(scene, highlights)
+            self.postMessage({ id, pixels, notes: !!notes || !!data.paperText, paintMs: performance.now() - started,
+                workerAt: performance.timeOrigin + started }, { transfer: [pixels.buffer] })
+            return
+        }
+        const projected = hasOutlines ? scene.map(s => atViewScale(s, camera.scale)) : scene
         if (data.liveInk && !notes) {
             noteBase = undefined
             retainedInk = undefined
-            await paintLiveInk(id, camera)
+            await paintLiveInk(id, camera, projected)
             return
         }
-        const visible = scene.filter(s => s.right * camera.scale + camera.x >= -4 &&
+        const visible = projected.some(s => s.layerBounds) ? projected : projected.filter(s => s.right * camera.scale + camera.x >= -4 &&
             s.left * camera.scale + camera.x <= camera.width + 4 && s.bottom * camera.scale + camera.y >= -4 &&
             s.top * camera.scale + camera.y <= camera.height + 4)
         const started = performance.now()
@@ -335,7 +382,8 @@ async function onInkRequest(data: RasterRequest) {
         if (notes) {
             const clip = nativeNotesViewport(camera).clip
             const viewKey = JSON.stringify([camera, clip])
-            const retain = data.retain && !notes.browserGlyphs.length ? {
+            const repaint = visible.length ? returnSurface(notes.repaint, camera) : undefined
+            const retain = !repaint && data.retain && !notes.browserGlyphs.length ? {
                 id,
                 baseId: noteBase && noteBase.inkRevision === inkRevision &&
                     noteBase.viewKey === viewKey && noteBase.id === data.retain.baseId ? noteBase.id : undefined,
@@ -345,7 +393,10 @@ async function onInkRequest(data: RasterRequest) {
             const inkStarted = performance.now()
             noteBase = retain ? {id, inkRevision, viewKey} : undefined
             if (frame) {
-                if (data.retain) {
+                if (repaint) {
+                    retainedInk = undefined
+                    paintReturnedInk(visible, camera, frame.data, repaint)
+                } else if (data.retain) {
                     if (!retainedInk || retainedInk.revision !== inkRevision || retainedInk.viewKey !== viewKey) {
                         retainedInk = {revision: inkRevision, viewKey, paint: retainPaperProInk(visible, camera)}
                     }
@@ -382,6 +433,11 @@ async function onInkRequest(data: RasterRequest) {
 }
 
 self.onmessage = ({ data }: MessageEvent<InkRequest>) => {
+    if ('paper' in data) {
+        paper?.bitmap.close()
+        paper = data.paper
+        return
+    }
     if ('primeNotesRaster' in data) {
         // The actual paint request reports initialization errors through the
         // ordinary fallback. Priming must never publish an empty frame.

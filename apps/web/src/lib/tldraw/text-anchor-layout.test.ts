@@ -5,6 +5,7 @@
  * step(32->64) = 163.15625.
  */
 import { expect, test } from 'bun:test'
+import { addInkGroup } from '../../../../../fixtures/text-group'
 import { layoutText, metricsFor, penPositions, PARA_STRIDE_INK, type MeasureFn } from './text-metrics'
 import { paragraphsToRichText } from './device-text-richtext'
 import { buildSvgLines, svgContentBounds } from './device-text-svg'
@@ -90,8 +91,7 @@ function sentinelDocument(anchor = ANCHOR_TEXT_START, firstStyle = 2, text = '\n
     createRootText(doc)
     if (text) insertText(doc, null, text, { authorUuid: author })
     setParagraphStyle(doc, crdtId(0, 0), firstStyle, { authorUuid: author })
-    const group = doc.blocks.find((b) => b.type === 'treeNode' && b.nodeId.part2 === 11)!
-    if (group.type !== 'treeNode') throw new Error('missing layer')
+    const group = addInkGroup(doc, author)
     const ts = crdtId(1, 1000)
     group.anchorId = lww(ts, anchor)
     group.anchorType = lww(ts, 2)
@@ -100,7 +100,12 @@ function sentinelDocument(anchor = ANCHOR_TEXT_START, firstStyle = 2, text = '\n
     return RmDocument.parse(doc.serialize())
 }
 
-test('Mako START regression: heading/body empty paragraphs anchor at y=334, not 367.59375', () => {
+function groupOffset(doc: RmDocument) {
+    const [g] = doc.anchoredGroups()
+    return computeAnchorOffsets(doc, measure).get(crdtIdKey(g!.nodeId))
+}
+
+test('the START of a blank heading stays on its first baseline', () => {
     // Reconstruct only the relevant metadata; no private handwriting fixture.
     const doc = sentinelDocument()
     const bytes = doc.serialize()
@@ -108,14 +113,121 @@ test('Mako START regression: heading/body empty paragraphs anchor at y=334, not 
     expect(group.anchorType).toBe(2)
     expect(computeAnchorOffsets(doc, measure).get(crdtIdKey(group.nodeId))).toEqual({
         dx: -464,
-        dy: 334,
+        dy: 297.1875,
     })
     expect(doc.serialize()).toEqual(bytes)
 })
 
-test('body/body START follows the second paragraph top without adding its baseline', () => {
+test('a second body paragraph leaves START on the first row', () => {
     const doc = sentinelDocument(ANCHOR_TEXT_START, 1)
-    expect(computeAnchorOffsets(doc, measure).get('0:11')?.dy).toBe(303.546875)
+    expect(groupOffset(doc)?.dy).toBe(267.59375)
+})
+
+test('a layer anchor alone never requires a font or changes the saved page', () => {
+    const doc = RmDocument.empty(sentinelAuthor)
+    createRootText(doc)
+    insertText(doc, null, 'A 𐐀 B', { authorUuid: sentinelAuthor })
+    const id = crdtIdKey(doc.defaultLayerId()!)
+    const layer = doc.blocks.find(b => b.type === 'treeNode' && crdtIdKey(b.nodeId) === id)
+    if (layer?.type !== 'treeNode') throw Error('missing layer')
+    const ts = crdtId(1, 1000)
+    layer.anchorId = lww(ts, ANCHOR_TEXT_END)
+    layer.anchorType = lww(ts, 2)
+    layer.anchorOriginX = lww(ts, -464)
+    layer.anchorThreshold = lww(ts, 35)
+    const bytes = doc.serialize()
+    const saved = RmDocument.parse(bytes)
+    expect(saved.anchoredGroups()).toHaveLength(1)
+    expect(computeAnchorOffsets(saved, () => { throw Error('no matching font') }).size).toBe(0)
+    expect(saved.serialize()).toEqual(bytes)
+})
+
+test('the tablet applies a text offset to a child, never a direct layer with identical metadata', () => {
+    const doc = sentinelDocument(ANCHOR_TEXT_END, 1, 'one\ntwo')
+    const layerId = crdtIdKey(doc.defaultLayerId()!)
+    const layer = doc.blocks.find(b => b.type === 'treeNode' && crdtIdKey(b.nodeId) === layerId)
+    const child = doc.blocks.find(b => b.type === 'treeNode' && b.anchorId)
+    if (layer?.type !== 'treeNode' || child?.type !== 'treeNode') throw Error('missing test nodes')
+    layer.anchorId = child.anchorId
+    layer.anchorType = child.anchorType
+    layer.anchorOriginX = child.anchorOriginX
+    layer.anchorThreshold = child.anchorThreshold
+    const round = RmDocument.parse(doc.serialize())
+    expect(round.anchoredGroups()).toHaveLength(2)
+    expect([...computeAnchorOffsets(round, measure)]).toEqual([
+        [crdtIdKey(child.nodeId), { dx: -464, dy: 337.140625 }],
+    ])
+})
+
+test('reopened descendants share their direct group frame even with their own anchor', () => {
+    const doc = sentinelDocument(ANCHOR_TEXT_END, 1, 'one')
+    const parent = doc.anchoredGroups()[0]!
+    const child = addInkGroup(doc, sentinelAuthor, parent.nodeId)
+    const grandchild = addInkGroup(doc, sentinelAuthor, child.nodeId)
+    const other = addInkGroup(doc, sentinelAuthor)
+    const dormant = addInkGroup(doc, sentinelAuthor, other.nodeId)
+    const stamp = doc.nextId(sentinelAuthor)
+    for (const group of [grandchild, dormant]) {
+        group.anchorId = lww(stamp, ANCHOR_TEXT_START)
+        group.anchorType = lww(stamp, 2)
+        group.anchorOriginX = lww(stamp, 30)
+        group.anchorThreshold = lww(stamp, 0)
+    }
+    const bytes = doc.serialize()
+    const saved = RmDocument.parse(bytes)
+    const check = (dy: number) => {
+        const offsets = computeAnchorOffsets(saved, measure)
+        expect(offsets.size).toBe(3)
+        for (const group of [parent, child, grandchild]) {
+            expect(offsets.get(crdtIdKey(group.nodeId))).toEqual({ dx: -464, dy })
+        }
+        expect(offsets.has(crdtIdKey(dormant.nodeId))).toBe(false)
+    }
+    check(267.59375)
+    expect(saved.serialize()).toEqual(bytes)
+    insertText(saved, null, 'first\n', { authorUuid: sentinelAuthor })
+    check(337.140625)
+})
+
+test('type 1 follows the pen, type 2 keeps the recorded x, and a missing id leaves the ink alone', () => {
+    const doc = sentinelDocument(ANCHOR_TEXT_START, 1, '\t\n\tZ')
+    const text = doc.rootTextBlock!.text
+    text.posX = -325.25
+    text.posY = 101.5
+    const [tab, lf, second, z] = rootTextCharPositions(text).map(c => c.id)
+    const node = doc.blocks.find(b => b.type === 'treeNode' && b.anchorId)
+    if (node?.type !== 'treeNode') throw Error('missing group')
+    const offset = (anchor: typeof ANCHOR_TEXT_END, type = 1) => {
+        node.anchorId = lww(crdtId(1, 1000), anchor)
+        node.anchorType = lww(crdtId(1, 1001), type)
+        return groupOffset(RmDocument.parse(doc.serialize()))
+    }
+    expect(offset(ANCHOR_TEXT_START)).toEqual({ dx: -321.25, dy: 135.09375 })
+    expect(offset(tab!)).toEqual({ dx: -321.25, dy: 135.09375 })
+    expect(offset(lf!)).toEqual({ dx: -273.25, dy: 135.09375 })
+    expect(offset(lf!, 2)).toEqual({ dx: -464, dy: 135.09375 })
+    expect(offset(second!)).toEqual({ dx: -321.25, dy: 204.640625 })
+    expect(offset(ANCHOR_TEXT_END)).toEqual({ dx: -273.25, dy: 204.640625 })
+    for (const type of [1, 2]) expect(offset(crdtId(1, 2000), type)).toBeUndefined()
+    deleteText(doc, [z!])
+    expect(offset(z!)).toEqual({ dx: -321.25, dy: 204.640625 })
+    deleteText(doc, [second!])
+    expect(offset(z!)).toEqual({ dx: -273.25, dy: 135.09375 })
+    deleteText(doc, [tab!, lf!])
+    expect(offset(lf!)).toEqual({ dx: -321.25, dy: 135.09375 })
+})
+
+test('the pen follows an explicit list indent on the first empty line', () => {
+    const doc = sentinelDocument(ANCHOR_TEXT_START, 1, '')
+    const child = doc.blocks.find(b => b.type === 'treeNode' && b.anchorId)
+    if (child?.type !== 'treeNode') throw Error('missing group')
+    child.anchorType = lww(crdtId(1, 1001), 1)
+    for (const indent of [0, 1, 2]) {
+        setParagraphStyle(doc, crdtId(0, 0), 1, { authorUuid: sentinelAuthor, indent })
+        expect(groupOffset(RmDocument.parse(doc.serialize()))).toEqual({
+            dx: -468 + 52 + 48 * indent, dy: 267.59375,
+        })
+    }
 })
 
 test('an anchor on either native clock of an astral character stays on the same wrapped line', () => {
@@ -126,7 +238,7 @@ test('an anchor on either native clock of an astral character stays on the same 
         const group = doc.blocks.find(b => b.type === 'treeNode' && b.anchorId)
         if (group?.type !== 'treeNode') throw Error('Missing anchored group')
         group.anchorId = lww(crdtId(1, 1000), crdtId(first.part1, clock))
-        return computeAnchorOffsets(RmDocument.parse(doc.serialize()), measure).get('0:11')!
+        return groupOffset(RmDocument.parse(doc.serialize()))!
     }
     expect(at(first.part2).dy).toBe(267.59375)
     expect(at(first.part2 + 1)).toEqual(at(first.part2))
@@ -147,7 +259,7 @@ test.each([
 ] as const)('type-2 END follows its native baseline with %s', (_, text, style, dy) => {
     const doc = sentinelDocument(ANCHOR_TEXT_END, style, text)
     const bytes = doc.serialize()
-    const offset = computeAnchorOffsets(doc, measure).get('0:11')!
+    const offset = groupOffset(doc)!
     expect(offset.dx).toBe(-464)
     // The independently measured heading baseline differs from the shared
     // heading layout by one 1/64-ink quantization unit.
@@ -166,7 +278,7 @@ test.each([1, 20])('type-2 END ignores a deleted last LF after %i live LF', (cou
     const group = read.blocks.find((block) => block.type === 'treeNode' && block.anchorId)
     if (group?.type !== 'treeNode') throw new Error('missing anchored group')
     group.anchorOriginX = lww(crdtId(1, 1000), -253.859375)
-    expect(computeAnchorOffsets(read, measure).get('0:11')).toEqual({
+    expect(groupOffset(read)).toEqual({
         dx: -253.859375,
         dy: count === 1 ? 267.59375 : 1588.984375,
     })
@@ -188,16 +300,16 @@ test.each([false, true])('long blank END survives tombstones and formatting (mix
     const bytes = doc.serialize()
     const round = RmDocument.parse(bytes)
     expect(rootTextCharPositions(round.rootTextBlock!.text).filter((pos) => pos.deleted)).toHaveLength(82)
-    expect(computeAnchorOffsets(round, measure).get('0:11')).toEqual({
+    expect(groupOffset(round)).toEqual({
         dx: -464,
         dy: mixed ? 1632.890625 : 1588.984375,
     })
     expect(round.serialize()).toEqual(bytes)
 })
 
-test('type-2 END on an implicit empty heading uses its baseline', () => {
+test('an explicitly plain empty paragraph has a body baseline', () => {
     const doc = sentinelDocument(ANCHOR_TEXT_END, 1, '')
-    expect(computeAnchorOffsets(doc, measure).get('0:11')).toEqual({ dx: -464, dy: 297.1875 })
+    expect(groupOffset(doc)).toEqual({ dx: -464, dy: 267.59375 })
     doc.blocks.splice(doc.blocks.findIndex((block) => block.type === 'rootText'), 1)
     expect(computeAnchorOffsets(doc, measure).size).toBe(0)
 })
@@ -205,19 +317,19 @@ test('type-2 END on an implicit empty heading uses its baseline', () => {
 test('empty heading places type-2 START and END on its baseline', () => {
     for (const id of [ANCHOR_TEXT_START, ANCHOR_TEXT_END]) {
         const doc = sentinelDocument(id, 2, '')
-        expect(computeAnchorOffsets(doc, measure).get('0:11')?.dy).toBe(297.1875)
+        expect(groupOffset(doc)?.dy).toBe(297.1875)
     }
 })
 
-test('single-paragraph START retains its existing fallback', () => {
+test('single-paragraph START uses the first baseline', () => {
     const doc = sentinelDocument(ANCHOR_TEXT_START, 1, 'body')
-    expect(computeAnchorOffsets(doc, measure).get('0:11')?.dy).toBe(337.140625)
+    expect(groupOffset(doc)?.dy).toBe(267.59375)
 })
 
 test('type-2 END below one visible heading follows the heading baseline', () => {
     const doc = sentinelDocument(ANCHOR_TEXT_END, 2, 'A sample heading')
     const original = doc.serialize()
-    expect(computeAnchorOffsets(doc, measure).get('0:11')).toEqual({
+    expect(groupOffset(doc)).toEqual({
         dx: -464,
         dy: 297.1875,
     })
@@ -229,7 +341,7 @@ test('legacy END without anchor type retains line-top placement on visible text'
     const group = doc.blocks.find((block) => block.type === 'treeNode' && block.anchorId)
     if (group?.type !== 'treeNode') throw new Error('missing anchored group')
     group.anchorType = null
-    expect(computeAnchorOffsets(doc, measure).get('0:11')?.dy).toBe(234)
+    expect(groupOffset(doc)?.dy).toBe(234)
 })
 
 test('styled text wraps using the painted advances', () => {
@@ -292,7 +404,8 @@ test('older browsers without Segmenter keep a Unicode paragraph intact', () => {
     try {
         Object.defineProperty(Intl, 'Segmenter', { configurable: true, value: undefined })
         expect(layoutText([para('🙂e\u0301🙂')], 10, measure).paras[0]!.lineStarts).toEqual([0])
-        expect(layoutText([para('abc')], 10, measure).paras[0]!.lineStarts).toEqual([0, 1, 2])
+        // A forced first grapheme leaves whole-word wrapping enabled.
+        expect(layoutText([para('abc')], 10, measure).paras[0]!.lineStarts).toEqual([0, 1])
     } finally {
         Object.defineProperty(Intl, 'Segmenter', descriptor)
     }
@@ -356,8 +469,7 @@ test('a native anchor after a shaped emoji follows the wrapped baseline and the 
     const doc = RmDocument.empty(author)
     createRootText(doc, { width })
     insertText(doc, null, text, { authorUuid: author })
-    const group = doc.blocks.find((b) => b.type === 'treeNode' && b.nodeId.part2 === 11)
-    if (group?.type !== 'treeNode') throw new Error('missing layer')
+    const group = addInkGroup(doc, author)
     const target = rootTextCharPositions(doc.tree().rootText!).at(-1)!
     expect(target.offset).toBe(text.length - 1)
     const stamp = crdtId(1, 1000)
@@ -367,8 +479,24 @@ test('a native anchor after a shaped emoji follows the wrapped baseline and the 
     group.anchorOriginX = lww(stamp, -464)
     const lines = buildSvgLines(paragraphsToRichText([para(text)]), width)
     expect(lines.map((line) => line.runs.map((run) => run.text).join(''))).toEqual(['A👩‍💻', 'B'])
-    expect(computeAnchorOffsets(RmDocument.parse(doc.serialize())).get('0:11')?.dy).toBeCloseTo(234 + lines[1]!.y, 5)
+    expect(computeAnchorOffsets(RmDocument.parse(doc.serialize())).get(crdtIdKey(group.nodeId))?.dy).toBeCloseTo(234 + lines[1]!.y, 5)
     const bounds = svgContentBounds(lines)!
     expect(bounds.x1).toBeCloseTo(lines[0]!.startX + penPositions('A👩‍💻', m).end, 8)
     expect(bounds.y1).toBe(lines[1]!.bottom)
+})
+
+test('a newline anchor stays before the discretionary dash on the previous row', () => {
+    const doc = sentinelDocument(ANCHOR_TEXT_END, 1, 'A\u00ad\nB')
+    const [a, shy, lf] = rootTextCharPositions(doc.rootTextBlock!.text)
+    const child = doc.blocks.find(b => b.type === 'treeNode' && b.anchorId)
+    if (child?.type !== 'treeNode') throw Error('missing group')
+    child.anchorType = lww(crdtId(1, 1000), 1)
+    const offset = (id: typeof ANCHOR_TEXT_END) => {
+        child.anchorId = lww(crdtId(1, 1001), id)
+        return groupOffset(RmDocument.parse(doc.serialize()))
+    }
+    const start = offset(a!.id)!
+    const before = offset(shy!.id)!
+    expect(before.dx - start.dx).toBe(penPositions('A', metricsFor(1)).end)
+    expect(offset(lf!.id)).toEqual(before)
 })

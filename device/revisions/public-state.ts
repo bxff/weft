@@ -42,31 +42,51 @@ async function pdfBackground(output: Snapshot, source: Frozen, indexes: number[]
 
 type ReadTemplates = () => Promise<Uint8Array | undefined>
 
-async function templates(output: Snapshot, names: Set<string>, load?: ReadTemplates) {
-    const selected = new Map<string, string>()
-    if (!names.size || !load) return selected
+async function templates(output: Snapshot, names: Map<string, string>, load: ReadTemplates) {
     const bytes = await load()
-    if (!bytes || bytes.length > 4 << 20) return selected
+    if (!bytes || bytes.length > 4 << 20) return
     const { templateImage } = await import('../../apps/web/src/lib/branches/template-image')
+    const { RmDocument } = await import('../../packages/rm-format/src/index')
+    const { notebookPaper } = await import('../../packages/rm-ink/src/sheet')
     const filesByName = decode(bytes)
+    const content = decode(output.get('content')!)
     const sheets: Record<string, string[]> = {}
+    const selected = new Map<string, string>()
+    const rejected = new Set<string>()
     let total = 0
-    for (const name of names) {
-        if (!Object.hasOwn(filesByName, name)) continue
-        const image = await templateImage(filesByName[name])
-        if (!image || total + image[2].length + 64 > 4 << 20) continue
-        // Neither the device that published this stock template nor a
-        // custom filename belongs in the audience's document.
-        const alias = 'Paper ' + (selected.size + 1)
-        selected.set(name, alias)
-        sheets[alias] = image
-        total += image[2].length + 64
+    for (const page of content.cPages.pages) {
+        const name = names.get(page.id)
+        if (!name || !Object.hasOwn(filesByName, name)) continue
+        const file = filesByName[name]
+        let pro = false
+        if (Array.isArray(file) && file[1] === 'template') {
+            try { pro = notebookPaper(RmDocument.parse(output.get(page.id + '/ink')!).blocks).pro }
+            catch { continue }
+        }
+        const key = (pro ? 'pro/' : 'legacy/') + name
+        if (rejected.has(key)) continue
+        let alias = selected.get(key)
+        if (!alias) {
+            const image = await templateImage(file, pro)
+            if (!image || total + image[2].length + 64 > 4 << 20) {
+                rejected.add(key)
+                continue
+            }
+            // No device ID, custom filename or program belongs in the snapshot.
+            alias = 'Paper ' + (selected.size + 1)
+            selected.set(key, alias)
+            sheets[alias] = image
+            total += image[2].length + 64
+        }
+        page.template.value = alias
     }
-    if (selected.size) output.set('templates', encode(sheets))
-    return selected
+    if (selected.size) {
+        output.set('templates', encode(sheets))
+        output.set('content', encode(content))
+    }
 }
 
-async function catalogue(source: Frozen, output: Snapshot, inspect = false, audience?: Frozen, load?: ReadTemplates,
+async function catalogue(source: Frozen, output: Snapshot, inspect = false, audience?: Frozen,
     focus?: ShareFocus) {
     const bytes = await read(source, 'content')
     if (!bytes) reject('catalogue')
@@ -110,15 +130,12 @@ async function catalogue(source: Frozen, output: Snapshot, inspect = false, audi
     if (inspect) return { ids, sparse: pdf }
     // A PDF never draws a notebook template, even if an old catalogue
     // still names one. Only look up sheets the owner sees on live pages.
-    const names = ids.map(id => {
+    const names = new Map<string, string>()
+    const pages = ids.map((id, i) => {
         const name = !pdf && sheets.get(id)?.template?.value
-        return typeof name === 'string' && name ? name : 'Blank'
+        if (typeof name === 'string' && name && name !== 'Blank') names.set(id, name)
+        return { id, fileIndex: pdf && indexes[i]! >= 0 ? indexes[i] : undefined, template: 'Blank' }
     })
-    const paper = await templates(output, new Set(names.filter(name => name !== 'Blank')), load)
-    const pages = ids.map((id, i) => ({
-        id, fileIndex: pdf && indexes[i]! >= 0 ? indexes[i] : undefined,
-        template: paper.get(names[i]!) ?? 'Blank',
-    }))
     const orientation = content.orientation === 'landscape' ? 'landscape' : 'portrait'
     const [, visible] = decode(new_catalogue(encode({ name: 'Shared', parent: '', createdTime: 0, pages, pdfPages, orientation })))
     if (audience) {
@@ -133,7 +150,7 @@ async function catalogue(source: Frozen, output: Snapshot, inspect = false, audi
     }
     if (focus?.only && !pdfPages) visible.orientation = orientation
     output.set('content', encode(visible))
-    return { ids, sparse: pdf }
+    return { ids, sparse: pdf, names }
 }
 
 async function image(source: Frozen, page: string, name: string) {
@@ -193,7 +210,7 @@ export async function publicState(source: Frozen, audience?: Frozen, load?: Read
     if (focus?.only && !preview) reject('source')
     if (audience && (!audience.stream.connection.shared || audience.stream.connection.guest)) reject('source')
     const output: Snapshot = new Map()
-    const { ids, sparse } = await catalogue(source, output, false, audience, load, focus)
+    const { ids, sparse, names } = await catalogue(source, output, false, audience, focus)
     for (const id of ids) {
         const assets = await page(source, id, output, sparse, false, preview)
         if (sparse && !output.has('pdf') && !output.has(id + '/ink')) {
@@ -216,6 +233,8 @@ export async function publicState(source: Frozen, audience?: Frozen, load?: Read
             }
         }
     }
+    // Size templates from the sanitized page that the audience will open.
+    if (names?.size && load) await templates(output, names, load)
     return output
 }
 

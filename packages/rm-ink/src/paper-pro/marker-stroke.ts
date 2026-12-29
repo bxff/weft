@@ -2,7 +2,7 @@ import { strokeCos, strokeSin } from "./stroke-angle";
 import { Pen, type Line, type Point } from "@weft/rm-format";
 import { multiplyAdd, pencilValueNoise } from "./pencil-fill";
 import type { PencilCamera } from "./pencil-stroke";
-import { nominalStrokeBounds } from "./stroke-bounds";
+import { nominalStrokeBounds, paperProTileSize } from "./stroke-bounds";
 import {
   rasterizeQuad,
   type RasterSpan,
@@ -22,25 +22,6 @@ function speedThreshold(rawSpeed: number): number {
   return f32(
     f32(1 - f32(smoothstep(f32(f32(speed - 3) / 97)) * f32(0.4))) * 255,
   );
-}
-
-// Marker geometry only reaches a recorded point's radius. Skip tiles that
-// cannot contain any vertex; keep Paintbrush's separate native culling rule.
-function markerBounds(line: Line, camera: PencilCamera) {
-  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-  for (const point of line.points) {
-    const r = Math.abs(point.width) / 8;
-    left = Math.min(left, point.x - r);
-    top = Math.min(top, point.y - r);
-    right = Math.max(right, point.x + r);
-    bottom = Math.max(bottom, point.y + r);
-  }
-  return {
-    left: Math.floor(left * camera.scale + camera.x) - 2,
-    top: Math.floor(top * camera.scale + camera.y) - 2,
-    right: Math.ceil(right * camera.scale + camera.x) + 2,
-    bottom: Math.ceil(bottom * camera.scale + camera.y) + 2,
-  };
 }
 
 /** Paintbrush v2 uses the same grain and mesh as Marker v2, with different point inputs. */
@@ -73,19 +54,23 @@ export function grainStrokeSpans(
   camera: PencilCamera,
   table: Uint8Array,
 ): RasterSpan[] {
-  if (line.points.length < 2) return [];
+  // Only exact repeats of the first saved position update the opening nib.
+  // A real move can still round to zero length in the tile.
+  let start = 0;
+  while (start + 1 < line.points.length &&
+    line.points[start + 1]!.x === line.points[0]!.x &&
+    line.points[start + 1]!.y === line.points[0]!.y) start++;
+  if (start + 1 >= line.points.length) return [];
+  const samples = start ? line.points.slice(start) : line.points;
   const spans: RasterSpan[] = [];
-  const width = 810;
-  const height = 1080;
+  const { width, height } = paperProTileSize(camera);
   const originX = Math.round(camera.x);
   const originY = Math.round(camera.y);
   const scale = f32(camera.scale);
   const lengthFrequency = f32(f32(0.02) / scale);
   const distanceFrequency = f32(1.5 / scale);
   const paintbrush = line.tool === Pen.PAINTBRUSH_2;
-  const bounds = paintbrush
-    ? nominalStrokeBounds(line, camera, 15)
-    : markerBounds(line, camera);
+  const bounds = nominalStrokeBounds(line, camera);
   const firstX =
     originX + Math.floor((Math.max(0, bounds.left) - originX) / width) * width;
   const firstY =
@@ -100,9 +85,9 @@ export function grainStrokeSpans(
       tileX < Math.min(camera.width, bounds.right);
       tileX += width
     ) {
-      const points = line.points.map((point) => ({
-        x: f32(point.x * camera.scale + camera.x - tileX),
-        y: f32(point.y * camera.scale + camera.y - tileY),
+      const points = samples.map((point) => ({
+        x: f32(point.x * camera.scale + (camera.x - tileX)),
+        y: f32(point.y * camera.scale + (camera.y - tileY)),
         ...(paintbrush
           ? paintbrushPoint(point, scale)
           : {
@@ -126,6 +111,8 @@ export function grainStrokeSpans(
           number,
           number,
         ];
+        // A collapsed span on the first tile column can still reach the scanner.
+        if (halfWidth === 0) return;
         const ratio = Math.abs(f32(v / halfWidth));
         const coverage =
           ratio < 0.5
@@ -133,10 +120,10 @@ export function grainStrokeSpans(
             : ratio > 1
               ? 0
               : f32(threshold * f32(1 - smoothstep(f32(f32(ratio - 0.5) * 2))));
-        const noise =
-          (table[table[y & 255]! + (x & 255)]! +
-            3 * pencilValueNoise(table, u, v)) >>
-          2;
+        // Interpolation can wrap on a narrow span. Mix its signed high
+        // word with the paper value before the unsigned division.
+        const grain = (pencilValueNoise(table, u, v) << 16) >> 16;
+        const noise = (table[table[y & 255]! + (x & 255)]! + 3 * grain) >>> 2;
         if (noise > coverage) return;
         let row = rows.get(y);
         if (!row) rows.set(y, (row = new Uint8Array(width)));
@@ -235,29 +222,36 @@ export function grainStrokeSpans(
         const dx = f32(point.x - previous.x);
         const dy = f32(point.y - previous.y);
         const length = f32(Math.sqrt(multiplyAdd(dx, dx, f32(dy * dy))));
-        if (!length) continue;
+        if (!length) {
+          if (dx || dy) {
+            point.length = previous.length;
+            previous = point;
+            previousSection = undefined;
+          }
+          continue;
+        }
         point.length = f32(previous.length + length);
         const nx = f32(-dy / length);
         const ny = f32(dx / length);
         const from = section(previous, nx, ny);
         const to = section(point, nx, ny);
-        if (!previousSection) {
+        if (previous === points[0]) {
           firstSection = from;
           if (!closed) roundCap(previous, from, true);
-        } else {
+        } else if (previousSection) {
           join(previous, previousSection, from);
         }
         quad(from, to);
         previous = point;
         previousSection = to;
       }
-      if (previousSection && firstSection) {
+      if (previousSection) {
         // The closing join keeps the final length and pressure on both edges.
-        if (closed) join(previous, previousSection, [
+        if (closed && firstSection) join(previous, previousSection, [
           [firstSection[0][0], firstSection[0][1], ...previousSection[0].slice(2)],
           [firstSection[1][0], firstSection[1][1], ...previousSection[1].slice(2)],
         ]);
-        else roundCap(previous, previousSection, false);
+        else if (!closed) roundCap(previous, previousSection, false);
       }
       for (const [y, row] of rows) {
         const left = row.indexOf(255);

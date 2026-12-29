@@ -6,6 +6,21 @@ export type Section = readonly [Vertex, Vertex];
 export type Triangle = readonly [Vertex, Vertex, Vertex];
 const f32 = Math.fround;
 
+// A one-ULP error in a scanline edge can include or exclude a whole pixel.
+export function edgeX(a: number, b: number, c: number): number {
+  const product = a * b;
+  const sum = product + c;
+  const rounded = f32(sum);
+  // The product of two floats is exact in a double. If the addition
+  // rounded onto a float32 midpoint, recover the lost bit with FastTwoSum.
+  const opposite = sum + (sum - rounded);
+  if (sum === rounded || f32(opposite) !== opposite) return rounded;
+  const error = Math.abs(product) >= Math.abs(c)
+    ? (product - sum) + c
+    : (c - sum) + product;
+  return (sum - rounded) * error > 0 ? opposite : rounded;
+}
+
 function sortClipVertices([a, b, c]: Triangle, axis: 0 | 1): Triangle {
   if (b[axis] < a[axis]) [a, b] = [b, a];
   if (a[axis] <= c[axis]) [b, c] = [c, b];
@@ -108,11 +123,15 @@ export function rasterizeTriangle(
   height: number,
   visit: (x: number, y: number, varyings: readonly number[]) => void,
   roundRight = Math.floor,
+  // On a revisited area-outline pixel, the dash phase stays in place.
+  accept?: (x: number, y: number) => boolean,
 ) {
   let [top, middle, bottom] = triangle;
   if (middle[1] < top[1]) [top, middle] = [middle, top];
+  // Swapping the two outer vertices preserves which distance reaches
+  // a folded cap when the first pair share a row.
+  if (bottom[1] < top[1]) [top, bottom] = [bottom, top];
   if (bottom[1] < middle[1]) [middle, bottom] = [bottom, middle];
-  if (middle[1] < top[1]) [top, middle] = [middle, top];
   if (top[1] === bottom[1]) return;
   // The scanline interpolates X and the varyings. Y is the independent axis.
   const componentCount = top.length - 1;
@@ -130,19 +149,21 @@ export function rasterizeTriangle(
   const long = gradient(top, bottom);
   function half(start: Vertex, end: Vertex, upper: boolean) {
     if (end[1] <= start[1]) return;
-    const firstY = Math.floor(f32(start[1] + 0.5));
+    // Use the same half-pixel shift at both ends. Adding 0.5 to the
+    // float just below 0.5 would round up and skip the tile's first row.
+    const firstY = Math.floor(f32(start[1] - 0.5)) + 1;
     const lastY = Math.floor(f32(end[1] - 0.5));
     if (firstY > lastY) return;
     const anchor = upper ? top : bottom;
     const short = gradient(start, end);
-    // A cap can fold onto itself. At equal slopes, the short edge
-    // supplies the upper half’s interpolated distance and pressure.
-    const longLeft = upper ? long[0]! < short[0]! : long[0]! >= short[0]!;
+    // A folded cap can cover the first tile column at zero span.
+    // On either half, use the short edge when the slopes tie.
+    const longLeft = upper ? long[0]! < short[0]! : long[0]! > short[0]!;
     const left = longLeft ? long : short;
     const right = longLeft ? short : long;
     const onEdge = (y: number, steps: number[]) => {
       const dy = f32(y + 0.5 - anchor[1]);
-      const result = [multiplyAdd(dy, steps[0]!, anchor[0])];
+      const result = [edgeX(dy, steps[0]!, anchor[0])];
       for (let i = 1; i < componentCount; i++) {
         result.push(multiplyAdd(dy, steps[i]!, anchor[i + 1]!));
       }
@@ -158,12 +179,10 @@ export function rasterizeTriangle(
         ? slope(leftAtSlope[i + 1]!, rightAtSlope[i + 1]!, span)
         : 0;
     }
-    const leftValues = onEdge(firstY, left);
-    let rightX = multiplyAdd(
-      f32(firstY + 0.5 - anchor[1]),
-      right[0]!,
-      anchor[0],
-    );
+    const leftValues = slopeY === firstY ? leftAtSlope : onEdge(firstY, left);
+    let rightX = slopeY === firstY
+      ? rightAtSlope[0]!
+      : edgeX(f32(firstY + 0.5 - anchor[1]), right[0]!, anchor[0]);
     // Visitors consume these values synchronously. Reset them at each row.
     const varyings = Array<number>(varyingCount);
     for (let y = firstY; y <= lastY; y++) {
@@ -175,6 +194,7 @@ export function rasterizeTriangle(
           varyings[i] = multiplyAdd(offset, across[i]!, leftValues[i + 1]!);
         }
         for (let x = firstX; x <= lastX; x++) {
+          if (accept && !accept(x, y)) continue;
           visit(x, y, varyings);
           for (let i = 0; i < varyingCount; i++) {
             varyings[i] = f32(varyings[i]! + across[i]!);

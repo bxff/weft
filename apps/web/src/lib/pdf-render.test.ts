@@ -23,6 +23,36 @@ function source(getPage: (index: number) => Promise<PDFPageProxy>) {
     }
 }
 
+test('fractional PDF bounds fill the same sheet in the editor and cover', async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'document')
+    const canvas = {
+        width: 0, height: 0, toDataURL: () => 'data:image/png,ok',
+        getContext: () => ({ getImageData: () => ({ data: new Uint8ClampedArray(4) }) }),
+    }
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: { createElement: () => canvas } })
+    try {
+        for (const [w, h] of [[445.375, 636.375], [636.375, 445.375], [612, 792]] as const) {
+            const page = {
+                getViewport: ({ scale }: { scale: number }) => ({ width: w * scale, height: h * scale }),
+                render({ viewport, transform = [1, 0, 0, 1, 0, 0] }: Parameters<PDFPageProxy['render']>[0]) {
+                    const [a, b, c, d, e, f] = transform!
+                    expect([b, c, e, f]).toEqual([0, 0, 0, 0])
+                    expect(a! * viewport.width).toBeCloseTo(Math.floor(viewport.width), 9)
+                    expect(d! * viewport.height).toBeCloseTo(Math.floor(viewport.height), 9)
+                    return { promise: Promise.resolve() }
+                },
+            } as unknown as PDFPageProxy
+            for (const preview of [false, true]) {
+                const image = await paintPage(page, signal(), preview)
+                expect([image.w, image.h]).toEqual([w, h])
+            }
+        }
+    } finally {
+        if (original) Object.defineProperty(globalThis, 'document', original)
+        else Reflect.deleteProperty(globalThis, 'document')
+    }
+})
+
 test('a cancelled PDF page never touches its canvas or retires a valid reader', async () => {
     const untouched = { getViewport() { throw Error('obsolete viewport') } }
     await expect(paintPage(untouched as any, AbortSignal.abort(), true)).rejects.toMatchObject({ name: 'AbortError' })

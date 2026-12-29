@@ -1,5 +1,5 @@
 // The stock glyph and checkbox raster shared by the reference and Notes workers.
-export function createGlyphRaster({wasmUrl, fontUrl}) {
+export function createGlyphRaster({wasmUrl, fontUrl, weights}) {
   let runtime
   const slots = new Map()
   const masks = new Map()
@@ -47,23 +47,44 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
       new Uint8Array(api.memory.buffer, offset, bytes.length).set(bytes)
       const slot = api.add_font(offset, bytes.length)
       if (slot < 0) throw Error('Invalid font ' + name)
+      const weight = weights?.[name]
+      if (weight !== undefined && (!Number.isSafeInteger(weight) || weight < 1 || weight > 1000 ||
+          typeof api.set_weight !== 'function' || api.set_weight(slot, weight))) {
+        throw Error('Unsupported font weight for ' + name)
+      }
       slots.set(name, slot)
     }
     return api
   }
   async function drawNativeText(data) {
     const start=performance.now(), {rows,w,h,scale}=data
+    const stock = data.missingGlyphs === 'stock-sdk-diagnostic-v1'
+    // Keep the ordinary indexed and cmap paths independent of glyph zero.
+    for (const { glyphId, stockNotdef, em, ch } of rows) {
+      if (stockNotdef !== undefined) {
+        if (!stock || glyphId !== 0 || scale !== 1 || ![32,36,46,64].includes(em) ||
+            (stockNotdef !== 'no-cmap' && stockNotdef !== 'upright-only' && stockNotdef !== 'unloaded-face') || [...ch].length !== 1)
+          throw Error('Invalid .notdef request')
+      } else if (glyphId !== undefined && (!Number.isSafeInteger(glyphId) || glyphId <= 0 || glyphId > 65535)) {
+        throw Error('Invalid glyph index')
+      }
+    }
+    for (const box of data.boxes) {
+      if (box.scriptBox !== undefined && (!stock || box.scriptBox !== true || scale !== 1 ||
+          ![32,36,46,64].includes(box.size) || box.height !== undefined || box.checked !== undefined ||
+          !Number.isFinite(box.x) || !Number.isFinite(box.y))) throw Error('Invalid script box request')
+    }
     const api=await warmFaces(rows)
     const loaded=performance.now()
     // Qt keeps the transform delta on the shared FreeType face after a bitmap
     // cache miss. At fit the matrix is identity, so selecting the outline
     // pass does not clear that delta. The sorted fit rows model an empty cache.
     const cacheMisses = new Set(), faceDelta = new Map()
-    for (const {ch,font,em,x,y} of data.fitRows) {
-      if (x < -em || x >= w || y < 0 || y >= h + em || !ch.trim()) continue
-      const xFixed = Math.round(x*64)
+    for (const {ch,font,em,x,y,glyphId,stockNotdef} of data.fitRows) {
+      if (x < -em || x >= w || y < 0 || y >= h + em || (!stockNotdef && !ch.trim())) continue
+      const xFixed = Math.trunc(x*64)
       const phase = 16*Math.floor((((xFixed % 64) + 64) % 64 + 1)/16)
-      const key = [font,em,ch,phase].join('/')
+      const key = [font,em,glyphId === undefined ? ch : -glyphId,phase].join('/')
       if (cacheMisses.has(key)) continue
       cacheMisses.add(key)
       faceDelta.set(font, phase%64)
@@ -99,12 +120,17 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
         paints.push({ mask, x, y, ...bounds })
       }
     }
-    for(const {ch,font,x,y,em,glyphX,glyphY} of rows){
-      const x64=Math.round(x*64),outline=em*scale>64
+    for(const {ch,font,x,y,em,glyphX,glyphY,glyphId,stockNotdef} of rows){
+      // Qt converts the projected origin to 26.6 by truncation. Rounding
+      // here can advance a mask by a quarter pixel on a fractional column.
+      const x64=Math.trunc(x*64),outline=em*scale>64
       const left=outline?Math.floor(x):Math.floor(x64/64)
       const phase=16*Math.floor(((x64-left*64)+1)/16)
       const baseline=outline?Math.floor(y):Math.round(Math.round(y*64)/64)
-      const idx=slots.get(font),code=ch.codePointAt(0)
+      const idx=slots.get(font)
+      // Each missing scalar must pass the native face's cmap check before
+      // reuse, even when two absences draw the same .notdef bitmap.
+      const code=stockNotdef ? 'absent-' + ch.codePointAt(0) : glyphId===undefined ? ch.codePointAt(0) : -glyphId
       function mask(tileX,tileY){
         const shift = faceDelta.get(font) ?? 0
         const key = outline ? [idx,em,code,glyphX,glyphY,left,baseline,tileX,tileY,shift].join('/') :
@@ -112,7 +138,9 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
         const cached = masks.get(key)
         if (cached) return cached
         renderedMasks++
-        const ptr=outline
+        const ptr=stockNotdef
+          ? api.bitmap_notdef(idx,ch.codePointAt(0),Math.round(em*64),65536,phase)
+          : outline
           ? api.outline_glyph(idx,code,Math.round(em*64),scale,glyphX,glyphY,shift,0,
               panX,panY,left,baseline,tileX,tileY,w,h,textX,textY)
           : api.bitmap(idx,code,Math.round(em*64),Math.round(scale*65536),phase)
@@ -145,7 +173,8 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
     const full = {left:0,top:0,right:w,bottom:h}
     let bounds = full
     let baseId
-    const boxesKey = retain && data.boxes.map(box => [box.x,box.y,box.size].join('/')).join(';')
+    const boxesKey = retain && data.boxes.map(box =>
+      [box.x,box.y,box.size,box.height,box.checked,box.scriptBox].join('/')).join(';')
     if (retain && previous && previous.id === retain.baseId &&
         previous.viewport === currentViewport && previous.boxesKey === boxesKey) {
       bounds = findDamage(previous.paints, paints)
@@ -159,8 +188,19 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
       masks:renderedMasks, init:loaded-start}
     if (!bounds) return {frame:null, region:null, baseId, ...metrics}
     const width = bounds.right - bounds.left
-    const frame = new ImageData(width, bounds.bottom - bounds.top)
-    frame.data.fill(255)
+    const frame = data.backing ?? new ImageData(width, bounds.bottom - bounds.top)
+    if (!data.backing) frame.data.fill(255)
+    else if (retain || frame.width !== w || frame.height !== h) throw Error('Expected full-page glyph backing')
+    function ink(pos, coverage) {
+      const inverse = 255 - coverage
+      if (data.backing) {
+        for (let c = pos; c < pos + 3; c++)
+          frame.data[c] = Math.round(frame.data[c] * inverse / 255)
+      } else {
+        const gray = Math.round(frame.data[pos] * inverse / 255)
+        frame.data[pos] = frame.data[pos + 1] = frame.data[pos + 2] = gray
+      }
+    }
     for (const paint of paints) {
       const {mask,x,y} = paint
       const left = Math.max(paint.left, bounds.left)
@@ -171,14 +211,42 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
         let offset = ((dy - bounds.top) * width + left - bounds.left) * 4
         let source = (dy - y) * mask.width + left - x
         for (let dx = left; dx < right; dx++, offset += 4, source++) {
-          const gray = Math.round(frame.data[offset] * (255 - mask.pixels[source]) / 255)
-          frame.data[offset] = gray
-          frame.data[offset + 1] = gray
-          frame.data[offset + 2] = gray
+          ink(offset, mask.pixels[source])
         }
       }
     }
     for (const box of data.boxes) {
+      if (box.height !== undefined) {
+        // The tablet snaps both strike edges to pixels after projection.
+        // Rounding the thickness alone produces an extra row on some lines.
+        const left = Math.max(bounds.left, Math.round(box.x))
+        const right = Math.min(bounds.right, Math.round(box.x + box.size))
+        const top = Math.max(bounds.top, Math.round(box.y))
+        const bottom = Math.min(bounds.bottom, Math.round(box.y + box.height))
+        for (let y = top; y < bottom; y++) {
+          for (let x = left; x < right; x++) {
+            const pos = ((y - bounds.top) * width + x - bounds.left) * 4
+            frame.data[pos] = frame.data[pos + 1] = frame.data[pos + 2] = 0
+          }
+        }
+        continue
+      }
+      if (box.scriptBox) {
+        // Qt 6.10.3's 1x raster draws a one-pixel outline inset by two.
+        // The PDF exporter uses a different, filled vector path.
+        const left = Math.floor(box.x) + 2
+        const top = Math.round(box.y) + 2
+        const right = left + box.size - 5
+        const bottom = top + box.size - 5
+        for (let y = Math.max(0,top); y <= Math.min(h-1,bottom); y++) {
+          for (let x = Math.max(0,left); x <= Math.min(w-1,right); x++) {
+            if (x !== left && x !== right && y !== top && y !== bottom) continue
+            const i = 4 * (y*w + x)
+            frame.data[i] = frame.data[i+1] = frame.data[i+2] = 0
+          }
+        }
+        continue
+      }
       const x0 = Math.floor(box.x)
       const y0 = Math.floor(box.y)
       const bw = Math.ceil(box.x - x0 + box.size)
@@ -190,15 +258,13 @@ export function createGlyphRaster({wasmUrl, fontUrl}) {
       if (left >= right || top >= bottom) continue
       const ptr = api.alloc(bw * bh)
       try {
-        if (api.checkbox(box.x-x0,box.y-y0,box.size,ptr,bw*bh)) throw Error('Checkbox raster failed')
+        const error = (box.checked ? api.checked_box : api.checkbox)(box.x-x0,box.y-y0,box.size,ptr,bw*bh)
+        if (error) throw Error('Text decoration raster failed')
         const buf = new Uint8Array(api.memory.buffer,ptr,bw*bh)
         for (let y = top; y < bottom; y++) {
           for (let x = left; x < right; x++) {
             const pos = ((y - bounds.top) * width + x - bounds.left) * 4
-            const gray = Math.round(frame.data[pos] * (255 - buf[(y-y0)*bw+x-x0]) / 255)
-            frame.data[pos] = gray
-            frame.data[pos + 1] = gray
-            frame.data[pos + 2] = gray
+            ink(pos, buf[(y-y0)*bw+x-x0])
           }
         }
       } finally {

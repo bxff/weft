@@ -4,8 +4,7 @@
 #include <stdint.h>
 #define API __attribute__((visibility("default")))
 #define PI 3.14159265358979323846
-#define TW 810
-#define TH 1080
+enum { TILE_SHORT = 810, TILE_LONG = 1080 };
 #define FLOOR(x) __builtin_floorf(x)
 #define CEIL(x) __builtin_ceilf(x)
 #define ABS(x) __builtin_fabsf(x)
@@ -47,6 +46,7 @@ typedef struct {
     float forceLow, forceHigh, radius;
     uint8_t *alpha;
     unsigned opacity;
+    int tileW, tileH;
 #ifndef WEFT_ROW_COMMANDS
     float paperX, paperY;
     int fractional;
@@ -56,6 +56,21 @@ static uint8_t perm[512], paper[256 * 256];
 
 static inline float madd(float a, float b, float c) {
     return (float)((double)a * b + c);
+}
+// A product of two float32s is exact in float64. Only a sum rounded onto
+// a float32 midpoint can round the wrong way when converted back to float.
+static __attribute__((noinline)) float round_midpoint(double product, double c, double sum) {
+    float rounded = (float)sum;
+    double error = __builtin_fabs(product) >= __builtin_fabs(c) ? (product - sum) + c : (c - sum) + product;
+    return (sum - rounded) * error > 0 ? (float)(sum + (sum - rounded)) : rounded;
+}
+static inline float edge_x(float a, float b, float c) {
+    double product = (double)a * b;
+    union { double value; uint64_t bits; } sum = {product + c};
+    // A double has 29 more fraction bits than a float.
+    if (__builtin_expect((sum.bits & 0x1fffffff) == 0x10000000, 0))
+        return round_midpoint(product, c, sum.value);
+    return (float)sum.value;
 }
 API uintptr_t heap(void) {
     return (uintptr_t)&__heap_base;
@@ -74,10 +89,22 @@ API void prepare_paper(void) {
         for (int x = 0; x < 256; x++)
             paper[y * 256 + x] = paper_noise(lattice(x, y), lattice(3 * x, 3 * y), lattice(7 * x, 7 * y));
 }
+// At a narrow tile-edge span the interpolated noise coordinates can
+// exceed int32. Match ARM signed saturation before the byte wrap.
+static inline int32_t signed_truncation(float n) {
+    if (n >= 0x1p31f) return INT32_MAX;
+    if (n <= -0x1p31f) return INT32_MIN;
+    return n == n ? (int32_t)n : 0;
+}
+// The fast acceptance bounds assume that both weights are in [0, 255].
+static inline int bounded_noise(float x, float y) {
+    return ABS(x) < 0x1p24f && ABS(y) < 0x1p24f;
+}
 static inline unsigned noise(float x, float y) {
-    int i = (int)x - (x < 0), j = (int)y - (y < 0);
-    unsigned wx = (unsigned)((float)((double)x - i) * 255.0f),
-             wy = (unsigned)((float)((double)y - j) * 255.0f);
+    unsigned i = (unsigned)signed_truncation(x) - (x < 0);
+    unsigned j = (unsigned)signed_truncation(y) - (y < 0);
+    unsigned wx = (unsigned)signed_truncation((x - (float)(int32_t)i) * 255.0f),
+             wy = (unsigned)signed_truncation((y - (float)(int32_t)j) * 255.0f);
     unsigned a = perm[j & 255], b = perm[(j + 1) & 255];
     unsigned upper = perm[a + (i & 255)] * (255 - wx) + perm[a + ((i + 1) & 255)] * wx;
     unsigned lower = perm[b + (i & 255)] * (255 - wx) + perm[b + ((i + 1) & 255)] * wx;
@@ -118,19 +145,25 @@ static inline __attribute__((always_inline)) void pixel(View *view, int x, int y
                             : paper[((int)paperY & 255) * 256 + ((int)paperX & 255)];
         if (base > threshold)
             return;
-        if (base + 31 <= threshold || base + (noise(v.u, v.v) >> 3) <= threshold) {
+        if ((base + 31 <= threshold && bounded_noise(v.u, v.v)) ||
+            base + (noise(v.u, v.v) >> 3) <= threshold) {
             *p = encoded;
             if (alpha)
                 *alpha = view->opacity;
         }
     } else if (grain(brush)) {
+        if (v.h == 0)
+            return;
         float ratio = ABS(v.v / v.h);
         float t = (ratio - 0.5f) * 2;
         float coverage = ratio < 0.5f ? v.t : ratio > 1 ? 0 : v.t * (1 - t * t * (3 - 2 * t));
         int base = perm[perm[y & 255] + (x & 255)];
-        if ((base >> 2) > coverage)
+        int bounded = bounded_noise(v.u, v.v);
+        if (bounded && (base >> 2) > coverage)
             return;
-        if (((base + 3 * 255) >> 2) <= coverage || !(((base + 3 * noise(v.u, v.v)) >> 2) > coverage)) {
+        // The high word is signed until the paper value has been added.
+        if ((bounded && ((base + 3 * 255) >> 2) <= coverage) ||
+            !(((unsigned)(base + 3 * (int16_t)noise(v.u, v.v)) >> 2) > coverage)) {
             *p = encoded;
             if (alpha)
                 *alpha = view->opacity;
@@ -171,7 +204,7 @@ static inline Vertex grad(Vertex a, Vertex b, float delta) {
                     (b.h - a.h) / delta};
 }
 static inline Vertex at(Vertex a, Vertex step, float offset) {
-    return (Vertex){madd(offset, step.x, a.x), 0,
+    return (Vertex){edge_x(offset, step.x, a.x), 0,
                     madd(offset, step.u, a.u), madd(offset, step.v, a.v),
                     madd(offset, step.t, a.t), madd(offset, step.h, a.h)};
 }
@@ -186,26 +219,30 @@ static inline __attribute__((always_inline)) void half(View *view, Vertex start,
                                                        Vertex along, int upper, int brush) {
     if (end.y <= start.y)
         return;
-    int first = (int)FLOOR(start.y + 0.5f), last = (int)FLOOR(end.y - 0.5f);
+    // Shift both bounds down so a float just below 0.5 still paints row zero.
+    int first = (int)FLOOR(start.y - 0.5f) + 1, last = (int)FLOOR(end.y - 0.5f);
     if (brush == PENCIL) {
         first = MAX(0, first);
-        last = MIN(TH - 1, last);
+        last = MIN(view->tileH - 1, last);
     }
     if (first > last || last + view->ty < 0 || first + view->ty >= view->h)
         return;
     Vertex shortEdge = grad(start, end, end.y - start.y);
-    int longLeft = upper ? along.x < shortEdge.x : along.x >= shortEdge.x;
+    int longLeft = upper ? along.x < shortEdge.x : along.x > shortEdge.x;
     Vertex left = longLeft ? along : shortEdge, right = longLeft ? shortEdge : along;
     float dy = (upper ? last : first) + 0.5f - anchor.y;
     Vertex l = at(anchor, left, dy), r = at(anchor, right, dy);
     Vertex across = r.x == l.x ? (Vertex){0} : grad(l, r, r.x - l.x);
-    l = at(anchor, left, first + 0.5f - anchor.y);
-    float rx = madd(first + 0.5f - anchor.y, right.x, anchor.x);
+    float rx = r.x;
+    if (upper && first != last) {
+        l = at(anchor, left, first + 0.5f - anchor.y);
+        rx = edge_x(first + 0.5f - anchor.y, right.x, anchor.x);
+    }
     for (int y = first; y <= last; y++) {
-        if ((unsigned)y < TH && (unsigned)(y + view->ty) < (unsigned)view->h) {
+        if ((unsigned)y < (unsigned)view->tileH && (unsigned)(y + view->ty) < (unsigned)view->h) {
             int x0 = MAX(0, (int)(l.x + 0.5f));
             int x1 = (int)(rx - 0.5f);
-            x1 = MIN(TW - 1, x1);
+            x1 = MIN(view->tileW - 1, x1);
             x1 = MIN(x1, view->w - 1 - view->tx);
             Vertex v = at(l, across, x0 + 0.5f - l.x);
 #ifdef WEFT_ROW_COMMANDS
@@ -230,10 +267,11 @@ static inline __attribute__((always_inline)) void scan(View *view, Vertex a, Ver
                                                        int brush) {
     if (b.y < a.y)
         swap(&a, &b);
+    // Match the scanline vertex order even for a folded cap.
+    if (c.y < a.y)
+        swap(&a, &c);
     if (c.y < b.y)
         swap(&b, &c);
-    if (b.y < a.y)
-        swap(&a, &b);
     if (a.y == c.y)
         return;
     Vertex along = grad(a, c, c.y - a.y);
@@ -287,7 +325,7 @@ static void clip(View *view, Vertex a, Vertex b, Vertex c, int stage) {
         return;
     }
     int axis = stage / 2, upper = stage & 1;
-    float bound = upper ? (axis ? TH : TW) : 0;
+    float bound = upper ? (axis ? view->tileH : view->tileW) : 0;
     if (coord(b, axis) < coord(a, axis))
         swap(&a, &b);
     if (coord(a, axis) <= coord(c, axis))
@@ -321,20 +359,16 @@ static void clip(View *view, Vertex a, Vertex b, Vertex c, int stage) {
     } else if (!upper && bound < z)
         clip(view, intersect(c, a, axis, bound), intersect(c, b, axis, bound), c, stage + 1);
 }
-static inline int inside(Vertex v) {
-    return v.x >= 0 && v.x <= TW && v.y >= 0 && v.y <= TH;
+static inline int inside(const View *view, Vertex v) {
+    return v.x >= 0 && v.x <= view->tileW && v.y >= 0 && v.y <= view->tileH;
 }
 static inline void emit(View *v, Vertex a, Vertex b, Vertex c) {
 #ifdef WEFT_ROW_COMMANDS
     // A native scan can round onto either neighbouring pixel at a boundary.
-    int l=MAX(0,-v->tx)-2,t=MAX(0,-v->ty)-2,r=MIN(TW,v->w-v->tx)+2,end=MIN(TH,v->h-v->ty)+2;
+    int l=MAX(0,-v->tx)-2,t=MAX(0,-v->ty)-2,r=MIN(v->tileW,v->w-v->tx)+2,end=MIN(v->tileH,v->h-v->ty)+2;
     if((a.x<l&&b.x<l&&c.x<l)||(a.x>r&&b.x>r&&c.x>r)||(a.y<t&&b.y<t&&c.y<t)||(a.y>end&&b.y>end&&c.y>end))return;
 #endif
-    if (
-#ifdef WEFT_ROW_COMMANDS
-        v->brush != SHADER &&
-#endif
-        !(inside(a) && inside(b) && inside(c)))
+    if (!(inside(v, a) && inside(v, b) && inside(v, c)))
         clip(v, a, b, c, 0);
     else
         triangle(v, a, b, c);
@@ -429,14 +463,10 @@ static void join(View *v, Sample s, Section before, Section after) {
         return;
     }
     float a = heading(s, before.l), turn = heading(s, after.l) - a;
-#ifdef WEFT_ROW_COMMANDS
-    double wrap = v->brush==SHADER ? (float)PI : PI;
-#else
-    const double wrap = PI;
-#endif
-    if (turn < -wrap)
+    // Compare in double precision so a float32 half-turn wraps in either direction.
+    if (turn < -PI)
         turn += (float)(2 * PI);
-    else if (turn > wrap)
+    else if (turn > PI)
         turn -= (float)(2 * PI);
 #ifdef WEFT_ROW_COMMANDS
     const int floatAngle = v->brush==SHADER || v->brush==PENCIL;
@@ -463,27 +493,22 @@ static inline float map(double p, double scale, int offset, int precise) {
     return (float)(sum + ((leading - (sum - extra) + (offset - extra)) + p * (scale - (float)scale)));
 }
 static void mesh(View *v, const Point *points, int count, double length0, int precise) {
-#ifdef WEFT_ROW_COMMANDS
-    unsigned firstOpacity = 0;
-#endif
+    // Select the opening nib before transforming saved positions into the tile.
+    if (grain(v->brush)) {
+        while (count > 1 && points[0].x == points[1].x && points[0].y == points[1].y) {
+            points++;
+            count--;
+        }
+    }
     Sample first = {0}, prev = {0};
     Section firstEdge = {0}, prevEdge = {0};
-    int active = 0;
+    int active = 0, gap = 0, missingStart = 0;
     float length = (float)length0 * (float)v->scale;
     for (int i = 0; i < count; i++) {
         const Point *p = points + i;
-        // Marker and Paintbrush apply the camera translation before subtracting
-        // the tile origin. Preserve that order at float32 rounding boundaries.
-#ifdef WEFT_ROW_COMMANDS
-        float x = (grain(v->brush)||v->brush==HIGHLIGHT) ? (float)((p->x * v->scale + v->ox) - v->tx)
-                                  : map(p->x, v->scale, v->ox - v->tx, precise);
-        float y = (grain(v->brush)||v->brush==HIGHLIGHT) ? (float)((p->y * v->scale + v->oy) - v->ty)
-#else
-        float x = grain(v->brush) ? (float)((p->x * v->scale + v->ox) - v->tx)
-                                  : map(p->x, v->scale, v->ox - v->tx, precise);
-        float y = grain(v->brush) ? (float)((p->y * v->scale + v->oy) - v->ty)
-#endif
-                                  : map(p->y, v->scale, v->oy - v->ty, precise);
+        // Translate once in tile space so strip offsets cannot erase a short segment.
+        float x = map(p->x, v->scale, v->ox - v->tx, precise);
+        float y = map(p->y, v->scale, v->oy - v->ty, precise);
         Sample s = {x, y, 0, length, 0};
         float w = (float)(p->width * 0.25);
         s.r = (grain(v->brush) ? w * (float)v->scale : madd(w, (float)v->scale, 0.75f)) * 0.5f;
@@ -531,29 +556,40 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
             continue;
         }
         float dx = s.x - prev.x, dy = s.y - prev.y, dist = __builtin_sqrtf(madd(dx, dx, dy * dy));
-        if (!dist)
+        if (!dist) {
+            // A nonzero step can have zero squared length in float32.
+            // Update the nib but never construct an infinite normal.
+            if (dx || dy) {
+                if (!active) missingStart = 1;
+                gap = 1;
+                active = 1;
+                prev = s;
+            }
             continue;
+        }
         length += dist;
         s.len = length;
         float nx = -dy / dist, ny = dx / dist;
         Section from = section(v, prev, nx, ny), to = section(v, s, nx, ny);
 #ifdef WEFT_ROW_COMMANDS
         if (active) {
-            if(v->brush==HIGHLIGHT)quad(v,prevEdge,from,1);else if(!endsOnly)join(v, prev, prevEdge, from);
+            if (!gap) {
+                if (v->brush == HIGHLIGHT) quad(v, prevEdge, from, 1);
+                else if (!endsOnly) join(v, prev, prevEdge, from);
+            }
         }
         else {
             firstEdge = from;
-            firstOpacity = v->opacity;
-            if (!endsOnly && v->brush == PENCIL)
+            if (!endsOnly && (v->brush == PENCIL || v->brush == SHADER))
                 cap(v, prev, from, 1);
         }
         double dw=(p->width-points[i-1].width)/8.;
         double pageDx=p->x-points[i-1].x, pageDy=p->y-points[i-1].y;
         if(!endsOnly || (v->brush==MARKER && dw*dw>pageDx*pageDx+pageDy*pageDy))quad(v, from, to, 0);
 #else
-        if (active)
-            join(v, prev, prevEdge, from);
-        else {
+        if (active) {
+            if (!gap) join(v, prev, prevEdge, from);
+        } else {
             firstEdge = from;
             if (v->brush == PENCIL)
                 cap(v, prev, from, 1);
@@ -563,26 +599,30 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
         if (!active && solid(v->brush))
             cap(v, prev, from, 1);
         prev = s;
+        gap = 0;
         prevEdge = to;
         active = 1;
     }
 #ifdef WEFT_ROW_COMMANDS
-    if (active && !endsOnly && v->brush!=HIGHLIGHT) {
+    if (active && v->brush == HIGHLIGHT) {
+        if (!gap && !missingStart && first.x == prev.x && first.y == prev.y) {
+            // The closing join uses the opening edge's positions and the final radius.
+            firstEdge.l.u = firstEdge.r.u = prev.r;
+            firstEdge.l.v = prev.r;
+            firstEdge.r.v = -prev.r;
+            quad(v, prevEdge, firstEdge, 1);
+        }
+        return;
+    }
+    if (active && !endsOnly) {
 #else
     if (active) {
 #endif
-#ifdef WEFT_ROW_COMMANDS
-        if (v->brush == SHADER && (first.x != prev.x || first.y != prev.y)) {
-            unsigned endOpacity = v->opacity;
-            v->opacity = firstOpacity;
-            cap(v, first, firstEdge, 1);
-            v->opacity = endOpacity;
-        }
-#endif
         int closed = first.x == prev.x && first.y == prev.y;
-        if (grain(v->brush) && !closed) cap(v, first, firstEdge, 1);
+        if (!missingStart && grain(v->brush) && !closed) cap(v, first, firstEdge, 1);
+        if (gap || (closed && missingStart)) return;
         if (closed) {
-            if (v->brush == PENCIL || grain(v->brush)) {
+            if (v->brush == PENCIL || solid(v->brush) || grain(v->brush)) {
                 Vertex l = prevEdge.l, r = prevEdge.r;
                 l.x = firstEdge.l.x;
                 l.y = firstEdge.l.y;
@@ -597,18 +637,21 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
 }
 API void paint(uint32_t *pixels, int w, int h, int ox, int oy, double scale, int brush, const Point *points,
                int count, double length, uint32_t color, int precise, int left, int top, int right,
-               int bottom, int transparent, uint8_t *alpha, unsigned opacity
+               int bottom, int transparent, uint8_t *alpha, unsigned opacity,
 #ifndef WEFT_ROW_COMMANDS
-               , double anchorX, double anchorY
+               double anchorX, double anchorY,
 #endif
-               ) {
+               int landscape) {
     View v = {pixels, color, w, h, 0, 0, ox, oy, scale, brush, transparent};
     v.alpha = alpha;
     v.opacity = opacity;
-    int firstX = ox + (int)__builtin_floor((MAX(0, left) - (double)ox) / TW) * TW;
-    int firstY = oy + (int)__builtin_floor((MAX(0, top) - (double)oy) / TH) * TH;
-    for (v.ty = firstY; v.ty < MIN(h, bottom); v.ty += TH)
-        for (v.tx = firstX; v.tx < MIN(w, right); v.tx += TW) {
+    // Worker strips and cropped regions inherit the page's tile orientation.
+    v.tileW = landscape ? TILE_LONG : TILE_SHORT;
+    v.tileH = landscape ? TILE_SHORT : TILE_LONG;
+    int firstX = ox + (int)__builtin_floor((MAX(0, left) - (double)ox) / v.tileW) * v.tileW;
+    int firstY = oy + (int)__builtin_floor((MAX(0, top) - (double)oy) / v.tileH) * v.tileH;
+    for (v.ty = firstY; v.ty < MIN(h, bottom); v.ty += v.tileH)
+        for (v.tx = firstX; v.tx < MIN(w, right); v.tx += v.tileW) {
 #ifndef WEFT_ROW_COMMANDS
             // Only the paper follows the anchor. Round once in tile coordinates,
             // independently of the worker band or screen origin.

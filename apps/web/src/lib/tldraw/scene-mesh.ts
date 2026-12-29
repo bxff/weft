@@ -1,6 +1,6 @@
-import { strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
-import { orderedOps, gpuGrain, exactDivision } from './ordered-ops'
-import { PaperProPen, Pen } from '@weft/rm-format'
+import { paperProTileBounds, paperProTileSize, projectPaperProTileBounds, strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
+import { orderedOps, grainMeshSpacing, exactDivision, grainNoise } from './ordered-ops'
+import { Pen } from '@weft/rm-format'
 import { type NativeStroke, type NativeCamera } from '@weft/rm-ink/paper-pro'
 
 const vert = `#version 300 es
@@ -60,6 +60,7 @@ precision highp float;
 precision highp int;
 precision highp usampler2D;
 uniform usampler2D grainGrid;
+uniform int tileHeight;
 uniform vec2 tile;
 uniform vec2 origin;
 uniform vec2 viewport;
@@ -68,13 +69,8 @@ flat in vec4 v0,v1,v2;
 flat in int brush;
 flat in vec4 color;
 out vec4 pixel;
-int noise(vec2 p){
-    ivec2 ij=ivec2(p)-ivec2(lessThan(p,vec2(0)));
-    ivec2 w=ivec2((p-vec2(ij))*255.);
-    int upper=int(texelFetch(grainGrid,ij&ivec2(255),0).g)*(255-w.x)+int(texelFetch(grainGrid,(ij+ivec2(1,0))&ivec2(255),0).g)*w.x;
-    int lower=int(texelFetch(grainGrid,(ij+ivec2(0,1))&ivec2(255),0).g)*(255-w.x)+int(texelFetch(grainGrid,(ij+ivec2(1,1))&ivec2(255),0).g)*w.x;
-    return (upper*(255-w.y)+lower*w.y)>>16;
-}
+int perm(int x,int y){return int(texelFetch(grainGrid,ivec2(x&255,y&255),0).g);}
+${grainNoise}
 ${exactDivision}
 // Recover the product's low bits from its integer significands. The rounded
 // product differs by at most half an ulp, so the low 32 bits determine the error.
@@ -115,29 +111,31 @@ void main(){
     vec2 a=p0,b=p1,c=p2;
     vec4 va=v0,vb=v1,vc=v2;
     if(b.y<a.y){vec2 t=a;a=b;b=t;vec4 w=va;va=vb;vb=w;}
+    if(c.y<a.y){vec2 t=c;c=a;a=t;vec4 w=vc;vc=va;va=w;}
     if(c.y<b.y){vec2 t=c;c=b;b=t;vec4 w=vc;vc=vb;vb=w;}
-    if(b.y<a.y){vec2 t=a;a=b;b=t;vec4 w=va;va=vb;vb=w;}
     if(a.y==c.y)discard;
     bool upper=xy.y<=floor(b.y-.5);
     vec2 start=upper?a:b, end=upper?b:c, anchor=upper?a:c;
     vec4 initial=upper?va:vc;
-    int first=int(floor(start.y+.5)),last=int(floor(end.y-.5));
-    if(brush==0){first=max(first,0);last=min(last,1079);}
+    int first=int(floor(start.y-.5))+1,last=int(floor(end.y-.5));
+    if(brush==0){first=max(first,0);last=min(last,tileHeight-1);}
     if(xy.y<float(first)||xy.y>float(last)||start.y==end.y)discard;
     for(int pass=0;pass<2;pass++){
     vec4 vary;
     if(pass==0){
     float longX=(c.x-a.x)/(c.y-a.y),shortX=(end.x-start.x)/(end.y-start.y);
     vec4 longV=(vc-va)/(c.y-a.y), shortV=(upper?vb-va:vc-vb)/(end.y-start.y);
-    bool longLeft=upper?longX<shortX:longX>=shortX;
+    bool longLeft=upper?longX<shortX:longX>shortX;
     float lx=longLeft?longX:shortX,rx=longLeft?shortX:longX;
     vec4 lv=longLeft?longV:shortV,rv=longLeft?shortV:longV;
     float dy=float(upper?last:first)+.5-anchor.y;
-    vec2 bounds=anchor.xx+vec2(lx,rx)*dy;
+    // The fast pass can discard before the coverage retry. Both passes
+    // need the same edge rounding at pixel centres.
+    vec2 bounds=m2(vec2(lx,rx),dy,anchor.xx);
     vec4 left=initial+lv*dy,right=initial+rv*dy;
     vec4 across=bounds.y==bounds.x?vec4(0):(right-left)/(bounds.y-bounds.x);
     dy=float(first)+.5-anchor.y;
-    bounds=anchor.xx+vec2(lx,rx)*dy;left=initial+lv*dy;
+    bounds=m2(vec2(lx,rx),dy,anchor.xx);left=initial+lv*dy;
     for(int y=first;y<int(xy.y);y++){bounds+=vec2(lx,rx);left+=lv;}
     int x0=max(0,int(bounds.x+.5));
     if(xy.x<float(x0)||xy.x>floor(bounds.y-.5))discard;
@@ -146,7 +144,7 @@ void main(){
     }else{
     float longX=exactDiv(c.x-a.x,c.y-a.y),shortX=exactDiv(end.x-start.x,end.y-start.y);
     vec4 longV=d4(vc-va,c.y-a.y), shortV=d4(upper?vb-va:vc-vb,end.y-start.y);
-    bool longLeft=upper?longX<shortX:longX>=shortX;
+    bool longLeft=upper?longX<shortX:longX>shortX;
     float lx=longLeft?longX:shortX,rx=longLeft?shortX:longX;
     vec4 lv=longLeft?longV:shortV,rv=longLeft?shortV:longV;
     float dy=float(upper?last:first)+.5-anchor.y;
@@ -163,6 +161,7 @@ void main(){
     }
     float t=vary.z;
     if(brush==0||brush==1){
+        if(brush==1 && vary.w==0.)discard;
         float d=abs(vary.y)/vary.w;
         if(brush==1||vary.w>2.){
             float s=(d-.5)*2.;
@@ -175,7 +174,7 @@ void main(){
             if(!(decision<=t))discard;
         }else{
             ivec2 tilePixel=p-off;
-            float decision=float((int(texelFetch(grainGrid,tilePixel&ivec2(255),0).g)+3*noise(vary.xy))>>2);
+            float decision=float(markerNoise(perm(tilePixel.x,tilePixel.y),vary.xy));
             if(pass==0 && abs(t-decision)<=2.)continue;
             if(!(decision<=t))discard;
         }
@@ -190,16 +189,17 @@ void main(){
     discard;
 }`
 
-// The native scanner clips and retriangulates at every 810 x 1080 tile
+// The native scanner clips and retriangulates at every page tile
 // before interpolation. Scissoring a mesh after interpolation can change
 // a grain decision by a full pixel. Tile origins move with the page, so
 // the same stroke IDs stay on the mesh throughout a pan.
 export function grainPlan(scene: NativeStroke[]) {
     const mesh = new Uint8Array(scene.length + 1)
     const strokes: NativeStroke[] = []
-    const bounds: { id: number; l: number; t: number; r: number; b: number }[] = []
+    const bounds: { id: number; spacing: number; l: number; t: number; r: number; b: number }[] = []
     for (const [i, stroke] of scene.entries()) {
-        if (!gpuGrain(stroke)) continue
+        const spacing = grainMeshSpacing(stroke)
+        if (!spacing) continue
         let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity
         for (const p of stroke.line.points) {
             const radius = Math.abs(p.width) / 8
@@ -211,20 +211,27 @@ export function grainPlan(scene: NativeStroke[]) {
         // The axes are tile edges at every scale. Avoid allocating these meshes.
         if ((l <= 0 && r >= 0) || (t <= 0 && b >= 0)) continue
         strokes.push(stroke)
-        bounds.push({ id: i + 1, l, t, r, b })
+        bounds.push({ id: i + 1, spacing, l, t, r, b })
     }
     let scale: number | undefined
+    let previousLandscape = false
     return {
         scene, strokes, mesh,
-        update(next: number) {
-            if (next === scale) return false
+        update(next: number, landscape = false) {
+            if (next === scale && landscape === previousLandscape) return false
             let changed = scale === undefined
             scale = next
-            for (const { id, l, t, r, b } of bounds) {
+            previousLandscape = landscape
+            const { width, height } = paperProTileSize({ landscape })
+            // Two distinct samples can round to the same float32 tile position.
+            // Send those segments to the native scanner before normalizing their direction.
+            const maxRoundingDistance = Math.SQRT2 * Math.max(width, height) * 2 ** -23
+            for (const { id, spacing, l, t, r, b } of bounds) {
                 // Allow for the pencil's extra 0.375 px radius and float32 rounding.
                 const inside = Number(
-                    Math.floor((l * scale - 1) / 810) === Math.floor((r * scale + 1) / 810) &&
-                    Math.floor((t * scale - 1) / 1080) === Math.floor((b * scale + 1) / 1080),
+                    spacing * scale > maxRoundingDistance &&
+                    Math.floor((l * scale - 1) / width) === Math.floor((r * scale + 1) / width) &&
+                    Math.floor((t * scale - 1) / height) === Math.floor((b * scale + 1) / height),
                 )
                 if (mesh[id] !== inside) {
                     mesh[id] = inside
@@ -270,7 +277,8 @@ export function meshSurface(canvas: HTMLCanvasElement) {
     gl.uniform1i(gl.getUniformLocation(program, 'palette'), 4)
     const directGrain = gl.getUniformLocation(program, 'directGrain')
     const tile = gl.getUniformLocation(program, 'tile')
-    type Bounds = { l: number; r: number; t: number; b: number; pad: number }
+    const tileHeight = gl.getUniformLocation(program, 'tileHeight')
+    type Bounds = ReturnType<typeof paperProTileBounds>
     type Projection = { texture: WebGLTexture; key: string; used: number }
     type Chunk = {
         firstId: number
@@ -334,8 +342,8 @@ export function meshSurface(canvas: HTMLCanvasElement) {
     let allocated = false
     let needsCompositing = true
     let plan = grainPlan([])
-    function prepareRows(scale: number) {
-        if (plan.update(scale)) needsCompositing = ops.loadRows(plan.scene, plan.mesh)
+    function prepareRows(scale: number, landscape?: boolean) {
+        if (plan.update(scale, landscape)) needsCompositing = ops.loadRows(plan.scene, plan.mesh)
     }
     function newProjection(rows: number): Projection {
         const texture = gl!.createTexture()
@@ -367,14 +375,14 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             gl.deleteProgram(program)
             gl.getExtension('WEBGL_lose_context')?.loseContext()
         },
-        load(scene: NativeStroke[], scale?: number) {
+        load(scene: NativeStroke[], scale?: number, landscape?: boolean) {
             measure(scene)
             const old = new Map(chunks.map((c) => [c.firstId, c]))
             chunks = []
             const ids = new Map(scene.map((s, i) => [s, i + 1]))
             ops.loadPalette(scene)
             plan = grainPlan(scene)
-            if (scale !== undefined) prepareRows(scale)
+            if (scale !== undefined) prepareRows(scale, landscape)
             const { strokes } = plan
             for (let base = 0; base < strokes.length; base += 48) {
                 const vertices: number[] = [],
@@ -520,31 +528,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                 gl.activeTexture(gl.TEXTURE2)
                 const coords = new Float32Array(projectionRows * 1024)
                 const projection = newProjection(coords.length / 1024)
-                const bounds = lines.map(({ line }) => {
-                    let l = Infinity,
-                        r = -Infinity,
-                        t = Infinity,
-                        b = -Infinity
-                    const marker = line.tool === Pen.MARKER_2
-                    for (const p of line.points) {
-                        const w = marker ? p.width / 8 : 0
-                        l = Math.min(l, p.x - w)
-                        r = Math.max(r, p.x + w)
-                        t = Math.min(t, p.y - w)
-                        b = Math.max(b, p.y + w)
-                    }
-                    if (!marker) {
-                        const m =
-                            (Math.fround(line.thicknessScale) * (line.tool === PaperProPen.PENCIL_2 ? 18 : 4) +
-                                2) /
-                            2
-                        r = l + Math.fround(r - l) + m
-                        b = t + Math.fround(b - t) + m
-                        l -= m
-                        t -= m
-                    }
-                    return { l, r, t, b, pad: marker ? 2 : 0 }
-                })
+                const bounds = lines.map(({ line }) => paperProTileBounds(line))
                 chunks.push({
                     firstId,
                     ids: lines.map((s) => ids.get(s)!),
@@ -578,7 +562,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             )
                 throw RangeError('Ink exceeds retained scan range')
             frame++
-            prepareRows(v.scale)
+            prepareRows(v.scale, v.landscape)
             // With grain meshes alone, each surviving fragment replaces the last one.
             // Resolve its palette entry on the mesh and skip the viewport-wide pass.
             if (needsCompositing) ops.begin(v)
@@ -592,15 +576,20 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             gl.uniform2f(viewport, v.width, v.height)
             gl.uniform2f(origin, v.x, v.y)
             gl.enable(gl.SCISSOR_TEST)
-            for (let ty = Math.floor(-v.y / 1080) * 1080; ty < v.height - v.y; ty += 1080)
-                for (let tx = Math.floor(-v.x / 810) * 810; tx < v.width - v.x; tx += 810) {
-                    gl.scissor(tx + v.x, v.height - (ty + v.y + 1080), 810, 1080)
+            const { width, height } = paperProTileSize(v)
+            gl.uniform1i(tileHeight, height)
+            // A turn can keep the same tile origin and change the strokes it contains.
+            const grid = { x: 0, y: 0, scale: v.scale, landscape: v.landscape }
+            const projection = v.scale + ',' + width + ',' + height + ','
+            for (let ty = Math.floor(-v.y / height) * height; ty < v.height - v.y; ty += height)
+                for (let tx = Math.floor(-v.x / width) * width; tx < v.width - v.x; tx += width) {
+                    gl.scissor(tx + v.x, v.height - (ty + v.y + height), width, height)
                     gl.uniform2f(tile, tx, ty)
                     for (const c of chunks) {
                         const l = Math.max(tx, -v.x),
-                            r = Math.min(tx + 810, v.width - v.x),
+                            r = Math.min(tx + width, v.width - v.x),
                             t = Math.max(ty, -v.y),
-                            b = Math.min(ty + 1080, v.height - v.y)
+                            b = Math.min(ty + height, v.height - v.y)
                         if (
                             c.right * v.scale < l - 2 ||
                             c.left * v.scale > r + 2 ||
@@ -610,7 +599,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                         )
                             continue
                         gl.activeTexture(gl.TEXTURE2)
-                        const key = v.scale + ',' + tx + ',' + ty
+                        const key = projection + tx + ',' + ty
                         let slot = c.projections.find((p) => p.key === key)
                         if (!slot) {
                             slot = c.projections.reduce((a, b) => (a.used <= b.used ? a : b))
@@ -632,21 +621,14 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                             const f = Math.fround
                             for (let si = 0; si < c.lines.length; si++) {
                                 const { line } = c.lines[si]!,
-                                    e = c.bounds[si]!
-                                const startX =
-                                    Math.floor(
-                                        (Math.max(0, Math.floor(e.l * v.scale + v.x) - e.pad) - v.x) / 810,
-                                    ) * 810
-                                const startY =
-                                    Math.floor(
-                                        (Math.max(0, Math.floor(e.t * v.scale + v.y) - e.pad) - v.y) / 1080,
-                                    ) * 1080
+                                    e = projectPaperProTileBounds(c.bounds[si]!, grid)
+                                // The projection covers the complete tile even on a cropped viewport.
                                 const include =
                                     plan.mesh[c.ids[si]!] === 1 &&
-                                    tx >= startX &&
-                                    ty >= startY &&
-                                    tx + v.x < Math.ceil(e.r * v.scale + v.x) + e.pad &&
-                                    ty + v.y < Math.ceil(e.b * v.scale + v.y) + e.pad
+                                    tx + width > e.left &&
+                                    ty + height > e.top &&
+                                    tx < e.right &&
+                                    ty < e.bottom
 
                                 if (!include) {
                                     for (let end = i + line.points.length * 12; i < end; i += 12)

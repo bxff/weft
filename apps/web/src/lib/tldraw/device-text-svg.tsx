@@ -28,25 +28,20 @@ import {
     DEVICE_TEXT_LEFT_MARGIN_INK,
     MARKER_BASELINE_DROP_INK,
     MARKER_RIGHT_GAP_INK,
-    graphemePaintSpans,
+    type GlyphRun,
+    positionedRows,
+    lineBox,
     layoutText,
     type LayoutParagraph,
     metricsFor,
     penPositions,
 } from './text-metrics'
-import { isNativeIndentedPlain, richTextToLines, styleForNodeKind, type RichLine } from './device-text-richtext'
+import { richTextToLines, styleForNodeKind, type RichLine } from './device-text-richtext'
 import { DEVICE_TEXT_INK } from './device-text-style'
 import { nativeFontProfile } from './native-font-profile'
 
-interface SvgRun {
-    /** One x per single-unit glyph, or one x for an entire shaped cluster. */
-    xs: number[]
-    text: string
-    bold: boolean
-    italic: boolean
-}
-
 interface SvgLine {
+    shaped?: import('./native-row-provider').NativeRow
     /** alphabetic baseline, ink units from the text top (exact, unrounded). */
     y: number
     /** line box top/bottom (ink), including empty lines. */
@@ -58,12 +53,12 @@ interface SvgLine {
     emInk: number
     weight: number
     family: string
-    runs: SvgRun[]
+    runs: GlyphRun[]
     source: { paragraph: number; from: number; to: number; penEnd: number }
     /** strike line from x0 to x1 at the device offset, if checked. */
     strike?: { x0: number; x1: number }
     /** text marker (bullets, numbers) at its device position. */
-    marker?: { text: string; x: number; xs?: number[] }
+    marker?: { text: string; x: number; xs?: number[]; baseline?: number }
     /** vector checkbox at its device position. */
     checkbox?: { x: number; checked: boolean }
 }
@@ -81,13 +76,12 @@ export function checkboxBounds(line: Pick<SvgLine, 'y' | 'top'>) {
     }
 }
 /** strike line: 1.59375 wide, 9.864583 above the baseline. */
-const STRIKE_RISE_INK = 9.864583
-const STRIKE_WIDTH_INK = 1.59375
+export const STRIKE_RISE_INK = 9.864583
+export const STRIKE_WIDTH_INK = 1.59375
 
 /** Resolve the effective style code (paragraph kinds carry it in deviceStyle). */
 function effectiveStyle(line: RichLine): number {
-    if (line.deviceStyle !== null && (line.kind === 'paragraph' ||
-        (line.kind === 'bullet2' && isNativeIndentedPlain(line.deviceStyle, line.indentLevel)))) {
+    if (line.deviceStyle !== null && line.kind === 'paragraph') {
         return line.deviceStyle
     }
     return styleForNodeKind(line.kind, line.deviceStyle).value
@@ -104,8 +98,9 @@ function effectiveSizeCode(line: RichLine): number | undefined {
 function toParagraph(line: RichLine): LayoutParagraph {
     return {
         style: effectiveStyle(line),
+        deviceStyle: line.deviceStyle ?? undefined,
         sizeCode: effectiveSizeCode(line),
-        indentLevel: line.indentLevel,
+        indentLevel: line.kind === 'bullet' || line.kind === 'bullet2' ? line.listDepth : undefined,
         spans: line.segments,
     }
 }
@@ -115,6 +110,7 @@ function markerText(
     counters: { l1: number; l2: number },
     markerGlyph?: string,
 ): string | undefined {
+    if (style !== 10 && style !== 11) counters.l1 = counters.l2 = 0
     if (markerGlyph && style !== 10 && style !== 11) return markerGlyph
     if (style === 4) return '•'
     if (style === 5) return '◦'
@@ -125,7 +121,11 @@ function markerText(
     }
     if (style === 11) {
         counters.l2 += 1
-        return `${String.fromCharCode(96 + Math.min(counters.l2, 26))}.`
+        let label = '.'
+        for (let n = counters.l2; n > 0; n = Math.floor((n - 1) / 26)) {
+            label = String.fromCharCode(97 + (n - 1) % 26) + label
+        }
+        return label
     }
     return undefined
 }
@@ -137,65 +137,28 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
     const layout = layoutText(paragraphs, widthInk, measure)
     const out: SvgLine[] = []
     const counters = { l1: 0, l2: 0 }
-    lines.forEach((line, i) => {
+    lines.forEach((_, i) => {
         const para = layout.paras[i]
         if (!para) return
         const { style, sizeCode, indentLevel, spans } = paragraphs[i]!
         const m = metricsFor(style, sizeCode, indentLevel)
         const xStart = m.indentInk > 0 ? m.indentInk : DEVICE_TEXT_LEFT_MARGIN_INK
-        const full = line.text
         const marker = markerText(style, counters, m.marker?.glyph)
-        const paintSpans = graphemePaintSpans(spans)
-        para.lineStarts.forEach((start, li) => {
-            const end =
-                li + 1 < para.lineStarts.length ? para.lineStarts[li + 1]! : full.length
-            const y = para.firstBaselineInk + li * para.lineStrideInk
-            // slice segments to this wrapped line, laying pens continuously
-            const runs: SvgRun[] = []
-            let pen = xStart
-            let pos = 0
-            for (const seg of paintSpans) {
-                const s0 = pos
-                const s1 = pos + seg.text.length
-                pos = s1
-                const a = Math.max(start, s0)
-                const b = Math.min(end, s1)
-                if (b <= a) continue
-                const text = seg.text.slice(a - s0, b - s0)
-                const span = { bold: seg.bold, italic: seg.italic }
-                const pp = penPositions(text, m, span, measure)
-                let plain: SvgRun | undefined
-                pp.units.forEach((unit, j) => {
-                    const x = pen + pp.xs[j]!
-                    // An SVG position inside a cluster (including surrogate
-                    // pairs) can break shaping or position following glyphs
-                    // incorrectly. Give the cluster a separate text chunk.
-                    if (unit.length > 1) {
-                        runs.push({ ...span, text: unit, xs: [x] })
-                        plain = undefined
-                    } else {
-                        if (!plain) {
-                            plain = { ...span, text: '', xs: [] }
-                            runs.push(plain)
-                        }
-                        plain.text += unit
-                        plain.xs.push(x)
-                    }
-                })
-                pen += pp.end
-            }
+        for (const { i: li, from, to, penEnd, runs } of positionedRows(spans, m, para.lineStarts, measure, widthInk)) {
+            const { top, baseline: y, height } = lineBox(para, li)
             const lastGlyphEnd = xStart + para.lineWidthsInk[li]!
             const sl: SvgLine = {
+                ...(para.glyphRows && { shaped: para.glyphRows[li] }),
                 y,
-                top: y - para.baselineOffsetInk,
-                bottom: y - para.baselineOffsetInk + para.lineStrideInk,
+                top,
+                bottom: top + height,
                 startX: m.checkbox?.xInk ?? m.marker?.xInk ?? xStart,
                 endX: Math.max(lastGlyphEnd, xStart),
                 emInk: m.emInk,
                 weight: m.css.fontWeight ?? 400,
                 family: m.css.fontFamily,
                 runs,
-                source: { paragraph: i, from: start, to: end, penEnd: pen },
+                source: { paragraph: i, from, to, penEnd },
             }
             if (li === 0) {
                 if (m.checkbox) sl.checkbox = { x: m.checkbox.xInk, checked: m.checkbox.checked }
@@ -221,13 +184,16 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                         }
                         sl.marker = { text: marker, x, xs: bounds ? pens.xs.map(pen => x + pen) : undefined }
                     }
+                    // The list marker sits on the paragraph's own font.
+                    // A taller fallback face can lower the first text row.
+                    if (para.lineBoxes) sl.marker.baseline = para.topInk + m.baselineInk
                 }
             }
             if (m.strike && lastGlyphEnd > xStart) {
                 sl.strike = { x0: xStart, x1: lastGlyphEnd }
             }
             out.push(sl)
-        })
+        }
     })
     return out
 }
@@ -251,13 +217,21 @@ export function notesPaintLines(richText: TLRichText, width: number, generation:
     return lines
 }
 
+export function checkmarkPath(x: number, top: number, size: number) {
+    const cx = x + size / 2
+    const cy = top + size / 2
+    return `M ${cx - 5.9} ${cy + 0.6} L ${cx - 1.9} ${cy + 4.6} L ${cx + 6.1} ${cy - 4.4}`
+}
+
+export const EMPTY_CHECKBOX_PATH = 'M0 0H64V64H0Z M6 6H58V58H27A21 21 0 0 1 6 37Z'
+
 function Checkbox({ x, top, size, checked }: { x: number; top: number; size: number; checked: boolean }) {
     if (!checked) {
         return (
             <svg x={x} y={top} width={size} height={size} viewBox="0 0 64 64">
                 {/* The empty box has a six-unit inset and a quarter circle at the lower left. */}
                 <path
-                    d="M0 0H64V64H0Z M6 6H58V58H27A21 21 0 0 1 6 37Z"
+                    d={EMPTY_CHECKBOX_PATH}
                     fill={DEVICE_TEXT_INK}
                     fillRule="evenodd"
                 />
@@ -265,13 +239,11 @@ function Checkbox({ x, top, size, checked }: { x: number; top: number; size: num
         )
     }
     // filled box + white check (device geometry, path from its own PDF)
-    const cx = x + size / 2
-    const cy = top + size / 2
     return (
         <g>
             <rect x={x} y={top} width={size} height={size} fill={DEVICE_TEXT_INK} />
             <path
-                d={`M ${cx - 5.9} ${cy + 0.6} L ${cx - 1.9} ${cy + 4.6} L ${cx + 6.1} ${cy - 4.4}`}
+                d={checkmarkPath(x, top, size)}
                 fill="none"
                 stroke="#ffffff"
                 strokeWidth={2.5}
@@ -306,7 +278,7 @@ export function DeviceTextSvgContent({
                     {l.marker && (
                         <text
                             x={l.marker.xs?.join(' ') ?? l.marker.x}
-                            y={l.y + MARKER_BASELINE_DROP_INK}
+                            y={(l.marker.baseline ?? l.y) + MARKER_BASELINE_DROP_INK}
                             fontSize={l.emInk}
                             fontFamily={l.family}
                             fill={DEVICE_TEXT_INK}

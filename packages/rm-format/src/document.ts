@@ -84,8 +84,10 @@ export class RmDocument {
         this.clockFloor = Math.max(this.clockFloor, clock)
     }
 
-    tree(): SceneTree {
-        return buildTree(this.blocks, this.readOnly)
+    /** Use file order for painting a saved page. Edits and merges need the
+     * canonical view even when the file reader resolves a late origin differently. */
+    tree(order: 'canonical' | 'display' = 'canonical'): SceneTree {
+        return buildTree(this.blocks, this.readOnly, order === 'display')
     }
 
     // --- authors (numbers are file-local; resolve by UUID per document) ---

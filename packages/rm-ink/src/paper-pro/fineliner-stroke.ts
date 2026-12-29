@@ -1,8 +1,8 @@
 import { strokeCos, strokeSin } from "./stroke-angle";
-import type { Line, Point } from "@weft/rm-format";
+import { Pen, type Line, type Point } from "@weft/rm-format";
 import { multiplyAdd } from "./pencil-fill";
 import type { PencilCamera } from "./pencil-stroke";
-import { nominalStrokeBounds } from "./stroke-bounds";
+import { nominalStrokeBounds, paperProTileSize } from "./stroke-bounds";
 import {
   clipTileTriangle,
   quadTriangles,
@@ -41,14 +41,22 @@ export function finelinerTriangles(
   return triangles;
 }
 
-function visitSolidTriangles(
+/** These saved tools use the same dashed outline on a display tile. */
+export function isOutlineTool(tool: Pen) {
+  return tool === Pen.ERASER_AREA || tool === Pen.ZOOM || tool === Pen.SELECTION;
+}
+
+export function visitSolidTriangles(
   line: Line,
   camera: PencilCamera,
   emit: (triangle: Triangle, point: Point) => void,
   lengthFrequency?: number,
+  hard = false,
 ) {
   let activePoint: Point;
   const scale = f32(camera.scale);
+  // Area outlines unscale the feathered diameter, keeping their nib in display pixels.
+  const unscale = isOutlineTool(line.tool) ? f32(1 / scale) : 1;
   const map =
     camera.rasterScale === undefined
       ? (value: number, offset: number) => f32(value * camera.scale + offset)
@@ -153,10 +161,11 @@ function visitSolidTriangles(
   let cumulativeLength = f32(f32(line.startingLength) * scale);
   for (const point of line.points) {
     activePoint = point;
+    const diameter = multiplyAdd(f32(point.width * 0.25), scale, hard ? 0 : feather);
     const sample = {
       x: map(point.x, camera.x),
       y: map(point.y, camera.y),
-      radius: f32(multiplyAdd(f32(point.width * 0.25), scale, feather) * 0.5),
+      radius: f32(f32(diameter * unscale) * 0.5),
       length: cumulativeLength,
     };
     if (!previous) {
@@ -167,7 +176,15 @@ function visitSolidTriangles(
     const dx = f32(sample.x - previous.x);
     const dy = f32(sample.y - previous.y);
     const length = f32(Math.sqrt(multiplyAdd(dx, dx, f32(dy * dy))));
-    if (!length) continue;
+    if (!length) {
+      // Distinct points can have a squared distance below float32 range.
+      // Advance the nib without joining or capping across the missing normal.
+      if (dx || dy) {
+        previous = sample;
+        previousSection = undefined;
+      }
+      continue;
+    }
     cumulativeLength = f32(cumulativeLength + length);
     sample.length = cumulativeLength;
     const nx = f32(-dy / length);
@@ -176,17 +193,24 @@ function visitSolidTriangles(
     const to = section(sample, nx, ny);
     if (previousSection) joinSections(previous, previousSection, from);
     quad(from, to);
-    if (!previousSection) {
+    if (previous === first) {
       firstSection = from;
-      cap(previous, from, true);
+      if (!hard) cap(previous, from, true);
     }
     previous = sample;
     previousSection = to;
   }
   if (previous && previousSection) {
-    if (first?.x === previous.x && first.y === previous.y && firstSection) {
-      joinSections(previous, previousSection, firstSection);
+    if (first?.x === previous.x && first.y === previous.y) {
+      if (!firstSection) return;
+      // Use the opening positions with the last sample's radius or
+      // length and signed distances for the closing join.
+      joinSections(previous, previousSection, [
+        [firstSection[0][0], firstSection[0][1], ...previousSection[0].slice(2)],
+        [firstSection[1][0], firstSection[1][1], ...previousSection[1].slice(2)],
+      ]);
     } else {
+      if (hard && first && firstSection) cap(first, firstSection, true);
       cap(previous, previousSection, false);
     }
   }
@@ -198,21 +222,15 @@ type Coverage = (primary: number, distance: number) => number;
 export function solidStrokeSpans(
   line: Line,
   camera: PencilCamera,
-  nominalWidth: number,
   coverageForPoint: (point: Point) => Coverage,
   lengthFrequency?: number,
 ): RasterSpan[] {
   if (line.points.length < 2) return [];
   const spans: RasterSpan[] = [];
-  const width = 810;
-  const height = 1080;
+  const { width, height } = paperProTileSize(camera);
   const originX = Math.round(camera.x);
   const originY = Math.round(camera.y);
-  const { left, top, right, bottom } = nominalStrokeBounds(
-    line,
-    camera,
-    nominalWidth,
-  );
+  const { left, top, right, bottom } = nominalStrokeBounds(line, camera);
   const firstX =
     originX + Math.floor((Math.max(0, left) - originX) / width) * width;
   const firstY =
@@ -282,12 +300,10 @@ export function solidStrokeSpans(
 export function finelinerStrokeSpans(
   line: Line,
   camera: PencilCamera,
-  nominalWidth = 3,
 ): RasterSpan[] {
   return solidStrokeSpans(
     line,
     camera,
-    nominalWidth,
     () => (radius, distance) => {
       const dist = Math.abs(distance);
       if (dist > radius) return 0;

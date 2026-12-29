@@ -1,39 +1,58 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
-import { react, useEditor, useValue, type TLShapeId } from 'tldraw'
-import type { NativeStroke, NativeRasterRegion } from '@weft/rm-ink/paper-pro'
+import { isEqual, isPageId, react, useEditor, useValue, type TLShapeId } from 'tldraw'
+import { sameSnapshot, type NativeStroke, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import type { PaintStroke, StudioController } from './controller'
 import type { InkRequest, NotesCamera, PackedStroke } from './paper-pro.worker'
-import { paperProPaint } from './ink-ownership'
+import { PDF_INK_PER_PT } from '@weft/rm-ink/sheet'
+import type { PaperImage } from '../pdf-render'
+import { paintSheet, type InkHighlight } from './pdf-ink'
+import { paperProHighlights, paperProPaint } from './ink-ownership'
 import { canProjectSimpleEditor } from './device-text-ascii-edit'
-import { notesRasterSetup, prepareNotesTextPaint, sameNotesPaint, type NotesTextPaint } from './native-notes-text'
+import { notesTextOrigin, notesRasterSetup, prepareNotesTextPaint, sameNotesPaint, type NotesTextPaint } from './native-notes-text'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
 
 import { inkPlacement, viewportCamera } from './ink-camera-placement'
+import { paintTextRows } from './device-text-canvas'
+import { columnWidthInk } from './text-metrics'
+import { notesPaintLines } from './device-text-svg'
+import { needsTextPaint } from './ink-over-text'
 import { RetainedSceneInk } from './RetainedSceneInk'
 
-export function PaperProInk({ controller, confirmedBlank }: { controller: StudioController; confirmedBlank: boolean }) {
+// The public fonts belong to the document. Rasterise directly onto the
+// decoded paper here. An intermediate alpha mask rounds glyph edges twice.
+function pageTextBitmap(text: DeviceTextShape, camera: NotesCamera, paper: PaperImage, image: HTMLImageElement) {
+    const surface = new OffscreenCanvas(camera.width, camera.height)
+    const ctx = surface.getContext('2d', { willReadFrequently: true })!
+    paintSheet(ctx, camera, image, paper.w * PDF_INK_PER_PT, paper.h * PDF_INK_PER_PT)
+    ctx.textRendering = 'geometricPrecision'
+    const origin = notesTextOrigin(text)
+    const generation = typeof text.meta.layoutGen === 'number' ? text.meta.layoutGen : 0
+    const lines = notesPaintLines(text.props.richText, columnWidthInk(text.props.w), generation)
+    paintTextRows(ctx, lines, origin.x, origin.y)
+    return surface.transferToImageBitmap()
+}
+
+type InkProps = { controller: StudioController; confirmedBlank: boolean; paper?: PaperImage }
+
+export function PaperProInk({ controller, confirmedBlank, paper }: InkProps) {
     const editor = useEditor()
     const [fallbackController, setFallbackController] = useState<StudioController>()
     const useWorker = useCallback(() => setFallbackController(controller), [controller])
     const needsNotes = useValue('Native text paint on this page', () => {
         if (!notesRasterSetup()) return false
         const shape = editor.getShape('shape:device-text' as TLShapeId)
-        return shape?.type === 'device-text' && shape.props.richText.content.some(node => {
-            if (!node || typeof node !== 'object' || !('type' in node)) return true
-            if (node.type !== 'paragraph' && node.type !== 'heading') return true
-            return 'content' in node && (!Array.isArray(node.content) || node.content.length > 0)
-        })
+        return shape?.type === 'device-text' && needsTextPaint(shape.props.richText)
     }, [editor])
     useLayoutEffect(() => {
         // Keep the worker after the first rendered text, including when the last glyph is deleted.
         setFallbackController(current => needsNotes || current === controller ? controller : undefined)
     }, [controller, needsNotes])
-    return needsNotes || fallbackController === controller ?
-        <NotesAndInk controller={controller} confirmedBlank={confirmedBlank} /> :
+    return paper || needsNotes || fallbackController === controller ?
+        <NotesAndInk controller={controller} confirmedBlank={confirmedBlank} paper={paper} /> :
         <RetainedSceneInk controller={controller} confirmedBlank={confirmedBlank} onFallback={useWorker} />
 }
 
-function NotesAndInk({ controller, confirmedBlank }: { controller: StudioController; confirmedBlank: boolean }) {
+function NotesAndInk({ controller, confirmedBlank, paper }: InkProps) {
     const editor = useEditor()
     const hostRef = useRef<HTMLDivElement>(null)
     const blankPageChrome = useRef(confirmedBlank)
@@ -59,6 +78,10 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
         host.appendChild(canvas)
         const container = editor.getContainer()
         const ownsPaint = paperProPaint(editor)
+        const ownsHighlights = paperProHighlights(editor)
+        let paperImage: HTMLImageElement | undefined
+        let highlights: InkHighlight[] | undefined
+        let pageText: DeviceTextShape | undefined
         let worker: Worker | undefined
         let version = 0
         let busy = false
@@ -73,6 +96,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
         let storeEditAt = 0
         let scene: PaintStroke[] = []
         let foreground: number | undefined
+        let minScale = 0
         let notes: NotesTextPaint | undefined
         let preparedShape: DeviceTextShape | undefined
         let preparedNotes: NotesTextPaint | undefined
@@ -93,7 +117,9 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             a?.width === b.width && a.height === b.height && a.x === b.x && a.y === b.y &&
             a.scale === b.scale && a.facePhases === b.facePhases && a.landscape === b.landscape
         const covered = (v: NotesCamera) => {
-            if (revision !== publishedRevision || published?.scale !== v.scale) return false
+            // A turn at unchanged zoom changes the tile grid under the crop.
+            if (revision !== publishedRevision || published?.scale !== v.scale ||
+                published.landscape !== v.landscape || published.facePhases !== v.facePhases) return false
             if (!coverage || !sceneBounds) return sameView(published, v)
             const left = Math.max(-v.x, Math.floor(sceneBounds.left * v.scale))
             const top = Math.max(-v.y, Math.floor(sceneBounds.top * v.scale))
@@ -105,6 +131,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
         const hide = () => {
             progressiveEdit = false
             ownsPaint.set(false)
+            ownsHighlights.set(false)
             container.removeAttribute('data-weft-ink-ready')
             container.removeAttribute('data-weft-exact-notes')
             canvas.style.display = 'none'
@@ -122,7 +149,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
         const sendScene = () => {
             const retained = new Map<NativeStroke['line'], number>()
             const insert: { id: number; stroke: PackedStroke }[] = []
-            const order = scene.map(({ line, argb }) => {
+            const order = scene.map(({ line, argb, layer, layerBounds }) => {
                 const id = ids.get(line) ?? ++nextId
                 retained.set(line, id)
                 if (!ids.has(line)) {
@@ -139,14 +166,16 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
                     }
                     insert.push({ id, stroke: { line: header, points: packed } })
                 }
-                return { id, argb }
+                return { id, argb, layer, layerBounds }
             })
             ids = retained
-            worker!.postMessage({ revision, order, insert, foreground, notes } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
+            worker!.postMessage({ revision, order, insert, foreground, notes, highlights } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
         }
         const paint = (sample?: NotesCamera) => {
-            if (busy || !eligible || failed || surfaceLost || !controller.initialCameraReady.get()) return
+            if ((paper && !paperImage) || !eligible || failed || surfaceLost || !controller.initialCameraReady.get()) return
             const current = sample ?? viewportCamera(editor)
+            if (current.scale < minScale) return hide()
+            if (busy) return
             if (publishedRevision === revision && sameView(emptyView, current)) {
                 canvas.dataset.camera = JSON.stringify(current)
                 return
@@ -163,13 +192,20 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             if (requestedRevision !== revision) sendScene()
             requested = current
             requestedRevision = revision
-            progressiveEdit = !!published && !notes && ownsPaint.get() === 'batch'
+            progressiveEdit = !!published && !paper && !notes && ownsPaint.get() === 'batch'
             busy = true
             submittedAt = performance.now()
-            worker!.postMessage({
-                id: ++version, camera: current, skipEmpty: true, liveInk: !notes,
-                retain: notes ? {baseId:publishedNotes} : undefined,
-            } satisfies InkRequest)
+            let paperText: ImageBitmap | undefined
+            try {
+                if (pageText && paper && paperImage) paperText = pageTextBitmap(pageText, current, paper, paperImage)
+                worker!.postMessage({
+                    id: ++version, camera: current, paperText, skipEmpty: true, liveInk: !notes && !paper,
+                    retain: notes && !paper ? {baseId:publishedNotes} : undefined,
+                } satisfies InkRequest, paperText ? [paperText] : [])
+            } catch {
+                paperText?.close()
+                onError()
+            }
         }
         // Keep one render in flight. The tldraw layer carries the published
         // surface while the worker generates detail for the latest camera.
@@ -195,6 +231,10 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
                 return
             }
             const current = viewportCamera(editor)
+            if (current.scale < minScale) {
+                data.bitmap?.close()
+                return hide()
+            }
             const moved = !sameView(requested, current)
             if (data.error) {
                 if (moved) paint()
@@ -274,6 +314,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             publishedRevision = requestedRevision
             publishedNotes = data.notes ? data.id : undefined
             claimPaint()
+            ownsHighlights.set(!!highlights?.length)
             container.setAttribute('data-weft-ink-ready', '')
             canvas.dataset.camera = JSON.stringify(requested)
             container.toggleAttribute('data-weft-exact-notes', data.notes === true)
@@ -297,6 +338,20 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             hide()
             worker?.terminate()
         }
+        // Decode the exact single-page image used by PageChrome. A late
+        // decode from a previous page must never publish on its replacement.
+        const preparePaper = async (target: Worker, source: PaperImage) => {
+            const image = new Image()
+            image.src = source.data
+            await image.decode()
+            if (worker !== target || failed) return
+            const bitmap = await createImageBitmap(image)
+            if (worker !== target || failed) { bitmap.close(); return }
+            target.postMessage({ paper: { bitmap, width: source.w * PDF_INK_PER_PT,
+                height: source.h * PDF_INK_PER_PT } } satisfies InkRequest, [bitmap])
+            paperImage = image
+            paint()
+        }
         const startWorker = () => {
             let w: Worker | undefined
             try {
@@ -304,6 +359,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
                 w.onmessage = onFrame
                 w.onerror = onError
                 if (raster) w.postMessage({primeNotesRaster:raster} satisfies InkRequest)
+                if (paper) void preparePaper(w, paper).catch(() => { if (worker === w) onError() })
                 return w
             } catch {
                 w?.terminate()
@@ -313,17 +369,17 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
         }
         const reload = () => {
             // Mount the import listener before the controller restores its local
-            // replica. Only a confirmed blank sheet can use this paint layer.
-            if (failed || (!blankPageChrome.current && !controller.hasBlankInkPage())) return
-            if (!worker && raster) {
+            // replica. A PDF must supply a decoded page before we take paint.
+            if (failed || (!paper && !blankPageChrome.current && !controller.hasBlankInkPage())) return
+            if (!worker && raster && !paper) {
                 worker = startWorker()
                 if (!worker) return
             }
-            const text = raster && editor.getShape('shape:device-text' as TLShapeId)
+            const text = (raster || paper) && editor.getShape('shape:device-text' as TLShapeId)
             if (raster && text?.type === 'device-text' && text !== preparedShape) {
                 storeEditAt = performance.now()
                 preparedShape = text
-                const next = prepareNotesTextPaint(text, raster)
+                const next = prepareNotesTextPaint(text, raster, controller.returnedPageText())
                 if (!sameNotesPaint(preparedNotes, next)) {
                     preparedNotes = next
                 }
@@ -331,25 +387,34 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             const textPaint = text?.type === 'device-text' && text === preparedShape &&
                 (text.id !== editor.getEditingShapeId() || canProjectSimpleEditor(text.props.richText))
                 ? preparedNotes : undefined
-            const exactLayer = textPaint && controller.paperProInkScene(true)
+            const publicText = paper && !raster && text?.type === 'device-text' && isPageId(text.parentId) &&
+                !text.rotation && text.opacity === 1 && text.id !== editor.getEditingShapeId() ? text : undefined
+            const exactLayer = (textPaint || publicText) && controller.paperProInkScene(true, !!paper)
             const nextNotes = exactLayer ? textPaint : undefined
-            const layer = exactLayer || controller.paperProInkScene()
+            const nextText = exactLayer ? publicText : undefined
+            const layer = exactLayer || controller.paperProInkScene(false, !!paper)
             const next = layer?.strokes ?? []
             const index = layer?.textZIndex ?? layer?.foreground?.zIndex
             canvas.style.zIndex = index?.toString() ?? ''
             const rgb = layer?.foreground?.rgb
-            if (nextNotes === notes && rgb === foreground && scene.length === next.length &&
-                scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
+            const limit = layer?.foreground?.minScale ?? 0
+            if (limit === minScale && nextNotes === notes && pageText === nextText &&
+                rgb === foreground && scene.length === next.length &&
+                isEqual(highlights, layer?.highlights) &&
+                scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb && sameSnapshot(s, next[i]!))) return
             // Only a drag of the same ordered strokes can present intermediate
             // bitmaps. An erase, layer switch or reorder invalidates them.
-            const keepBatch = !notes && !nextNotes && rgb === foreground && ownsPaint.get() === 'batch' &&
+            const keepBatch = !paper && limit === minScale && !notes && !nextNotes && rgb === foreground && ownsPaint.get() === 'batch' &&
                 next.length >= 160 && scene.length === next.length &&
-                scene.every((s, i) => s.source === next[i]!.source && s.argb === next[i]!.argb)
-            if (!published || (!(notes && nextNotes) && !keepBatch)) hide()
+                scene.every((s, i) => s.source === next[i]!.source && s.argb === next[i]!.argb && sameSnapshot(s, next[i]!))
+            if (!published || paper || (!(notes && nextNotes) && !keepBatch)) hide()
             scene = next
+            highlights = layer?.highlights
+            minScale = limit
             foreground = rgb
             notes = nextNotes
-            eligible = !!scene.length || !!notes
+            pageText = nextText
+            eligible = !!scene.length || !!notes || !!pageText || !!highlights?.length
             revision++
             if (!worker && eligible) worker = startWorker()
             // A cleared page won't request another paint. Clear the worker's scene.
@@ -366,7 +431,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
                     (before.props !== after.props || before.meta.layoutGen !== after.meta.layoutGen ||
                         before.x !== after.x || before.y !== after.y || before.rotation !== after.rotation)) reload()
             })
-        const stopEdit = raster && editor.store.sideEffects.registerAfterChangeHandler('instance_page_state', (before, after) => {
+        const stopEdit = editor.store.sideEffects.registerAfterChangeHandler('instance_page_state', (before, after) => {
             if (before.editingShapeId !== after.editingShapeId) reload()
         })
         const stopDoc = editor.store.listen(({ changes }) => {
@@ -375,6 +440,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             if (Object.keys(changes.added).length || Object.keys(changes.removed).length ||
                 Object.values(changes.updated).some(([old, next]) => old.typeName === 'shape' &&
                     next.typeName === 'shape' && (old.meta.rmBrush || next.meta.rmBrush ||
+                        (paper && (old.type === 'pdf-highlight' || next.type === 'pdf-highlight')) ||
                         (next.type === 'device-text' && (old.props !== next.props || old.meta.layoutGen !== next.meta.layoutGen ||
                             old.x !== next.x || old.y !== next.y || old.rotation !== next.rotation)) ||
                         old.index !== next.index || old.parentId !== next.parentId || old.opacity !== next.opacity))) reload()
@@ -385,7 +451,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             editor.getCamera()
             editor.getViewportScreenBounds()
             if (!eligible) return
-            if (notes) return schedule()
+            if (notes || pageText) return schedule()
             if (cameraQueued) return
             cameraQueued = true
             // Read the SDK layer after its synchronous camera reactions finish,
@@ -426,9 +492,10 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             canvas.removeEventListener('contextrestored', restored)
             eligible = false
             worker?.terminate()
+            worker = undefined
             hide()
             host.replaceChildren()
         }
-    }, [controller, editor])
+    }, [controller, editor, paper])
     return <div ref={hostRef} style={{display:'contents'}} />
 }

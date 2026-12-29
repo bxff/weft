@@ -1,7 +1,16 @@
+import { isSavedOverlay, overlaySpans, supportsSavedOverlay } from "./edit-overlay";
 import { PAPER_PRO_PERMUTATION } from "./permutation";
+import { paperProTileSize } from "./stroke-bounds";
 import { PaperProPen, Pen, PenColor, type Line } from "@weft/rm-format";
 import { finelinerStrokeSpans } from "./fineliner-stroke";
+import {
+  beginPaperProLayer, eraserStrokeSpans, restoreLayer, snapshotEntries, supportsSavedEraser, type InkState,
+} from "./eraser-stroke";
+export { beginPaperProLayer, type InkState } from "./eraser-stroke";
 import { highlighterStrokeSpans } from "./highlighter-stroke";
+import { isLegacyPen, legacyStrokeSpans, supportsLegacyStroke } from "./legacy-stroke";
+import { legacyProfile, paintbrushMasks } from "./legacy-profile";
+import { legacyPaintbrushSpans, supportsLegacyPaintbrush } from "./legacy-paintbrush";
 import { grainStrokeSpans } from "./marker-stroke";
 import { mechanicalPencilStrokeSpans } from "./mechanical-pencil-stroke";
 import { pencilStrokeSpans } from "./pencil-stroke";
@@ -14,6 +23,7 @@ export type NativeCamera = {
   height: number;
   scale: number;
   rasterScale?: number;
+  landscape?: boolean;
   x: number;
   y: number;
   shaderGrid?: ShaderGrid;
@@ -25,12 +35,17 @@ export type NativeRasterRegion = { left: number; top: number; right: number; bot
 export type NativeStroke = {
   line: Line & { grainOrigin?: { dx: number; dy: number } };
   argb?: number;
+  /** Identifies a snapshot entry in paint order. Only a saved eraser needs one. */
+  layer?: string | number;
+  /** Page-space bounds of the group before tile culling. */
+  layerBounds?: NativeRasterRegion;
 };
 
 export function placeNativeLine(
   line: Line, dx: number, dy: number, anchor = { dx, dy },
 ): NativeStroke["line"] {
-  const anchored = (anchor.dx || anchor.dy) && brushForTool[line.tool] === "pencil";
+  const anchored = (anchor.dx || anchor.dy) &&
+    (brushForTool[line.tool] === "pencil" || isLegacyPen(line.tool) || line.tool === Pen.PAINTBRUSH_1);
   if (!dx && !dy && !anchored) return line;
   return {
     ...line,
@@ -46,28 +61,45 @@ const brushForTool: Partial<Record<Pen, NativeBrush>> = {
   [PaperProPen.PENCIL_2]: "pencil",
   [Pen.FINELINER_1]: "fineliner",
   [Pen.FINELINER_2]: "fineliner",
+  // Saved IDs 19 and 20 use the round solid nib with a narrower tile margin.
+  [Pen.SOLID_PEN]: "fineliner",
+  [Pen.RESERVED_PEN]: "fineliner",
   [Pen.CALLIGRAPHY]: "fineliner",
   [PaperProPen.BALLPOINT_2]: "mechanical-pencil",
   [Pen.SHADER]: "shader",
   [Pen.MARKER_2]: "grain",
   [Pen.PAINTBRUSH_2]: "grain",
+  [Pen.HIGHLIGHTER_1]: "highlighter",
   [Pen.HIGHLIGHTER_2]: "highlighter",
 };
 
 export function hasPaperProGrain(tool: Pen): boolean {
   const brush = brushForTool[tool];
-  return brush === "pencil" || brush === "mechanical-pencil" || brush === "grain" || brush === "shader";
+  return brush === "pencil" || brush === "mechanical-pencil" || brush === "grain" ||
+    brush === "shader" || isLegacyPen(tool) || tool === Pen.PAINTBRUSH_1;
 }
 
+/** Only pen/colour combinations supported independently of the samples. */
 export function supportsPaperProInk(tool: Pen, color: PenColor, argb?: number): boolean {
   return brushForTool[tool] !== undefined && lookupViewerColor(tool, color, argb) !== undefined;
 }
 
+/** A single low-pressure sample can change a historical pen from solid to textured. */
+export function supportsPaperProStroke(line: Line, argb?: number): boolean {
+  if (isSavedOverlay(line.tool)) return supportsSavedOverlay(line, argb);
+  if (line.tool === Pen.ERASER) return supportsSavedEraser(line, argb);
+  if (line.tool === Pen.PAINTBRUSH_1) return supportsLegacyPaintbrush(line, paintbrushMasks);
+  if (isLegacyPen(line.tool)) return supportsLegacyStroke(line, argb, legacyProfile);
+  return supportsPaperProInk(line.tool, line.color, argb);
+}
+
 type RasterLayer = {
-  kind: "copy" | "darken" | "source-over" | "multiply" | "add";
+  kind: "copy" | "paintbrush" | "darken" | "source-over" | "multiply" | "add";
   spans: RasterSpan[];
   color: Rgba;
-};
+} | { kind: "snapshot"; stroke: NativeStroke; spans: [] }
+  | { kind: "restore"; spans: RasterSpan[] }
+  | { kind: "overlay"; spans: RasterSpan[] };
 
 function* layers(
   strokes: readonly NativeStroke[],
@@ -75,13 +107,39 @@ function* layers(
   table: Uint8Array,
 ): Generator<RasterLayer> {
   const grid = camera.shaderGrid ?? {
-    x: camera.x,
-    y: camera.y,
-    width: 810,
-    height: 1080,
+    // Tile spans address whole pixels. Keep the subpixel offset in the point transform.
+    x: Math.round(camera.x),
+    y: Math.round(camera.y),
+    ...paperProTileSize(camera),
   };
-  for (const { line, argb } of strokes) {
+  const entries = snapshotEntries(strokes);
+  for (let i = 0; i < strokes.length; i++) {
+    const stroke = strokes[i]!;
+    if (entries?.has(i)) yield { kind: "snapshot", stroke, spans: [] };
+    const { line, argb } = stroke;
+    if (isSavedOverlay(line.tool)) {
+      if (!supportsSavedOverlay(line, argb)) throw new Error("Unsupported saved edit overlay");
+      yield { kind: "overlay", spans: overlaySpans(line, camera) };
+      continue;
+    }
+    if (line.tool === Pen.ERASER) {
+      if (!supportsSavedEraser(line, argb)) throw new Error("Unsupported saved Eraser");
+      yield { kind: "restore", spans: eraserStrokeSpans(line, camera) };
+      continue;
+    }
     const brush = brushForTool[line.tool];
+    // The saved selector routes gray Paintbrush 1 through the solid nib
+    // before QPen dispatch. Keep its original tool for tile selection.
+    const grayBrush = line.tool === Pen.PAINTBRUSH_1 && line.color === PenColor.GRAY;
+    if (line.tool === Pen.PAINTBRUSH_1 && !grayBrush) {
+      // The QPen path uses white for the white slot and black otherwise.
+      yield {
+        kind: "paintbrush",
+        spans: legacyPaintbrushSpans(line, camera, paintbrushMasks),
+        color: line.color === PenColor.WHITE ? [255, 255, 255, 255] : [0, 0, 0, 255],
+      };
+      continue;
+    }
     const [r, g, b, alpha] = viewerInkColor(line.tool, line.color, argb);
     const premultiplied: Rgba = [
       Math.trunc((r * alpha) / 255),
@@ -95,11 +153,10 @@ function* layers(
         spans: pencilStrokeSpans(line, camera, table),
         color: premultiplied,
       };
-    } else if (brush === "fineliner") {
-      const nominalWidth = line.tool === Pen.CALLIGRAPHY ? 6 : 3;
+    } else if (brush === "fineliner" || grayBrush) {
       yield {
         kind: "source-over",
-        spans: finelinerStrokeSpans(line, camera, nominalWidth),
+        spans: finelinerStrokeSpans(line, camera),
         color: premultiplied,
       };
     } else if (brush === "mechanical-pencil") {
@@ -120,12 +177,14 @@ function* layers(
         spans: shaderStrokeSpans(line, camera, grid!, table),
         color: premultiplied,
       };
-    } else if (brush === "grain") {
+    } else if (brush === "grain" || isLegacyPen(line.tool)) {
       // The shared grain fill copies straight ARGB, including RGB
       // bytes that exceed the stored alpha.
       yield {
         kind: "copy",
-        spans: grainStrokeSpans(line, camera, table),
+        spans: brush === "grain"
+          ? grainStrokeSpans(line, camera, table)
+          : legacyStrokeSpans(line, camera, legacyProfile),
         color: [r, g, b, alpha],
       };
     } else if (brush === "highlighter") {
@@ -157,9 +216,11 @@ export function rasterizePaperProInk(
   return compositePaperProInk(layers(strokes, camera, PAPER_PRO_PERMUTATION), camera, backing, region);
 }
 
-/** Advance one ordered stroke at a time so background rendering can yield to a viewport request. */
-export function progressivePaperProInk(strokes: readonly NativeStroke[], camera: NativeCamera, backing: Uint8ClampedArray) {
-  return compositePasses(layers(strokes, camera, PAPER_PRO_PERMUTATION), camera, backing);
+/** Yield after each stroke. Pass the same state to continue the page after a canvas paint. */
+export function progressivePaperProInk(
+  strokes: readonly NativeStroke[], camera: NativeCamera, backing: Uint8ClampedArray, state?: InkState,
+) {
+  return compositePasses(layers(strokes, camera, PAPER_PRO_PERMUTATION), camera, backing, undefined, state);
 }
 
 type RetainedLayer = { layer: RasterLayer; bounds: NativeRasterRegion };
@@ -185,7 +246,7 @@ export function retainPaperProInk(strokes: readonly NativeStroke[], camera: Nati
         }
         bytes += 128;
         if (bytes > byteBudget) next = null;
-        else if (layer.spans.length) next.push({layer,bounds});
+        else if (layer.kind === "snapshot" || layer.spans.length) next.push({layer,bounds});
       }
       yield layer;
     }
@@ -194,7 +255,7 @@ export function retainPaperProInk(strokes: readonly NativeStroke[], camera: Nati
 
   function* reuse(entries: RetainedLayer[], region?: NativeRasterRegion) {
     for (const {layer,bounds} of entries) {
-      if (!region || (bounds.left < region.right && bounds.right > region.left &&
+      if (layer.kind === "snapshot" || !region || (bounds.left < region.right && bounds.right > region.left &&
           bounds.top < region.bottom && bounds.bottom > region.top)) yield layer;
     }
   }
@@ -213,7 +274,7 @@ function compositePaperProInk(
   region?: NativeRasterRegion,
   storedAlpha?: Uint8Array,
 ) {
-  const passes = compositePasses(source, camera, backing, region, storedAlpha);
+  const passes = compositePasses(source, camera, backing, region, storedAlpha && { alpha: storedAlpha });
   let pass = passes.next();
   while (!pass.done) pass = passes.next();
   return pass.value;
@@ -224,7 +285,7 @@ function* compositePasses(
   camera: NativeCamera,
   backing?: Uint8ClampedArray,
   region?: NativeRasterRegion,
-  storedAlpha?: Uint8Array,
+  state: InkState = {},
 ) {
   const { width, height } = camera;
   if (
@@ -258,10 +319,15 @@ function* compositePasses(
   const stride = right - left;
   const pixels = stride * (bottom - top);
   if (backing && backing.length !== pixels * 4) throw new RangeError("Invalid Paper Pro raster backing");
+  let storedAlpha = state.alpha;
+  if (storedAlpha && storedAlpha.length !== pixels) throw new RangeError("Invalid Paper Pro alpha plane");
   const data = backing ?? new Uint8ClampedArray(pixels * 4).fill(255);
 
   const divide255Word = (value: number) =>
     (value + ((value + 257) >>> 8)) >>> 8;
+  // Qt rounds each destination product when a cosmetic pen is thinner
+  // than one screen pixel. The newer span compositor truncates instead.
+  const brushProduct = (v: number) => (v + (v >>> 8) + 128) >>> 8;
   const multiplyChannel = (
     destination: number,
     a: number,
@@ -269,8 +335,20 @@ function* compositePasses(
     keep: number,
   ) => divide255Word(source * (255 - a + destination) + destination * keep);
   for (const layer of source) {
+    if (layer.kind === "snapshot") {
+      const { layer: id, layerBounds } = layer.stroke;
+      if (!state.saved || state.saved.layer !== id)
+        beginPaperProLayer(id, data, state, camera, layerBounds, region);
+      continue;
+    }
+    if (layer.kind === "restore") {
+      restoreLayer(layer.spans, stride, data, state.saved!, storedAlpha, region);
+      yield;
+      continue;
+    }
     if (layer.kind === "copy" && layer.color[3] !== 255 && !storedAlpha) {
       storedAlpha = new Uint8Array(pixels).fill(255);
+      state.alpha = storedAlpha;
     }
     for (const [y, start, alpha] of layer.spans) {
       if (y < top || y >= bottom) continue;
@@ -284,11 +362,21 @@ function* compositePasses(
           continue;
         }
         const pixel = i >> 2;
-        if (layer.kind === "copy") {
+        if (layer.kind === "overlay") {
+          data[i] = data[i + 1] = data[i + 2] = coverage === 1 ? 255 : 0;
+          if (storedAlpha) storedAlpha[pixel] = 255;
+        } else if (layer.kind === "copy") {
           data[i] = layer.color[0];
           data[i + 1] = layer.color[1];
           data[i + 2] = layer.color[2];
           if (storedAlpha) storedAlpha[pixel] = layer.color[3];
+        } else if (layer.kind === "paintbrush") {
+          const keep = 255 - coverage;
+          const ink = layer.color[0] ? coverage : 0;
+          data[i] = ink + brushProduct(data[i]! * keep);
+          data[i + 1] = ink + brushProduct(data[i + 1]! * keep);
+          data[i + 2] = ink + brushProduct(data[i + 2]! * keep);
+          if (storedAlpha) storedAlpha[pixel] = coverage + brushProduct(storedAlpha[pixel]! * keep);
         } else {
           const destinationAlpha = storedAlpha?.[pixel] ?? 255;
           if (layer.kind === "multiply") {

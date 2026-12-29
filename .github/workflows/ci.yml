@@ -119,8 +119,16 @@ jobs:
       - run: bun run bench:ink
       - run: bun run bench:ink:fuzz
       - run: bun run bench:ink:fuzz --endpoints
+      - run: bun run bench:ink:explore --runs 500
+      - run: bun run bench:ink:fuzz --mixed --seed 1712 --pages 2
       - name: Exercise a fresh set of ink seeds on every run
-        run: bun run bench:ink:fuzz --seed $((10 + GITHUB_RUN_ID % 4000000000)) --pages 16
+        run: |
+          seed=$((10 + GITHUB_RUN_ID % 4000000000))
+          bun run bench:ink:fuzz --seed "$seed" --pages 16
+          bun run bench:ink:explore --seed "$seed" --runs 500
+          bun run bench:ink:explore --fresh --seed "$seed" --runs 500
+          bun run bench:ink:explore --text --seed "$seed" --runs 128
+          bun run bench:ink:explore --text --fresh --seed "$seed" --runs 128
       - run: bun run check
         working-directory: apps/web
         env:
@@ -419,6 +427,7 @@ jobs:
       - name: Install Chromium
         run: bash scripts/install-ci-chromium.sh
       - run: bun run bench:ink:gpu
+      - run: bun run bench:ink:explore --gpu --seed 35 --runs 200
       - name: Follow a browser edit to the tablet and a pen stroke back to both browsers
         run: node node_modules/@playwright/test/cli.js test --config=playwright.delivery.config.ts --workers=1 --reporter=list
 
