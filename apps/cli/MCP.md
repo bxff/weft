@@ -241,11 +241,15 @@ Each `id` is a temporary name for this batch. You can also use `{"created":"last
 | `place` | A `subject` and either `at` or a `target` with `relation`. You can also change style or text. |
 | `rename`, `resize` | A `target` and new `text` or dimensions (`w`, `h`). Use `anchor: "center"` to keep the center fixed. |
 | `duplicate` | A `subject` and `at`. Optionally replace the text. Copies require reproducible styling. |
-| `restyle`, `remove` | A list of `targets`. Supply style fields for `restyle`. Remove only unchanged saved objects. |
+| `restyle`, `remove` | A list of `targets`. Supply style fields for `restyle`. Remove unchanged saved objects or cancel eligible creations in this batch. |
 | `path` | A list of `{x,y}` page points for an open polyline. |
 | `label`, `connect` | Supply a `target` and `text` for labels or `from` and `to` for straight arrows. Each endpoint takes `{"point":{"x":0,"y":0}}`. |
 
 Relative placement and center resizing need unrotated geometry with explicit width and height. Use `above`, `below`, `left_of` or `right_of` with optional `gap` and `align` (`start`, `center` or `end`), or use `centered_on` alone. Positions are resolved in order. Repeated edits to one object produce one projection. Both the input and expanded batch must fit the 32-operation limit. A failed command cancels the entire batch.
+
+To discard the second box before saving, append `{"op":"remove","targets":["screen"]}` to the same batch. The first box and the fixed arrow remain. You can cancel a new object until you use it as a relative placement target or a duplicate source. In this example, removing `sensor` would fail because it determines the position of `screen`. A canceled name and creation slot stay reserved. If you cancel the latest creation, `{"created":"last"}` still refers to that removed object until the next creation.
+
+All drafts must pass normal layer, geometry, font and sample limits. If you cancel every creation and make no other changes, the receipt has empty change lists and the original revision. No page history entry is added. Layer changes and native pen strokes in the batch still take effect. To remove an object saved in an earlier batch, use its current editable `shapeId`.
 
 ### Direct shape edits
 

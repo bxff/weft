@@ -69,17 +69,25 @@ export function scene(page: Page) {
     }
     const owned = new Map<string, string>()
     const protectedIds = new Set<string>()
+    // Unresolved browser bindings still reserve their targets' identities.
+    const reservedShapeIds = new Set<string>()
     const linked = new Set<string>()
     for (const shape of overlay.shapes) {
+        reservedShapeIds.add(shape.shapeId)
+        if (shape.parentId) reservedShapeIds.add(shape.parentId)
         if (shape.parentId || shape.kind === 'group') protectedIds.add(shape.shapeId)
         for (const child of [...shape.inkChildren ?? [], ...shape.inkTargets ?? []]) {
             protectedIds.add(shape.shapeId)
+            reservedShapeIds.add(child.shapeId)
             linked.add(itemRefKey(child.item))
         }
         const links = (shape.props as { weftArrowLinks?: unknown } | null)?.weftArrowLinks
         if (Array.isArray(links)) {
             protectedIds.add(shape.shapeId)
-            for (const link of links) if (typeof link?.toId === 'string') protectedIds.add(link.toId)
+            for (const link of links) if (typeof link?.toId === 'string') {
+                protectedIds.add(link.toId)
+                reservedShapeIds.add(link.toId)
+            }
         }
         for (const part of shape.rendered) for (const item of part.items) {
             const key = itemRefKey(item)
@@ -201,7 +209,7 @@ export function scene(page: Page) {
     if (source && source.fileIndex !== null) omit(source.docType === 'pdf' ? 'PDF background omitted.' : 'EPUB background omitted.')
     if (template && template !== 'Blank') omit('Paper template omitted.')
     if (doc.blocks.some(b => b.type === 'raw')) omit('Unrecognized native blocks omitted.')
-    return { layers, strokes, shapes, overlay, ambiguous, geometry: geometry(page, inkBounds, images, paintBounds),
+    return { layers, strokes, shapes, overlay, reservedShapeIds, ambiguous, geometry: geometry(page, inkBounds, images, paintBounds),
         omitted, warnings: [...warnings], complete: omitted === 0 }
 }
 

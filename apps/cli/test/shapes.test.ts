@@ -154,6 +154,177 @@ test('dotted paths and subpixel or hash-colliding translations round-trip on the
 
 const card = { op: 'add', kind: 'box', id: 'a', text: 'Draft', w: 240, h: 120, at: { x: 10, y: 30 } }
 
+const removeA = { op: 'remove', targets: ['a'] }
+const label = { op: 'label', id: 'caption', target: { point: card.at }, text: 'Draft' }
+const compile = (view: ReturnType<typeof scene>, ...items: unknown[]) =>
+    edits(view, Schema.decodeUnknownSync(ops)(items, { onExcessProperty: 'error' }), 'revision')
+
+test('cancel private canvas drafts by alias or creation slot without issuing any edits', () => {
+    const { doc, read, write, overlay } = sheet()
+    const original = write(card)
+    const before = doc.serialize()
+    const saved = structuredClone(overlay)
+    const items = [card,
+        { op: 'place', subject: 'a', at: { x: 85, y: 44 }, color: 'blue' },
+        { op: 'resize', target: 'a', anchor: 'center', w: 100, h: 88 },
+        label, { op: 'rename', target: 'caption', text: 'Hello' },
+        { op: 'path', points: [card.at, { x: 100, y: 55 }] },
+        { op: 'remove', targets: ['a', { created: 1 }, { created: 'last' }] }]
+    expect(compile(original, ...items)).toEqual([])
+    expect(compile(original, card, removeA)).toEqual([])
+    expect(compile(original, { op: 'duplicate', subject: original.shapes[0]!.shapeId, at: card.at },
+        { op: 'remove', targets: [{ created: 0 }] })).toEqual([])
+    write(...items)
+    expect(doc.serialize()).toEqual(before)
+    expect(overlay).toEqual(saved)
+    expect(read().strokes).toEqual(original.strokes)
+})
+
+test('a mixed remove retires only the previously saved identity', () => {
+    const { write, overlay } = sheet()
+    const saved = write(card).shapes[0]!.shapeId
+    const remove = { op: 'remove', targets: ['caption', saved] }
+    const view = write(label, remove)
+    expect(view.shapes).toEqual([])
+    expect(view.strokes).toEqual([])
+    expect(Object.keys(overlay.tombstones!)).toEqual([saved])
+    expect(() => write(label, remove)).toThrow('editable')
+})
+
+test('cancellation preserves creation slots and projection seeds after native strokes and folded edits', () => {
+    const { read, doc, overlay } = sheet()
+    const view = read()
+    const layer = view.layers[0]!.id
+    const draw = { type: 'draw', layer, brush: 'fineliner', pressure: 1, thicknessScale: 2, color: 'blue',
+        strokes: [{ points: path }, { points: path }] }
+    const cloud = { ...card, id: 'b', kind: 'shape', geo: 'cloud', dash: 'draw' }
+    const direct = { type: 'create_shape', layer, kind: 'note', x: 30, y: 100, text: 'Saved' }
+    const patches = [
+        { op: 'place', subject: 'b', at: { x: 33, y: 22 }, text: 'Changed', color: 'red' },
+        { op: 'rename', target: { created: 1 }, text: 'Final' },
+        { op: 'restyle', targets: ['b'], color: 'blue', size: 's' },
+        { op: 'resize', target: 'b', w: 150, h: 90 },
+    ]
+    const full = compile(view, card, draw, cloud, label, direct, ...patches)
+    const batch = compile(view, card, removeA, draw, cloud, label, direct,
+        { op: 'remove', targets: [{ created: 'last' }] }, ...patches)
+    const projected = (edits: typeof batch) => edits.map(op => op.type === 'upsert-shape'
+        ? { id: op.shape.shapeId, parts: op.parts, props: op.shape.props, x: op.shape.x, y: op.shape.y } : op)
+    expect(projected(batch)).toEqual(projected([full[1]!, full[2]!, full[3]!, full[5]!]))
+    expect(batch.map(op => op.type)).toEqual(['paste-ink', 'paste-ink', 'upsert-shape', 'upsert-shape'])
+    applyOps(doc, overlay, batch, { authorUuid })
+    const changed = read()
+    expect(changed.strokes.slice(0, 2).every(stroke => stroke.editable)).toBe(true)
+    expect(changed.shapes).toMatchObject([
+        { x: 33, y: 22, fields: { text: 'Final', color: 'blue', size: 's', w: 150, h: 90 } },
+        { fields: { text: 'Saved' } },
+    ])
+    expect(overlay.tombstones).toBeUndefined()
+})
+
+test('cancellation keeps new layers and pasted pen samples, and does not consume native clocks', () => {
+    const { read, write, doc, overlay } = sheet()
+    const baseline = RmDocument.parse(doc.serialize())
+    const layer = '$new'
+    const add = { type: 'add_layer', name: 'Pen' }
+    const points = [
+        { x: 5, y: 8, width: 12, speed: 20, direction: 10, pressure: 170 },
+        { x: 9, y: 17, width: 15, speed: 23, direction: 14, pressure: 169 },
+    ]
+    const raw = { type: 'raw', layer, strokes: [{ brush: 'fineliner', color: 'blue', thicknessScale: 1, startingLength: 0, points }] }
+    const kept = compile(read(), add, raw)
+    applyOps(baseline, { shapes: [] }, kept, { authorUuid })
+    const arrow = { op: 'connect', layer, from: label.target, to: { point: { x: 30, y: 85 } } }
+    const result = write(add, { ...card, layer }, arrow, raw, { op: 'remove', targets: ['a', { created: 'last' }] })
+    expect(result.strokes).toMatchObject([{ layer: result.layers.find(l => l.name === 'Pen')!.id, editable: true, line: { points } }])
+    expect(overlay).toEqual({ shapes: [] })
+    expect(doc.serialize()).toEqual(baseline.serialize())
+    expect(doc.maxClock()).toBe(baseline.maxClock())
+})
+
+test('removed draft references stay dead and dependencies cannot be canceled', () => {
+    const { read, write } = sheet()
+    const view = write(card)
+    const saved = view.shapes[0]!.shapeId
+    const b = { ...card, id: 'b' }
+    const copy = { op: 'duplicate', subject: { created: 0 }, at: card.at }
+    const relative = { target: 'a', relation: 'below' }
+    for (const batch of [
+        [card, removeA, card], [card, removeA, removeA], [card, removeA, copy],
+        [card, removeA, { op: 'place', subject: 'a', at: card.at }],
+        [card, removeA, b, { op: 'rename', target: { created: 0 }, text: 'Wrong' }],
+        [b, card, removeA, { op: 'remove', targets: [{ created: 'last' }] }],
+        [card, { op: 'remove', targets: ['a', { created: 0 }] }],
+        [card, copy, removeA],
+        [card, copy, { op: 'remove', targets: [{ created: 'last' }, 'a'] }],
+        [card, removeA, { op: 'add', kind: 'box', w: 50, h: 60, ...relative }],
+        [card, { op: 'add', kind: 'box', w: 50, h: 60, ...relative }, removeA],
+        [card, { op: 'place', subject: saved, ...relative }, removeA],
+        [card, { type: 'delete_shape', shapeId: 'a' }, removeA],
+        [card, removeA, { type: 'update_shape', shapeId: 'a', x: 44 }],
+        [card, removeA, { type: 'delete_shape', shapeId: 'shape:unknown' }],
+        [card, removeA, { type: 'delete_shape', shapeId: saved }, { op: 'remove', targets: [saved] }],
+        [card, removeA, { op: 'rename', target: saved, text: 'New' }, { op: 'remove', targets: [saved] }],
+        [{ type: 'create_shape', layer: view.layers[0]!.id, kind: 'geo', x: 0, y: 0 },
+            { op: 'remove', targets: [{ created: 0 }] }],
+    ]) expect(() => write(...batch)).toThrow()
+    expect(read().strokes).toEqual(view.strokes)
+})
+
+test('canceled creations still validate the entire batch before applying anything', () => {
+    const { read, write, overlay } = sheet()
+    const view = read()
+    const layer = view.layers[0]!.id
+    const invalid = { op: 'path', id: 'a', points: [card.at, card.at] }
+    for (const [batch, message] of [
+        [[{ ...card, layer: 'missing' }, removeA], 'visible editable layer'],
+        [[{ ...card, layer: '$new' }, removeA, { type: 'add_layer', name: 'Late' }], 'visible editable layer'],
+        [[card, removeA, { type: 'visibility', layer, visible: false }], 'visibility separately'],
+        [[{ ...card, at: { x: 99999, y: 30 } }, removeA], 'coordinate range'],
+        [[{ ...card, kind: 'label' }, removeA], 'Unsupported text field'],
+        [[{ ...card, text: 'Study \u{1f9ea}', font: 'mono' }, removeA], 'complete shape'],
+        [[invalid, removeA], 'distinct successive'],
+        [[card, removeA, invalid], 'unique'],
+    ] as const) expect(() => write(label, ...batch)).toThrow(message)
+    expect(() => compile({ ...view, ambiguous: true }, card, removeA)).toThrow('duplicate')
+    const candidate = compile(view, card)[0]!
+    if (candidate.type !== 'upsert-shape') throw Error('Expected shape')
+    overlay.tombstones = { [candidate.shape.shapeId]: candidate.shape.version }
+    expect(() => compile(read(), card, removeA)).toThrow('already in use')
+    expect(read().strokes).toEqual([])
+})
+
+test('private drafts cannot shadow existing identities or dangling group and arrow references', () => {
+    const { read, write, overlay } = sheet()
+    const view = write(label)
+    const op = compile(view, card)[0]!
+    if (op.type !== 'upsert-shape') throw Error('Expected shape')
+    const shapeId = op.shape.shapeId
+    const existing = overlay.shapes[0]!
+    const item = existing.rendered[0]!.items[0]!
+    for (const reserved of [
+        { shapeId }, { parentId: shapeId },
+        { kind: 'arrow' as const, props: { weftArrowLinks: [{ toId: shapeId }] } },
+        { kind: 'arrow' as const, inkTargets: [{ shapeId, item }] },
+        { kind: 'group' as const, inkChildren: [{ shapeId, item, index: 'a1' }] },
+    ]) {
+        overlay.shapes[0] = { ...existing, ...reserved }
+        expect(() => compile(read(), card, removeA)).toThrow('already in use')
+    }
+    overlay.shapes[0] = { ...existing, shapeId: 'a' }
+    expect(() => compile(read(), card, removeA)).toThrow('unique')
+})
+
+test('canceled projections share the original sample limit with surviving shapes', () => {
+    const { read } = sheet()
+    const view = read()
+    const text = { op: 'add', kind: 'label', at: card.at, text: 'W'.repeat(512), font: 'mono' }
+    const drafts = Array(20).fill(text)
+    expect(compile(view, text)).toHaveLength(1)
+    expect(() => compile(view, ...drafts, { op: 'remove', targets: drafts.slice(1).map((_, i) => ({ created: i })) }))
+        .toThrow('Too many projected samples')
+})
+
 test('tldraw commands resolve aliases, place relatively, and collapse changes before projection', () => {
     const { write } = sheet()
     const initial = write(card,
@@ -208,6 +379,10 @@ test('copying a saved path preserves its ordered vertices and rejects lossy copi
     expect(result.fields).toEqual(line.fields)
     overlay.shapes[0]!.opacity = 0.5
     expect(() => write(copy)).toThrow('styling')
+    expect(() => write(copy, { op: 'remove', targets: [{ created: 0 }] })).toThrow('styling')
+    const before = structuredClone(overlay)
+    write(card, removeA)
+    expect(overlay).toEqual(before)
 })
 
 test('unsupported canvas commands cannot silently change a different object or partly save', () => {
@@ -216,7 +391,7 @@ test('unsupported canvas commands cannot silently change a different object or p
     const before = read().strokes
     for (const batch of [
         [card, card],
-        [card, { op: 'remove', targets: ['a'] }],
+        [card, { op: 'remove', targets: ['a', 'missing'] }],
         [{ op: 'remove', targets: [shapeId, shapeId] }],
         [{ op: 'rename', target: { created: 'last' }, text: 'No object' }],
         [{ op: 'remove', targets: [shapeId] }, { op: 'rename', target: shapeId, text: 'After' }],
