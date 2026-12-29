@@ -97,6 +97,7 @@ impl Log {
         if self.linked.is_some() {
             return Ok(());
         }
+        self.drawing = Default::default();
         // The pin includes receipts from archived imports. Their private
         // paper assignments are visible only when the fork names that draft.
         let domain = if archive {
