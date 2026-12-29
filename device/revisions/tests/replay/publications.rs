@@ -144,8 +144,10 @@ fn interrupted_publication_must_be_retryable_in_same_edit_set() {
     accept(&mut draft, &fork);
     draft.link(&main).unwrap();
     let mut b = Batch::default();
-    b.put("pdf".into(), None, Some(vec![1u8; 41000])).unwrap();
-    b.put("epub".into(), None, Some(vec![2u8; 41000])).unwrap();
+    let mut bytes = vec![1u8; 4_200_000];
+    b.put("pdf".into(), None, Some(bytes.clone())).unwrap();
+    *bytes.last_mut().unwrap() = 2;
+    b.put("epub".into(), None, Some(bytes.clone())).unwrap();
     let source = draft
         .prepare(
             weft_revisions::log::WriteContext::new(&[2; 32], 2, (0, 0), 30, 0),
@@ -158,7 +160,8 @@ fn interrupted_publication_must_be_retryable_in_same_edit_set() {
     let mut served = 0;
     let err = main.include(&mut batch, &draft, "", false, |id| {
         served += 1;
-        if served == 2 {
+        // One complete file has already been staged when the next read fails.
+        if served == 3 {
             Err("offline")
         } else {
             Ok(source.objects[id].clone())
@@ -170,15 +173,33 @@ fn interrupted_publication_must_be_retryable_in_same_edit_set() {
         Ok(source.objects[id].clone())
     })
     .unwrap();
-    let result = main
-        .prepare(
-            weft_revisions::log::WriteContext::new(&[1; 32], 2, (0, 0), 40, 0),
-            "merge",
-            batch,
-        )
-        .unwrap();
-    assert_eq!(result.save.objects.len(), 2);
+    // An independently received copy of the EPUB can replace its staged
+    // placement. Only its tail is now unused. The PDF still needs the prefix.
+    let mut concurrent = main.clone();
+    let held = edit(&concurrent, 3, 1, 35, "api/held", None, Some(&bytes));
+    accept(&mut concurrent, &held);
+    *bytes.last_mut().unwrap() = 3;
+    batch.put("api/direct".into(), None, Some(bytes)).unwrap();
+    let ctx = weft_revisions::log::WriteContext::new(&[1; 32], 2, (0, 0), 40, 0);
+    let pruned = concurrent.prepare(ctx, "merge", batch.clone()).unwrap();
+    assert_eq!(pruned.objects.len(), 3);
+    assert_eq!(pruned.save.objects.len(), 5);
+    accept(&mut concurrent, &pruned);
+    assert_eq!(
+        concurrent.read_objects("", "epub").unwrap(),
+        concurrent.read_objects("", "api/held").unwrap()
+    );
+    let result = main.prepare(ctx, "merge", batch).unwrap();
+    assert_eq!(result.save.objects.len(), 4);
+    assert!(result
+        .objects
+        .keys()
+        .all(|id| !source.objects.contains_key(id)));
     assert_eq!(main.receive(&result.save, &result.objects), Ok(true));
+    let shared = main.read_objects("", "api/direct").unwrap();
+    for key in ["epub", "pdf"] {
+        assert_eq!(main.read_objects("", key).unwrap()[0], shared[0]);
+    }
 }
 
 #[test]
@@ -279,4 +300,104 @@ fn late_style_from_previous_shape_lifetime_cannot_cross_tombstone() {
     let result: Value = serde_json::from_slice(&read(&dst, "", key).unwrap().unwrap()).unwrap();
     assert_eq!(result["shapes"][0]["x"], 100);
     assert_eq!(result["shapes"][0]["opacity"], Value::Null);
+}
+
+#[test]
+fn a_branch_publication_reencrypts_repeated_photos_once_in_the_destination() {
+    let mut main = log();
+    let first = edit(&main, 1, 1, 10, "title", None, Some(b"first"));
+    accept(&mut main, &first);
+    let mut draft = Log::new(Vault::new(&[8; 16], &[3; 32]).unwrap());
+    let fork = draft
+        .prepare(
+            weft_revisions::log::WriteContext::new(&[2; 32], 1, (0, 0), 20, 0),
+            "branch",
+            main.fork("").unwrap(),
+        )
+        .unwrap();
+    accept(&mut draft, &fork);
+    draft.link(&main).unwrap();
+    let photo = vec![7; 42000];
+    let page = "10000000-1111-4111-8111-111111111111";
+    let mut images = Batch::default();
+    for name in ["a.png", "b.png"] {
+        images
+            .put(format!("{page}/{name}"), None, Some(photo.clone()))
+            .unwrap();
+    }
+    let source = draft
+        .prepare(
+            weft_revisions::log::WriteContext::new(&[2; 32], 2, (0, 0), 30, 0),
+            "edit",
+            images,
+        )
+        .unwrap();
+    accept(&mut draft, &source);
+    let mut batch = Batch::default();
+    let mut reads = 0;
+    main.include(&mut batch, &draft, "", false, |id| {
+        reads += 1;
+        Ok(source.objects[id].clone())
+    })
+    .unwrap();
+    assert_eq!(reads, 1);
+    batch
+        .put(format!("{page}/c.png"), None, Some(photo.clone()))
+        .unwrap();
+    // A publication can also reference objects already in this vault.
+    let mut prior = log();
+    accept(&mut prior, &first);
+    let stored = edit(&prior, 3, 1, 21, "api/photo", None, Some(&photo));
+    accept(&mut prior, &stored);
+    let mut reused = Batch::default();
+    prior
+        .include(&mut reused, &draft, "", false, |id| {
+            Ok(source.objects[id].clone())
+        })
+        .unwrap();
+    let ctx = weft_revisions::log::WriteContext::new(&[1; 32], 2, (0, 0), 40, 0);
+    for vault in [
+        Vault::new(&[6; 16], &[5; 32]).unwrap(),
+        Vault::new(&[7; 16], &[2; 32]).unwrap(),
+        Vault::from_hex(
+            &"06".repeat(16),
+            &format!("{}.{}{}", "02".repeat(32), "03".repeat(32), "04".repeat(32)),
+        )
+        .unwrap(),
+    ] {
+        let wrong = Log::new(vault);
+        for edit in [&batch, &reused] {
+            assert!(wrong.prepare(ctx, "merge", edit.clone()).is_err());
+            assert!(wrong
+                .include(&mut edit.clone(), &draft, "", false, |_| panic!(
+                    "read across vaults"
+                ))
+                .is_err());
+        }
+    }
+    // The same destination may receive an independently sealed copy
+    // between staging the publication and adding the direct alias.
+    let concurrent = prior.prepare(ctx, "merge", batch.clone()).unwrap();
+    assert!(concurrent.objects.is_empty());
+    assert_eq!(concurrent.save.objects, stored.save.objects);
+    // A stale view of the same vault cannot publish references that
+    // have never been received and are not in the staged package.
+    assert!(main.prepare(ctx, "merge", reused.clone()).is_err());
+    let existing = prior.prepare(ctx, "merge", reused).unwrap();
+    assert!(existing.objects.is_empty());
+    assert_eq!(existing.save.objects, stored.save.objects);
+    assert!(prior.receive(&existing.save, &stored.objects).unwrap());
+    let merged = main.prepare(ctx, "merge", batch).unwrap();
+    assert_eq!(merged.objects.len(), 1);
+    assert_ne!(source.save.objects, merged.save.objects);
+    accept(&mut main, &merged);
+    for name in ["a.png", "b.png", "c.png"] {
+        let key = format!("{page}/{name}");
+        assert_eq!(
+            main.read("", &key, |id| Ok(merged.objects[id].clone()))
+                .unwrap()
+                .as_ref(),
+            Some(&photo)
+        );
+    }
 }

@@ -322,3 +322,134 @@ fn offline_v2_import_is_repeatable_on_independent_devices() {
     }
     assert_eq!(outputs[0], outputs[1]);
 }
+
+#[test]
+fn shared_ciphertext_is_verified_once_per_receive_and_never_across_vaults() {
+    let bytes = vec![17; 32 << 10];
+    let mut batch = Batch::default();
+    for key in ["api/a", "api/b", "api/c"] {
+        batch.put(key.into(), None, Some(bytes.clone())).unwrap();
+    }
+    batch
+        .put("api/tiny".into(), None, Some(vec![17; (32 << 10) - 1]))
+        .unwrap();
+    let ctx = log::WriteContext::new(&[4; 32], 1, (0, 0), 3, 0);
+    let source = new().prepare(ctx, "edit", batch.clone()).unwrap();
+    let other = Log::new(Vault::new(&[7; 16], &[2; 32]).unwrap())
+        .prepare(ctx, "edit", batch)
+        .unwrap();
+    assert_ne!(source.save.objects, other.save.objects);
+    assert_eq!(source.objects.len(), 1);
+    assert_eq!(other.objects.len(), 1);
+    let mut target = new();
+    let before = target.tag();
+    assert!(target.receive(&source.save, &other.objects).is_err());
+    assert_eq!(target.tag(), before);
+    for first in [true, false] {
+        let mut reads = 0;
+        assert_eq!(
+            target.receive_with(&source.save, |id| {
+                reads += 1;
+                Ok(source.objects[id].clone())
+            }),
+            Ok(first)
+        );
+        assert_eq!(reads, 1);
+        let mut broken = source.objects.clone();
+        broken.values_mut().next().unwrap()[100] ^= 1;
+        assert!(target.receive(&source.save, &broken).is_err());
+    }
+    let (snapshot, objects) = target.checkpoint(&[3; 32], 0).unwrap();
+    let mut restored = new();
+    restored.resume(&snapshot.id, &objects).unwrap();
+    for key in ["api/a", "api/b", "api/c"] {
+        assert_eq!(
+            restored
+                .read("", key, |id| Ok(source.objects[id].clone()))
+                .unwrap()
+                .as_ref(),
+            Some(&bytes)
+        );
+    }
+    assert_eq!(read(&restored, "api/tiny"), vec![17; (32 << 10) - 1]);
+}
+
+#[test]
+fn only_complete_matching_prefixes_in_one_save_share_ciphertext() {
+    let mut log = new();
+    let base = vec![7; 8_400_000];
+    let mut tail = base.clone();
+    tail.push(8);
+    let mut head = base.clone();
+    head[0] = 9;
+    let files = [("api/a", &base), ("pdf", &tail), ("api/c", &head)];
+    let mut batch = Batch::default();
+    for (name, bytes) in files {
+        batch.put(name.into(), None, Some(bytes.clone())).unwrap();
+    }
+    let ctx = log::WriteContext::new(&[4; 32], 1, (0, 0), 3, 0);
+    let packet = log.prepare(ctx, "edit", batch).unwrap();
+    assert_eq!(packet.objects.len(), 7);
+    receive(&mut log, &packet);
+    let a = log.read_objects("", "api/a").unwrap();
+    let b = log.read_objects("", "pdf").unwrap();
+    let c = log.read_objects("", "api/c").unwrap();
+    assert_eq!(&a[..2], &b[..2]);
+    assert_ne!(a[0], a[1]); // identical bytes at different offsets
+    assert_ne!(a[2], b[2]);
+    assert!(c.iter().all(|id| !a.contains(id) && !b.contains(id)));
+    for missing in [&a[0], &b[2]] {
+        let fetch = |id: &str| {
+            if id == missing {
+                Err("missing")
+            } else {
+                Ok(packet.objects[id].clone())
+            }
+        };
+        let mut empty = new();
+        assert!(empty.receive_with(&packet.save, fetch).is_err());
+        assert!(empty.have().is_empty());
+        assert!(log.receive_with(&packet.save, fetch).is_err());
+    }
+    let (snapshot, blobs) = log.checkpoint(&[5; 32], 0).unwrap();
+    let mut resumed = new();
+    resumed.resume(&snapshot.id, &blobs).unwrap();
+    for current in [&log, &resumed] {
+        for (name, bytes) in files {
+            assert_eq!(
+                current
+                    .read("", name, |id| Ok(packet.objects[id].clone()))
+                    .unwrap()
+                    .as_ref(),
+                Some(bytes)
+            );
+        }
+    }
+    // A later save may reuse an exact asset, never just its prefix.
+    let mut next = tail;
+    *next.last_mut().unwrap() = 10;
+    let mut batch = Batch::default();
+    batch
+        .put("api/copy".into(), None, Some(base.clone()))
+        .unwrap();
+    batch.put("api/d".into(), None, Some(next)).unwrap();
+    let ctx = log::WriteContext::new(&[4; 32], 2, (0, 0), 5, 0);
+    let later = log.prepare(ctx, "edit", batch).unwrap();
+    assert_eq!(later.objects.len(), 3);
+    assert_eq!(later.save.objects.len(), 6);
+    assert!(later
+        .objects
+        .keys()
+        .all(|id| !packet.objects.contains_key(id)));
+    receive(&mut log, &later);
+    // Removing an alias doesn't disturb another name or the pinned bytes.
+    let old = log.pin();
+    let mut remove = Batch::default();
+    remove.put("api/a".into(), Some(base), None).unwrap();
+    let ctx = log::WriteContext::new(&[4; 32], 3, (0, 0), 6, 0);
+    let removed = log.prepare(ctx, "edit", remove).unwrap();
+    receive(&mut log, &removed);
+    assert!(log.read("", "api/a", |_| unreachable!()).unwrap().is_none());
+    assert_eq!(log.read_objects("", "pdf").unwrap(), b);
+    assert_eq!(log.read_objects(&old, "api/a").unwrap(), a);
+}

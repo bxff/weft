@@ -131,7 +131,7 @@ pub(super) fn expand(packed: &[u8]) -> R<Vec<u8>> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct Chunks {
     pub len: u64,
     pub digest: [u8; 32],
@@ -149,18 +149,33 @@ pub(super) enum Step {
     Complete,
 }
 
+pub(super) fn store_piece(
+    vault: &Vault,
+    kind: &str,
+    piece: &[u8],
+    objects: &mut Objects,
+) -> R<String> {
+    let sealed = vault.encrypt(Kind::Data, piece, kind)?;
+    let id = Vault::id(&sealed);
+    objects.insert(id.clone(), sealed);
+    Ok(id)
+}
+
 impl Chunks {
-    pub fn store(vault: &Vault, kind: &str, bytes: &[u8], objects: &mut Objects) -> R<Self> {
+    pub fn store(
+        vault: &Vault,
+        kind: &str,
+        bytes: &[u8],
+        digest: [u8; 32],
+        objects: &mut Objects,
+    ) -> R<Self> {
         let mut ids = Vec::new();
         for chunk in bytes.chunks(PIECE) {
-            let sealed = vault.encrypt(Kind::Data, chunk, kind)?;
-            let id = Vault::id(&sealed);
-            objects.insert(id.clone(), sealed);
-            ids.push(id);
+            ids.push(store_piece(vault, kind, chunk, objects)?);
         }
         Ok(Self {
             len: bytes.len() as u64,
-            digest: Sha256::digest(bytes).into(),
+            digest,
             ids,
         })
     }
@@ -254,6 +269,33 @@ impl Chunks {
         })?;
         Ok(all)
     }
+
+    // Resealing can snapshot the verifier's running digest instead of
+    // hashing the plaintext again. Return nothing until the original
+    // complete manifest, including its final digest, has been verified.
+    pub(super) fn read_for_reseal(
+        &self,
+        vault: &Vault,
+        objects: &Objects,
+    ) -> R<(Vec<u8>, Vec<[u8; 32]>)> {
+        let mut bytes = Vec::with_capacity(self.size()?);
+        let mut prefixes = Vec::new();
+        let mut cursor = Cursor::default();
+        loop {
+            match self.next(&mut cursor, vault, delta::ASSET, |id| {
+                objects.get(id).cloned().ok_or(MISSING)
+            })? {
+                Step::Loaded => (),
+                Step::Plaintext(piece) => {
+                    if cursor.position < self.ids.len() {
+                        prefixes.push(cursor.hash.clone().finalize().into());
+                    }
+                    bytes.extend_from_slice(&piece);
+                }
+                Step::Complete => return Ok((bytes, prefixes)),
+            }
+        }
+    }
 }
 
 impl Log {
@@ -309,7 +351,13 @@ pub(super) fn frame(
     let frame = if packed.len() <= PIECE {
         Frame::Inline(packed)
     } else {
-        Frame::Indirect(Chunks::store(vault, "weft/frame/3", &packed, objects)?)
+        Frame::Indirect(Chunks::store(
+            vault,
+            "weft/frame/3",
+            &packed,
+            Sha256::digest(&packed).into(),
+            objects,
+        )?)
     };
     vault.encrypt(Kind::Revision, &encode(&frame)?, binding)
 }
@@ -345,6 +393,52 @@ pub(super) fn valid_ids(ids: &[String]) -> bool {
         && ids.iter().all(|id| identifier(id, 64))
         && ids.windows(2).all(|w| w[0] < w[1])
 }
+
+// Earlier writers reseal each occurrence independently, including whole
+// aliases and inherited files. Reserve the rotated key ID on every piece.
+pub(super) fn check_reseal_size(body_len: usize, files: impl Iterator<Item = u64>) -> R<()> {
+    const OVERHEAD: usize = 1 + crate::KEY_ID + crate::NONCE + crate::TAG;
+    const TOO_LARGE: &str = "Encrypted source is too large";
+    let mut bytes = MAX_OBJECT_BYTES;
+    let mut slots = MAX_OBJECTS;
+    let mut charge = |len: usize| -> R<()> {
+        let n = len.div_ceil(PIECE);
+        slots = slots.checked_sub(n).ok_or(TOO_LARGE)?;
+        bytes = bytes.checked_sub(len + n * OVERHEAD).ok_or(TOO_LARGE)?;
+        Ok(())
+    };
+    for len in files {
+        if len > MAX_SAVES_BYTES as u64 {
+            return Err("Edit exceeds capture limit");
+        }
+        charge(len as usize)?;
+    }
+    // Fresh IDs have the same encoded length but may compress worse.
+    // The raw fallback has one tag byte and only indirect frames use slots.
+    if body_len > MAX_SAVES_BYTES {
+        return Err("Edit exceeds capture limit");
+    }
+    if body_len >= PIECE {
+        charge(body_len + 1)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reseal_budget_includes_indirect_frames_and_duplicate_ids() {
+    let small = |n| std::iter::repeat_n(32 << 10, n);
+    assert!(check_reseal_size(PIECE - 1, small(MAX_OBJECTS)).is_ok());
+    assert!(check_reseal_size(0, small(MAX_OBJECTS + 1)).is_err());
+    assert!(check_reseal_size(PIECE, small(MAX_OBJECTS - 2)).is_ok());
+    assert!(check_reseal_size(PIECE, small(MAX_OBJECTS - 1)).is_err());
+    // Leave exactly 4 MiB for the body, its tag and two rotated seals.
+    let files = || std::iter::repeat_n((4 << 20) - 114, 63);
+    assert!(check_reseal_size(PIECE + 13, files()).is_ok());
+    assert!(check_reseal_size(PIECE + 14, files()).is_err());
+    assert!(check_reseal_size(usize::MAX, std::iter::empty()).is_err());
+    assert!(check_reseal_size(0, std::iter::once(u64::MAX)).is_err());
+}
+
 impl Save {
     pub(super) fn origin(&self, scope: &str) -> String {
         format!(

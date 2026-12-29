@@ -231,6 +231,7 @@ impl Log {
         guest: bool,
         mut fetch: impl FnMut(&str) -> R<Vec<u8>>,
     ) -> R<()> {
+        batch.check_destination(&self.vault)?;
         if self.scope() == source.scope() || self.prefix.is_some() || source.prefix.is_some() {
             return Err(HISTORY);
         }
@@ -255,7 +256,13 @@ impl Log {
             None
         };
         let mut forwarded: BTreeMap<Rank, Contribution> = BTreeMap::new();
-        let mut staged = Objects::new();
+        // An interrupted include must not leave unreferenced objects in the batch.
+        let mut transferred = BTreeMap::new();
+        let mut layout = batch.layout_authors.clone();
+        let mut staged = delta::Assets {
+            known: batch.staged.known.clone(),
+            objects: Objects::new(),
+        };
         let (domain, visible) = self.inclusion_scope(source, &have, guest)?;
         let recipient = (!guest).then(|| self.paper_scope(None)).transpose()?;
         let mut checked = BTreeSet::new();
@@ -293,9 +300,9 @@ impl Log {
                     {
                         return Err("Review the previously published page layout");
                     }
-                    match &mut batch.layout_authors {
+                    match &mut layout {
                         Some(known) => known.use_authors(f),
-                        None => batch.layout_authors = Some(f.authors_only()),
+                        None => layout = Some(f.authors_only()),
                     }
                     continue;
                 }
@@ -362,21 +369,25 @@ impl Log {
                     commitment: commitment.clone(),
                     edits: Edits::new(),
                 });
-                let data = if guest {
-                    guest::checked(self, source, name, at, &v.data)?.rewrap(
-                        source,
-                        self,
-                        &mut staged,
-                        &mut fetch,
-                    )?
+                let checked;
+                let change = if guest {
+                    checked = guest::checked(self, source, name, at, &v.data)?;
+                    &checked
                 } else {
-                    v.data.rewrap(source, self, &mut staged, &mut fetch)?
+                    &v.data
                 };
+                let data =
+                    change.rewrap(source, self, &mut staged, &mut transferred, &mut fetch)?;
                 entry.edits.insert(name.clone(), data);
             }
         }
         batch.observed_clock = batch.observed_clock.max(source.clock);
-        batch.staged.extend(staged);
+        if !forwarded.is_empty() {
+            batch.destination = Some(self.vault.keys.last().unwrap().id);
+        }
+        batch.layout_authors = layout;
+        batch.staged.known = staged.known;
+        batch.staged.objects.extend(staged.objects);
         batch.inherited.extend(forwarded.into_values());
         Ok(())
     }

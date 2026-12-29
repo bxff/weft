@@ -827,3 +827,89 @@ fn source_comparison_checks_length_bytes_and_io_failures() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn paired_first_capture_stores_one_copy_per_distinct_asset_prefix() -> io::Result<()> {
+    let dir = tempdir()?;
+    let peer = tempdir()?;
+    let mut tablet = open(dir.path())?;
+    let mut other = open(peer.path())?;
+    let photo = vec![0x53; 4_200_000];
+    let a = format!("{PAGE}/photo.png");
+    let b = format!("{OTHER}/photo.png");
+    let c = format!("{OTHER}/crop.png");
+    let mut crop = photo.clone();
+    *crop.last_mut().unwrap() ^= 1;
+    let files = || {
+        [
+            Ok((a.clone(), photo.clone())),
+            Ok((b.clone(), photo.clone())),
+            Ok((c.clone(), crop.clone())),
+        ]
+    };
+    tablet.capture(SCOPE, files(), || Ok(()))?;
+    let first = tablet.ids().next().unwrap().to_owned();
+    tablet.attach(EDITOR, Provenance::Editor, None)?;
+    let (save, objects) = tablet.package(&first)?;
+    let rotated = tablet.log().reseal(&[9; 32], 1, &save, &objects).unwrap();
+    for (s, data) in [(&save, &objects), (&rotated.save, &rotated.objects)] {
+        let bytes = data.values().map(Vec::len).sum::<usize>();
+        eprintln!(
+            "generation {}: {} objects, {bytes} bytes",
+            s.generation,
+            data.len()
+        );
+        assert_eq!(data.len(), 3);
+        assert_eq!(bytes, 4_205_947);
+    }
+    assert_eq!(rotated.save.commitment, first);
+    assert_eq!(rotated.save.signature, save.signature);
+    assert!(rotated.objects.keys().all(|id| !objects.contains_key(id)));
+    assert_eq!(
+        fs::read_dir(dir.path())?
+            .filter_map(Result::ok)
+            .filter(|f| f.file_name().to_string_lossy().starts_with("object-"))
+            .count(),
+        3
+    );
+
+    // Lose the first acknowledgement and restart both ends.
+    receive(&mut other, &tablet, &first)?;
+    drop((tablet, other));
+    let mut tablet = open(dir.path())?;
+    let mut other = open(peer.path())?;
+    assert!(!tablet.is_confirmed(&first));
+    let shared = other.log().read_objects(&first, &a).unwrap()[0].clone();
+    let path = peer.path().join(format!("object-{shared}"));
+    fs::write(&path, b"damaged")?;
+    assert!(other.read(&first, &a).is_err());
+    assert!(other.read(&first, &c).is_err());
+    assert!(receive(&mut other, &tablet, &first).is_err());
+    // Once the bad object is removed, an identical retry can repair both files.
+    fs::remove_file(path)?;
+    receive(&mut other, &tablet, &first)?;
+    assert!(other.verify_entry(&first, &a, &photo)?);
+    assert!(other.verify_entry(&first, &c, &crop)?);
+    tablet.confirm(&other.inventory())?;
+    tablet.attach(STOCK, Provenance::Stock, Some(&first))?;
+    tablet.capture(STOCK, files(), || Ok(()))?;
+    assert_eq!(tablet.ids().len(), 1);
+    other.receive(&rotated.save, &rotated.objects)?;
+    drop(other);
+    let other = open(peer.path())?;
+    assert_eq!(other.inventory().tag, tablet.inventory().tag);
+    for (key, expected) in [(&a, &photo), (&b, &photo), (&c, &crop)] {
+        assert!(other.verify_entry(&first, key, expected)?);
+        for copy in [EDITOR, STOCK] {
+            assert!(tablet.verify_entry(&tablet.head(copy).unwrap(), key, expected)?);
+        }
+    }
+
+    tablet.capture(STOCK, [Ok((a.clone(), crop.clone()))], || Ok(()))?;
+    assert_eq!(tablet.ids().len(), 2);
+    assert!(tablet.verify_entry(&tablet.head(STOCK).unwrap(), &a, &crop)?);
+    assert!(tablet.verify_entry(&tablet.head(STOCK).unwrap(), &b, &photo)?);
+    assert!(tablet.verify_entry(&tablet.head(EDITOR).unwrap(), &a, &photo)?);
+    assert!(tablet.verify_entry(&first, &a, &photo)?);
+    Ok(())
+}

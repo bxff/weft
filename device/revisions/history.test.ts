@@ -768,6 +768,23 @@ test('opening a PDF and an old page that reuse one object works in either order'
     }
 })
 
+test('an earlier alias of the PDF shares its ciphertext and still hands verified bytes to the first read', async () => {
+    const open = offlineReaders()
+    const sender = open(), reader = open()
+    try {
+        const pdf = new Uint8Array(64 << 10).fill(65)
+        pdf.set(new TextEncoder().encode('%PDF-1.7'))
+        const changes = await sender.edits(new Map([['api/copy', pdf], ['pdf', pdf]]))
+        const packet = sender.prepare(changes(), 'edit')
+        expect(packet.objects!.size).toBe(1)
+        expect(withBlobs(packet.objects!, b => reader.log.receive_for_pdf(JSON.stringify(packet.save), b))).toBe(true)
+        const tip = reader.version()
+        expect(reader.log.take_pdf(tip)).toEqual(pdf)
+        expect(reader.log.take_pdf(tip)).toBeUndefined()
+        expect(withBlobs(packet.objects!, b => reader.log.read(tip, 'api/copy', b))).toEqual(pdf)
+    } finally { sender.close(); reader.close() }
+})
+
 test('a missing attachment discards an already verified PDF until the entire save arrives', async () => {
     const open = offlineReaders()
     const sender = open(), ordinary = open(), opening = open()
