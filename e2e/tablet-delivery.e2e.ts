@@ -1,9 +1,9 @@
 import { expect, type Page } from '@playwright/test'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { once } from 'node:events'
 import { zip } from '../fixtures/archive'
 import { ebook } from '../fixtures/epub'
@@ -466,8 +466,12 @@ const timed = test.extend<{ link: Awaited<ReturnType<typeof relayLink>> }>({
     },
 })
 
-timed('live latency from pen up to native reload and from tablet save to browser paint', async ({ page, link }) => {
-    timed.setTimeout(100_000)
+type Link = Awaited<ReturnType<typeof relayLink>>
+
+async function liveNotebook(page: Page, link: Link, run: (context: {
+    root: string; file: string; health: string; canvas: { x: number; y: number; width: number; height: number }
+    index(ink: Buffer): void; refreshes: Delivery['refreshes']; exited: Delivery['exited']
+}) => Promise<void>) {
     await createLibrary(page)
     const name = 'Live timing'
     await createItem(page, name)
@@ -482,9 +486,16 @@ timed('live latency from pen up to native reload and from tablet save to browser
         await expect.poll(() => existsSync(file) && heard(spot.id + '.content'), { timeout }).toBe(true)
         await page.goto('/library')
         await openNotebook(page, name)
-        const index = (ink: Buffer) => Buffer.concat([Buffer.from(relative + '\0\0 '), digest(ink)])
-        writeFileSync(tree, index(readFileSync(file)))
+        const index = (ink: Buffer) => writeFileSync(tree, Buffer.concat([Buffer.from(relative + '\0\0 '), digest(ink)]))
+        index(readFileSync(file))
         const canvas = (await page.locator('.tl-canvas').boundingBox())!
+        await run({ root, file, health, canvas, index, refreshes, exited })
+    })
+}
+
+timed('live latency from pen up to native reload and from tablet save to browser paint', async ({ page, link }) => {
+    timed.setTimeout(100_000)
+    await liveNotebook(page, link, async ({ root, file, health, canvas, index, refreshes, exited }) => {
         const x = canvas.x + canvas.width / 2
         await page.keyboard.press('d')
         const draw = async (stroke: number) => {
@@ -511,7 +522,8 @@ timed('live latency from pen up to native reload and from tablet save to browser
         }
         const results: number[] = []
         for (const stroke of [1, 2, 3]) {
-            if (stroke === 2) link.shape(20, 5000)
+            if (stroke === 2)
+                link.shape(Number(process.env.WEFT_TEST_RTT_MS ?? 20), Number(process.env.WEFT_TEST_KBPS ?? 5000))
             const count = refreshes().length
             results.push(await reload(count, stroke, await draw(stroke)))
         }
@@ -528,7 +540,7 @@ timed('live latency from pen up to native reload and from tablet save to browser
         writeFileSync(join(root, 'pen'), edited)
         const saved = performance.now()
         renameSync(join(root, 'pen'), file)
-        writeFileSync(tree, index(edited))
+        index(edited)
         await page.waitForFunction(() => document.querySelectorAll('.tl-shape[data-shape-type=draw]').length === 4)
         await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
         const incoming = Math.round(performance.now() - saved)
@@ -549,5 +561,65 @@ timed('live latency from pen up to native reload and from tablet save to browser
         expect(pens(await exported(page))).toEqual(pens(readFileSync(file)))
         expect(recovered).toBeLessThan(5000)
         for (const ms of [...results, incoming]) expect(ms).toBeLessThan(500)
+    })
+})
+
+timed('large paste and four real moves reach the native editor with every stroke intact', async ({ page, link }) => {
+    timed.setTimeout(120_000)
+    const html = execFileSync(join(homedir(), '.bun/bin/bun'), ['--no-env-file', 'apps/web/bench/paste-selection.ts'],
+        { encoding: 'utf8', maxBuffer: 2 << 20 })
+    await liveNotebook(page, link, async ({ file, health, canvas, refreshes, exited }) => {
+        await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+        await page.bringToFront()
+        await page.evaluate(value => navigator.clipboard.write([new ClipboardItem({
+            'text/html': new Blob([value], { type: 'text/html' }),
+            'text/plain': new Blob(['Ink'], { type: 'text/plain' }),
+        })]), html)
+        link.shape(Number(process.env.WEFT_TEST_RTT_MS ?? 0), Number(process.env.WEFT_TEST_KBPS ?? Infinity))
+        let bytes = 0, snapshots = 0
+        page.on('request', request => {
+            const path = new URL(request.url()).pathname
+            if (path.endsWith('/append')) bytes += request.postDataBuffer()?.length ?? 0
+            if (request.method() === 'PUT' && path.includes('/objects/')) snapshots += request.postDataBuffer()?.length ?? 0
+        })
+        const ink = page.locator('.tl-shape[data-shape-type="draw"]')
+        await page.mouse.move(canvas.x + canvas.width / 2, canvas.y + canvas.height / 2)
+        const samples: number[] = []
+        let priorX: number | undefined
+        for (let i = 0; i < 5; i++) {
+            const count = refreshes().length
+            if (i) {
+                await page.keyboard.press('v')
+                await page.keyboard.press('ControlOrMeta+a')
+                const box = (await ink.nth(375).boundingBox())!
+                await page.mouse.move(box.x + 1, box.y + 1)
+                await page.mouse.down()
+                await page.mouse.move(box.x + 19, box.y + 7, { steps: 4 })
+            }
+            const at = performance.now()
+            if (i) await page.mouse.up()
+            else await page.keyboard.press('ControlOrMeta+v')
+            while (refreshes().length === count) {
+                if (exited() || performance.now() - at > 30_000) throw Error('No refresh for gesture ' + i)
+                await new Promise(resolve => setTimeout(resolve, 5))
+            }
+            samples.push(Math.round(performance.now() - at))
+            const lines = pens(readFileSync(file))
+            expect(lines).toHaveLength(748)
+            const x = Math.min(...lines.map(line => line.points[0]!.x))
+            if (priorX !== undefined) expect(x).toBeGreaterThan(priorX)
+            priorX = x
+            await delivered(health, i + 1)
+        }
+        console.log('paste and move ms', samples, 'append bytes', bytes, 'object bytes', snapshots)
+        expect(bytes).toBeGreaterThan(0)
+        // On a local link there is no quiet period between these gestures.
+        // A checkpoint upload here competes with the next foreground save.
+        if (!process.env.WEFT_TEST_RTT_MS && !process.env.WEFT_TEST_KBPS) expect(snapshots).toBe(0)
+        expect(refreshes()).toHaveLength(5)
+        await expect(ink).toHaveCount(748)
+        expect(pens(await exported(page))).toEqual(pens(readFileSync(file)))
+        if (process.env.WEFT_TEST_STRICT_LATENCY === '1')
+            for (const ms of samples) expect(ms).toBeLessThan(500)
     })
 })

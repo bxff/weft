@@ -10,19 +10,25 @@ export async function relayLink(origin: string) {
     const port = Number(new URL(origin).port)
     const sockets = new Set<Socket>()
     let halfRTT = 0, offline = false, bytesPerMs = Infinity
-    async function forward(source: Socket, target: Socket) {
-        let finish = 0
-        try {
-            for await (const chunk of source) {
-                const now = performance.now()
-                finish = Math.max(finish, now + halfRTT) + chunk.length / bytesPerMs
-                if (finish > now) await wait(finish - now)
-                if (!target.write(chunk)) await once(target, 'drain')
-            }
-            target.end()
-        } catch {
-            target.destroy()
-        }
+    function forward(source: Socket, target: Socket) {
+        let finish = 0, queued = 0
+        let pipe = Promise.resolve()
+        source.on('data', chunk => {
+            // Assign arrival times at ingress. Serializing both propagation
+            // and transmission per TCP chunk would invent one RTT per 64 KiB.
+            const due = finish = Math.max(finish, performance.now() + halfRTT) + chunk.length / bytesPerMs
+            queued += chunk.length
+            if (queued >= 2 << 20) source.pause()
+            pipe = pipe.then(async () => {
+                if (target.destroyed) return
+                const delay = due - performance.now()
+                if (delay > 0) await wait(delay)
+                if (!target.destroyed && !target.write(chunk)) await once(target, 'drain')
+                queued -= chunk.length
+                if (queued < 2 << 20 && source.isPaused()) source.resume()
+            }).catch(() => { target.destroy() })
+        })
+        source.on('end', () => { void pipe.then(() => target.end()) })
     }
     const server = createServer(client => {
         if (offline) return void client.destroy()
@@ -32,16 +38,16 @@ export async function relayLink(origin: string) {
             sockets.add(source)
             source.on('error', () => target.destroy())
             source.on('close', () => { sockets.delete(source); target.destroy() })
-            void forward(source, target)
+            forward(source, target)
         }
     })
-    server.listen(0, '127.0.0.1')
-    await once(server, 'listening')
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = server.address()
     if (!address || typeof address === 'string') throw Error('Missing test port')
     return {
         origin: 'http://127.0.0.1:' + address.port,
         shape(rttMs: number, kbps: number) {
+            if (!Number.isFinite(rttMs) || rttMs < 0 || !(kbps > 0)) throw Error('Invalid test link')
             halfRTT = rttMs / 2
             bytesPerMs = kbps / 8
         },
@@ -52,8 +58,8 @@ export async function relayLink(origin: string) {
         reconnect() { offline = false },
         async close() {
             this.disconnect()
-            server.close()
-            await once(server, 'close')
+            await new Promise<void>((resolve, reject) =>
+                server.close(error => error ? reject(error) : resolve()))
         },
     }
 }

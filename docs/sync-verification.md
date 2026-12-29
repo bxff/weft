@@ -186,6 +186,22 @@ WEFT_FLOW_SEED=8 bunx playwright test e2e/browser-watch.spec.ts --grep 'tab hand
 WEFT_BINDING_SEED=320 bunx playwright test e2e/editor-bindings.spec.ts --grep 'binding history seed' --workers=1
 ```
 
+### Measure live delivery
+
+Run each direction through Chromium, the relay, PostgreSQL and the release daemon with a disposable library and a private D-Bus. The first stroke uses loopback. Later strokes default to a 20 ms round trip per relay connection and 5 Mbit/s. Each active TCP connection gets its own bandwidth budget in each direction. A deliberate disconnection has a separate recovery timer.
+
+```sh
+bunx playwright test --config=playwright.delivery.config.ts --workers=1 --grep 'live latency|large paste'
+bun test apps/cli/test/mcp.test.ts
+WEFT_TEST_RTT_MS=150 WEFT_TEST_KBPS=5000 WEFT_TEST_STRICT_LATENCY=1 \
+  bunx playwright test --config=playwright.delivery.config.ts --workers=1 --grep 'large paste'
+```
+
+- Browser to tablet starts at pointer release or the paste shortcut and ends at the native reload signal. Verify the installed strokes too. An actual tablet display can take longer to refresh.
+- Tablet to browser starts at atomic replacement of the native page. It ends after the browser shows the expected shape count and has two animation frames to paint. Compare the exported strokes with the native page. This excludes time spent on the pen gesture and firmware save.
+- The clipboard case pastes 748 editable paths, moves them four times and reports append and object upload bytes separately. Use `WEFT_TEST_STRICT_LATENCY=1` to require each large gesture to meet the 500 ms goal. Test that goal separately from fidelity on slower links. At 5 Mbit/s a 1 MB upload alone needs at least 1.6 s.
+- MCP timings cover the complete tool call through its response, including its relay round trips. Check the receiving device separately.
+
 ### Reproduce a busy hosted directory
 
 Use the web build and Chromium above, with PostgreSQL 18 and its backup tools available. The [hosted replay](../e2e/hosted-contention.ts) creates a private relay, a synthetic Free account and a fresh browser. It reopens a cached blank page after a second writer adds ink. Cases 0 and 9 race the opened-date commit. Case 9 also advances the directory nine times during policy checks. Browser CI runs one case per shard on shards 2 through 5.
