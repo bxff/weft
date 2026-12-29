@@ -33,11 +33,12 @@ When you see **Draft on this Mac**, your edits are saved locally. **Check sync**
 
 **Send page** updates the drawing on the same page on your Mac. The underlying PDF stays unchanged. The desktop app can then sync the page to your tablet through reMarkable Cloud using your existing reMarkable account.
 
-1. Quit the reMarkable desktop app with **⌘Q**. If you just close the window, the app can still save over your edit.
-2. In Weft, choose **Send page**. Check the notebook name and page number, then confirm. Weft keeps the original drawing on your Mac.
-3. Reopen reMarkable and choose **Settings → Cloud → Check sync**. When it finishes, open the page on your tablet.
+1. In Weft, click **Send page**. Check the notebook name and page number, then choose **Send and open reMarkable**. Weft asks the desktop app to quit, checks for any last edits, backs up the drawing and opens reMarkable again.
+2. In reMarkable, choose **Settings → Cloud → Check sync**. Open the page on your tablet to check the result.
 
-After you click **Refresh page** in Weft, **Seen by reMarkable** means the desktop app has the drawing. The tablet may still be catching up.
+**Waiting for reMarkable** means the drawing is in the desktop library. If reMarkable didn’t open, open it yourself and run **Check sync**. Weft checks again when you return to the tab. **Seen by reMarkable** means the desktop app has picked up the drawing. The tablet may still be catching up.
+
+To handle the desktop app yourself, quit it with **⌘Q** and uncheck the quit and reopen option in the confirmation dialog. Choose **Send page**, reopen reMarkable and run **Check sync**. Closing the window alone can leave reMarkable running.
 
 ## Bring tablet edits into Weft
 
@@ -75,7 +76,8 @@ To continue with the desktop page alone, choose **Keep desktop copy**, then **Ar
 
 ## If a page won’t sync
 
-- **Send page is unavailable.** Finish **Check sync** in reMarkable, quit the app and refresh the page in Weft. If Weft still can’t verify the page, the draft stays on your Mac.
+- **Send page is unavailable.** Finish **Check sync** in reMarkable and refresh the page in Weft. If Weft still can’t verify the page, the draft stays on your Mac.
+- **The page still says Draft on this Mac.** The drawing hasn’t reached the desktop library. If reMarkable was already closed and Weft still asked you to quit, let the draft finish saving, run `try-weft --update` in Terminal and use the new tab. Open the same page and send it again.
 - **The drawing only appears on your Mac.** Check that the notebook still [syncs through reMarkable](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
 - **The page opens read-only.** You can draw over a photo. Use reMarkable to add, move or delete the photo itself, then refresh the page in Weft. If a photo is missing, let the desktop app finish downloading it. EPUBs, older pages and pages with missing backgrounds may open read-only. Some paper templates are unavailable.
 
@@ -91,7 +93,7 @@ If the library is empty, open the notebook in the reMarkable desktop app and wai
 
 If you closed Terminal or restarted your Mac, run `try-weft`. Each launch creates a new private link. Use the new tab even if the address bar looks the same.
 
-To update while online, run `try-weft --update`. If your current shortcut doesn’t recognize `--update`, run the install command above once. Both commands verify the download, refresh the Weft shortcut and open the new version. Your saved drafts stay on this Mac. An existing session keeps running its original version until you close it.
+To update while online, run `try-weft --update`. If your current shortcut doesn’t recognize `--update`, run the install command above once. Both commands verify the download, refresh the Weft shortcut and open the new version. Your saved drafts stay on this Mac. Use the new tab. Tabs that were already open keep running their original version.
 
 If the update fails to download or verify, run `try-weft` to open the previous version. If another command takes precedence, use `~/.local/bin/try-weft` when the installer prints that path. Weft leaves unrelated commands in place.
 

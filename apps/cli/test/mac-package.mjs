@@ -73,6 +73,9 @@ export async function macPackage(consumer) {
         assert.equal(opened.state, 'original')
         assert.equal((await call('document', { ...id, doc: '..' })).status, 409)
         assert.equal((await call('asset', { ...id, name: '../something.png' })).status, 409)
+        const guided = await call('send', { ...id, ...opened, confirm: 'send-and-open' })
+        assert.equal(guided.status, 409)
+        assert.match((await guided.json()).error, /read-only/)
         for (const action of ['save', 'archive', 'send']) {
             const response = await call(action, { ...id, ...opened, confirm: 'send-page' })
             assert.equal(response.status, 409)
@@ -105,6 +108,10 @@ export async function macPackage(consumer) {
         const send = { ...id, version: opened.version, base: opened.base, confirm: 'send-page' }
         assert.equal((await post('send', { ...send, base: 'old' })).status, 409)
         assert.equal((await post('send', { ...send, confirm: '' })).status, 409)
+        // Replaying a stale send must fail before touching a real application.
+        const stale = await post('send', { ...send, confirm: 'send-and-open', version: 'old' })
+        assert.equal(stale.status, 409)
+        assert.match((await stale.json()).error, /changed in another window/)
         // A closed Mac app must reach the real native swap. Accepting either
         // status here hid a bridge that always reported the app as running.
         const mac = process.platform === 'darwin'

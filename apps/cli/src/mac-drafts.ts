@@ -14,7 +14,7 @@ const digest = (s: Buffer | string) => createHash('sha256').update(s).digest('he
 const changed = 'The page changed in another window. Refresh to see the saved copy.'
 const damaged = 'The local draft could not be verified. Its files are still in Weft’s Mac folder.'
 const unsafe = 'Cannot safely access this page. Check the local files and try again.'
-const waiting = 'Open reMarkable, run Check sync, then quit the app and refresh Weft.'
+const waiting = 'Run Check sync in reMarkable, then refresh the page in Weft.'
 export const maxDraftBytes = 112 * 1024 * 1024
 type Draft = { base: string; ink: string; overlay: string }
 type Stored = Draft & { format?: 2; ancestor?: string; blank?: string; photos?: [string, string][] }
@@ -187,21 +187,28 @@ async function write(path: string, data: Buffer) {
 // Darwin takes this lock as part of open(2) and releases it even if Node
 // crashes. A leftover .lock file by itself never blocks a future save.
 const busy = new Set<string>()
+async function locked<T>(path: string, message: string, run: () => Promise<T>) {
+    check(!busy.has(path), message)
+    busy.add(path)
+    try {
+        const exclusive = process.platform === 'darwin' ? 0x20 : 0 // O_EXLOCK on macOS
+        const lock = await open(path, constants.O_CREAT | constants.O_RDWR |
+            constants.O_NOFOLLOW | constants.O_NONBLOCK | exclusive, 0o600).catch(error => {
+            if (error.code === 'EAGAIN') throw new LibraryError(message)
+            throw error
+        })
+        try { return await run() } finally { await lock.close() }
+    } finally { busy.delete(path) }
+}
+
 async function change<T>(sheet: Sheet, version: string,
     run: (dir: string, draft?: Saved) => Promise<T>) {
     const dir = await folder(sheet, true)
-    check(!busy.has(dir), changed)
-    busy.add(dir)
-    try {
-        const exclusive = process.platform === 'darwin' ? 0x20 : 0 // O_EXLOCK on macOS
-        const lock = await open(join(dir, '.lock'), constants.O_CREAT | constants.O_RDWR |
-            constants.O_NOFOLLOW | constants.O_NONBLOCK | exclusive, 0o600)
-        try {
-            const active = await saved(sheet)
-            check((active?.version ?? '') === version, changed)
-            return await run(dir, active)
-        } finally { await lock.close() }
-    } finally { busy.delete(dir) }
+    return locked(join(dir, '.lock'), changed, async () => {
+        const active = await saved(sheet)
+        check((active?.version ?? '') === version, changed)
+        return run(dir, active)
+    })
 }
 
 function recordHandoff(dir: string, record: Handoff, outcome: Handoff['outcome']) {
@@ -604,34 +611,67 @@ function exchange(slot: string, file: string, replace: boolean) {
     return desktop(slot, file, replace ? '2' : '4')
 }
 
+async function prepare({ root, doc, page }: Sheet, draft: Saved, reviewedBase?: string) {
+    check(!draft.sent, changed)
+    const paper = await readPaper(root, doc, page)
+    check(paper.indexed, waiting)
+    const view = await describe(paper, draft)
+    // The desktop may have synced since this tab opened. Include a
+    // verified continuation of the draft's base in this very send.
+    const expected = reviewedBase ?? draft.base
+    check(view.state === 'draft' && (expected === view.base || expected === draft.base),
+        'The original changed in reMarkable. Refresh to review both copies.')
+    check(paper.native)
+    const ink = Buffer.from(view.ink, 'base64')
+    check(!paper.ink.equals(ink), 'This drawing is already on the Mac.')
+    // Recheck the native page map, including older notebooks without fileType.
+    check(document_pages(paper.content).includes(page) && desktop_edit(paper.ink, ink),
+        'Weft can’t send this page safely. Its draft stays on this Mac. Download the .rm file to keep a separate copy.')
+    if (view.overlay) {
+        const shapes = Buffer.from(view.overlay, 'base64')
+        check(Buffer.from(reconcile_overlay(ink, ink, shapes) ?? []).equals(shapes),
+            'Some editable shapes no longer match this drawing. The draft stays on this Mac.')
+    }
+    return { paper, native: paper.native, view, ink }
+}
+
+// Desktop lifetime is shared across all tabs and companion processes. Only
+// sends need this lock. Editing and saving stay independent during a quit.
+export async function sendFromMac(sheet: Sheet, version: string, base: string,
+    app?: { quit(): Promise<boolean>; open(): Promise<void> }, install = exchange) {
+    const draft = await saved(sheet)
+    check(draft && draft.version === version, changed)
+    const lock = join(sheet.home, 'Library/Application Support/Weft/Mac/.send.lock')
+    return locked(lock, 'Weft is already sending a page. Wait for it to finish.', async () => {
+        // Don't interrupt the desktop for an unsendable or stale draft.
+        // A graceful quit may save ink. Re-read both sides under the page
+        // lock in sendSheet, including the native index and photo bindings.
+        if (app) await prepare(sheet, draft, base)
+        const closed = await app?.quit()
+        try {
+            await sendSheet(sheet, version, install, base)
+        } catch (error) {
+            // Restore a session we closed only before an exchange. If the
+            // outcome is uncertain the user needs both files left alone.
+            if (app && closed && await saved(sheet).then(s => !!s && !s.sent, () => false))
+                await app.open().catch(() => {})
+            throw error
+        }
+        // Opening an app is independent of the durable receipt. A launch
+        // failure must never prompt a second exchange of the same drawing.
+        return { opened: app ? await app.open().then(() => true, () => false) : false }
+    })
+}
+
 export async function sendSheet(sheet: Sheet, version: string, install = exchange, reviewedBase?: string) {
     const { root, doc, page } = sheet
     await change(sheet, version, async (dir, draft) => {
         check(draft, changed)
-        check(!draft.sent, changed)
-        const paper = await readPaper(root, doc, page)
-        check(paper.indexed, waiting)
-        const view = await describe(paper, draft)
-        // The desktop may have synced since this tab opened. Include a
-        // verified continuation of the draft's base in this very send.
-        const expected = reviewedBase ?? draft.base
-        check(view.state === 'draft' && (expected === view.base || expected === draft.base),
-            'The original changed in reMarkable. Refresh to review both copies.')
-        check(paper.native)
-        const ink = Buffer.from(view.ink, 'base64')
-        check(!paper.ink.equals(ink), 'This drawing is already on the Mac.')
-        // Recheck the native page map, including older notebooks without fileType.
-        check(document_pages(paper.content).includes(page) && desktop_edit(paper.ink, ink),
-            'Weft can’t send this page safely. Its draft stays on this Mac. Download the .rm file to keep a separate copy.')
-        if (view.overlay) {
-            const shapes = Buffer.from(view.overlay, 'base64')
-            check(Buffer.from(reconcile_overlay(ink, ink, shapes) ?? []).equals(shapes),
-                'Some editable shapes no longer match this drawing. The draft stays on this Mac.')
-        }
+        const { paper, native, view, ink } = await prepare(sheet, draft, reviewedBase)
         if (install === exchange) await desktop()
         const target = join(root, doc, page + '.rm')
         const record: Handoff = {
-            version, archive: randomUUID(), previous: paper.ink.length ? paper.native.hash : null,
+            version, archive: randomUUID(), previous: paper.ink.length ? native.hash : null,
             outcome: 'prepared',
         }
         const archive = join(dir, record.archive)
@@ -640,7 +680,7 @@ export async function sendSheet(sheet: Sheet, version: string, install = exchang
         await write(slot, ink)
         if (view.merged || !draft.ancestor) {
             const delivered = encode({ base: view.base, ink: view.ink, overlay: view.overlay },
-                await retain(dir, paper), [...paper.native.photos])
+                await retain(dir, paper), [...native.photos])
             await write(join(archive, 'delivery.json'), delivered)
             record.delivery = digest(delivered)
         }
@@ -661,7 +701,7 @@ export async function sendSheet(sheet: Sheet, version: string, install = exchang
             const after = await readPaper(root, doc, page)
             // Only the native file may change. Filing, reading state and
             // another notebook’s index entry are independent of this send.
-            check(baseOf(after, paper.native.hash) === view.base && after.ink.equals(ink))
+            check(baseOf(after, native.hash) === view.base && after.ink.equals(ink))
             check((await handoff(dir, version, draft))?.record.outcome === 'prepared')
         } catch {
             await recordHandoff(dir, record, 'disputed')

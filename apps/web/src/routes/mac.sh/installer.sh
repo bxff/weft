@@ -170,7 +170,7 @@ main() {
     fi
 
     unset NODE_OPTIONS NODE_PATH
-    "$node" "$tmp/payload/start.mjs" "$@"
+    WEFT_MAC_ARCHIVE="$archive" "$node" "$tmp/payload/start.mjs" "$@"
 }
 
 # A truncated pipe must not start the server.

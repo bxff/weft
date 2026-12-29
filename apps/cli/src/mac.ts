@@ -1,7 +1,8 @@
 import { document_pages } from '../../../device/target/revisions/weft_revisions.js'
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { lstat, mkdir, open, readFile, realpath, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { homedir } from 'node:os'
@@ -10,7 +11,8 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { initSync } from '../../../device/target/revisions/weft_revisions.js'
 import { catalogue, libraries, LibraryError, readAsset, readPaper, uuid, type MacPaper } from './mac-library'
-import { check, detachedDraft, maxDraftBytes, openSheet, resolveDraft, saveSheet, sendSheet } from './mac-drafts'
+import { check, detachedDraft, maxDraftBytes, openSheet, resolveDraft, saveSheet, sendFromMac } from './mac-drafts'
+import { desktopApp } from './mac-desktop'
 
 const cli = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../dist/' : './', import.meta.url))
 const types: Record<string, string> = {
@@ -90,6 +92,25 @@ async function localPort(home: string) {
     return {}
 }
 
+// Compare only the two local installer pins. A normal launch, including
+// one without an internet connection, never asks a server about updates.
+export async function shortcutUpdated(home: string, current = process.env.WEFT_MAC_ARCHIVE) {
+    if (!current || !/^[0-9a-f]{64}$/.test(current)) return false
+    const path = join(home, '.local/bin/try-weft')
+    try {
+        if (await realpath(path) !== path) return false
+        const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+        try {
+            const info = await file.stat()
+            if (!info.isFile() || info.size > 65536) return false
+            const text = await file.readFile('utf8')
+            if (!text.startsWith('#!/bin/sh\n# Weft Mac trial launcher\n')) return false
+            const installed = text.match(/^    archive='([a-f0-9]{64})'$/m)?.[1]
+            return !!installed && installed !== current
+        } finally { await file.close() }
+    } catch { return false }
+}
+
 export async function startMac(home: string, readOnly: boolean) {
     home = await realpath(home)
     const libraryAssets = await assets('mac')
@@ -114,6 +135,7 @@ export async function startMac(home: string, readOnly: boolean) {
     }
     async function api(action: string, req: IncomingMessage) {
         const data = await payload(req, action === 'save' ? maxDraftBytes : 4096)
+        if (action === 'updated') return shortcutUpdated(home)
         if (action === 'profiles') {
             // No browser-provided filesystem paths. Reordering two accounts
             // must not redirect a browser already looking at the first one.
@@ -134,6 +156,11 @@ export async function startMac(home: string, readOnly: boolean) {
         // A newer reader does not invalidate another tab's first edit.
         // The persisted version still serializes competing writes.
         const opening = (base: string) => [profile, doc, page, base].join('/')
+        if (action === 'pickup') {
+            // Checking an editable canvas must never replace its contents.
+            const { version, state, indexed, base } = await openSheet(sheet, true)
+            return { version, state, indexed, base }
+        }
         if (action === 'page') {
             let paper!: MacPaper
             let result: Awaited<ReturnType<typeof openSheet>>
@@ -178,9 +205,8 @@ export async function startMac(home: string, readOnly: boolean) {
                 await resolveDraft(sheet, version, data.base, action)
                 return {}
             case 'send':
-                check(data.confirm === 'send-page', 'Confirm the page before sending it.')
-                await sendSheet(sheet, version, undefined, data.base)
-                return {}
+                check(data.confirm === 'send-page' || data.confirm === 'send-and-open', 'Confirm the page before sending it.')
+                return sendFromMac(sheet, version, data.base, data.confirm === 'send-and-open' ? desktopApp : undefined)
             default: throw new LibraryError('Unknown action.')
         }
     }
@@ -287,8 +313,8 @@ export async function runMac(args: string[]) {
             'Usage: weft mac [--read-only] [--no-open]', '',
             'Open the notebooks downloaded by the reMarkable desktop app on this Mac.',
             'No tablet installation, Developer Mode or Weft account required.',
-            'Edits stay in local drafts. To send a supported page, quit reMarkable first.',
-            'Reopen reMarkable and choose Settings → Cloud → Check sync. Refresh Weft to check pickup.',
+            'Edits stay in local drafts. Choose Send page to update reMarkable on this Mac.',
+            'In reMarkable, choose Settings → Cloud → Check sync to update the tablet.',
             '', '--read-only  View pages without editing or sending.',
             '--no-open    Print the private address without launching a browser.',
             'Ctrl+C       Stop the local server.',
