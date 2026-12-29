@@ -12,6 +12,15 @@ pub(super) fn prior_observation(writer: &str, tag: &str) -> String {
     Vault::id(format!("weft/prior-format/3/{writer}/{tag}").as_bytes())
 }
 
+// A prior projection of a *held* page belongs to the older per-page
+// selection. Capture verifies that pin before replacing it with the actual
+// bytes. Bind the acknowledgement to the complete encrypted receipt so
+// unrelated exact observations never acquire authority to retry an install.
+pub(super) fn prior_held(writer: &str, view: &View) -> String {
+    let input = ("weft/prior-held/3", writer, &view.basis, &view.files);
+    Vault::id(&postcard::to_allocvec(&input).expect("serializable local receipt"))
+}
+
 pub(super) fn correcting(writer: &str, view: &View) -> bool {
     !view.files.is_empty() && view.id == prior_observation(writer, &view.basis.tag)
 }
@@ -44,7 +53,7 @@ impl Journal {
         key: &str,
         projected: &[u8],
         observed: &[u8],
-        parent: &[u8],
+        parent: Option<&[u8]>,
     ) -> Option<Vec<u8>> {
         if observed.len() < projected.len() || observed.starts_with(projected) {
             return None;
@@ -72,8 +81,10 @@ impl Journal {
             return None;
         }
         let prior = signed.prior_projection()?;
-        if observed != prior && crate::ink::appended_to(Some(parent), &prior, observed).is_none() {
-            return None;
+        if observed != prior {
+            // An absent predecessor can prove the first installation only.
+            // A continuation also needs the previous occupied clocks.
+            crate::ink::appended_to(Some(parent?), &prior, observed)?;
         }
         Some(prior)
     }
