@@ -1505,3 +1505,119 @@ function canvasLabel(shapeId: string, kind: 'text' | 'arrow' = 'text', x = 10) {
             renderRevision: 'I' + x, version: { ts: x / 10, actor: 'a' } },
     }
 }
+
+test('a warm notebook needs one read, authenticates inline saves and falls back to a plain relay', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const key = newNotebookKey('http://127.0.0.1:' + relay.port)
+    const token = (await relay.store.mintApiKey('u', 'paper')).key
+    let progress = 0
+    const a = await Notebook.open(key, async () => token, new MemoryStorage())
+    const b = await Notebook.open(key, async () => token, new MemoryStorage(), undefined, 'local',
+        { replayProgress: { transferred: () => { progress++ } } })
+    const page = crypto.randomUUID(), stream = key.library
+    const original = fetch
+    const calls: string[] = []
+    const hints: boolean[] = []
+    let changed = false
+    let mode: 'normal' | 'legacy' | 'bad' | 'rollback' | 'excess' | 'generation' | 'chunks' = 'normal'
+    const inspect = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input).split('/').at(-1)!
+        calls.push(path)
+        if (path !== 'inventory') return original(input, init)
+        const hinted = new Headers(init?.headers).has('x-weft-have')
+        hints.push(hinted)
+        if (mode === 'rollback' && hinted) throw new TypeError('Old relay rejected preflight')
+        const response = await original(input, init)
+        if (mode === 'normal') return response
+        if (mode === 'chunks') {
+            const bytes = new Uint8Array(await response.arrayBuffer())
+            const body = new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(bytes.slice(0, 1))
+                    controller.enqueue(bytes.slice(1))
+                    controller.close()
+                },
+            })
+            return new Response(body, { headers: response.headers })
+        }
+        const value = await response.json() as { generation: number; page?: { saves: { signature: string }[] } }
+        if (mode === 'legacy' || mode === 'rollback') {
+            delete value.page
+            return Response.json(value)
+        }
+        if (mode === 'generation') value.generation++
+        if (value.page?.saves[0]) {
+            if (mode === 'bad') {
+                value.page.saves[0].signature = '0'.repeat(128)
+                changed = true
+            }
+            if (mode === 'excess') value.page.saves = Array(17).fill(value.page.saves[0])
+        }
+        return Response.json(value, { headers: { 'x-weft-inline': '1' } })
+    }
+    try {
+        const path = 'http://127.0.0.1:' + relay.port + '/api/encrypted/v3/' + stream + '/inventory'
+        const preflight = await fetch(path, { method: 'OPTIONS', headers: {
+            origin: 'https://web.invalid', 'access-control-request-method': 'GET',
+            'access-control-request-headers': 'authorization,x-weft-have',
+        } })
+        expect(preflight.status).toBe(204)
+        expect(preflight.headers.get('access-control-allow-headers')).toContain('x-weft-have')
+        expect(preflight.headers.get('access-control-max-age')).toBe('600')
+        expect((await fetch(path, { headers: { 'x-weft-have': '[]' } })).status).toBe(401)
+        const root = await a.stage(stream, 'new', blankNotebook(crypto.randomUUID(), 'Book', '', page))
+        await a.publish(root)
+        await b.pull()
+        const one = await a.saveText(root, page, 'one')
+        await a.syncEditor()
+        const spy = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(inspect, { preconnect: original.preconnect }))
+        try {
+            mode = 'chunks'
+            progress = 0
+            await b.pull()
+            expect(hints).toEqual([true])
+            expect(progress).toBeGreaterThan(0)
+            expect(calls).toEqual(['inventory'])
+            expect(await b.text(b.head(stream)!, page)).toBe('one')
+            const two = await a.saveText(one, page, 'two')
+            await a.syncEditor()
+            calls.length = 0
+            mode = 'bad'
+            await expect(b.pull()).rejects.toThrow()
+            expect(changed).toBe(true)
+            expect(calls).toEqual(['inventory'])
+            expect(await b.text(b.head(stream)!, page)).toBe('one')
+            mode = 'generation'
+            await expect(b.pull()).rejects.toMatchObject({ status: 409 })
+            expect(await b.text(b.head(stream)!, page)).toBe('one')
+            mode = 'rollback'
+            hints.length = 0
+            await expect(b.pull()).rejects.toThrow()
+            calls.length = 0
+            await b.pull()
+            expect(hints).toEqual([true, false])
+            expect(calls).toEqual(['inventory', 'read'])
+            expect(await b.text(b.head(stream)!, page)).toBe('two')
+            expect(b.sameVersion(two, b.head(stream)!)).toBe(true)
+            hints.length = 0
+            mode = 'legacy'
+            await b.pull()
+            mode = 'normal'
+            await b.pull()
+            expect(hints).toEqual([false, false])
+            await a.saveText(two, page, 'three')
+            await a.syncEditor()
+            mode = 'excess'
+            calls.length = 0
+            await b.pull()
+            expect(hints.at(-1)).toBe(true)
+            expect(calls).toEqual(['inventory', 'read'])
+            expect(await b.text(b.head(stream)!, page)).toBe('three')
+        } finally { spy.mockRestore() }
+    } finally {
+        a.close()
+        b.close()
+        await relay.stop()
+    }
+})

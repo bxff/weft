@@ -1051,3 +1051,28 @@ for (const seed of flowSeeds(4)) {
     expect(await inventoryTag(sql, "bob", stream)).toBe(tag(stream, allSaves));
   });
 }
+
+test("a warm inventory includes only missing signed saves under the normal read authority", async () => {
+  const one = save(a, stream, 1), two = save(a, stream, 2), three = save(b, stream, 1);
+  await append([one, two, three]);
+  const state = await json("inventory");
+  const get = async (prefix: string, ctx = alice, status = 200) => {
+    const response = await route(new Request(api(stream, "inventory"), { headers: { "x-weft-have": prefix } }), ctx);
+    expect(response.status).toBe(status);
+    if (status === 200) expect(response.headers.get("x-weft-inline")).toBe("1");
+    return response.json();
+  };
+  const have = JSON.stringify([[a.writer, 1]]);
+  const page = await json("read", { want: [want(a.writer, [2, 2]), want(b.writer, [1, 1])] });
+  expect(await get(have)).toEqual({ ...state, page });
+  expect(await get(have, context("alice", "device"))).toEqual({ ...state, page });
+  expect(await get(JSON.stringify([[a.writer, 2], [b.writer, 1]]))).toEqual(state);
+  for (const bad of ["?", "[]", "0".repeat(2049), JSON.stringify([[a.writer, 1], [a.writer, 2]]),
+    JSON.stringify([[b.writer, -7]])]) expect(await get(bad)).toEqual(state);
+  expect(await get(have, bob)).toEqual(await json("inventory", undefined, 200, bob));
+  await get(have, context("alice", "share", other), 403);
+  await append([save(a, stream, 4)]);
+  expect(await get(have)).toEqual(await json("inventory"));
+  await append([save(a, stream, 3), ...Array.from({ length: 18 }, (_, i) => save(a, stream, i + 5))]);
+  expect(await get(have)).toEqual(await json("inventory"));
+});

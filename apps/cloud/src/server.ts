@@ -127,9 +127,9 @@ const privateHeaders = { "cache-control": "no-store" };
 const sensitiveHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
 const CORS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-headers": "authorization, content-type, x-base-revision, x-weft-directory, x-weft-generation, if-none-match, if-match, x-device-token, x-api-key",
+  "access-control-allow-headers": "authorization, content-type, x-base-revision, x-weft-directory, x-weft-have, x-weft-generation, if-none-match, if-match, x-device-token, x-api-key",
   "access-control-allow-methods": "GET, PUT, POST, DELETE, OPTIONS",
-  "access-control-expose-headers": "etag, x-base-revision, x-weft-window, retry-after",
+  "access-control-expose-headers": "etag, x-base-revision, x-weft-window, x-weft-inline, retry-after",
 };
 const json = (body: unknown, status = 200, headers: Record<string, string> = privateHeaders) =>
   Response.json(body, { status, headers });
@@ -270,7 +270,11 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
     const url = new URL(req.url);
     const path = url.pathname;
     const post = req.method === "POST";
-    if (req.method === "OPTIONS") return new Response(null, { status: 204 });
+    // The allowed sync methods and header names are static. Let the
+    // browser reuse that preflight. Each data request still authenticates.
+    if (req.method === "OPTIONS") return new Response(null, {
+      status: 204, headers: path.startsWith("/api/encrypted/v3/") ? { "access-control-max-age": "600" } : {},
+    });
     if (path === "/api/health") {
       return json({ daemon: "weft-cloud", version: "0.3.0", protocol: 3, firmware: "", model: "cloud",
         authMode: password ? "password" : "clerk", encryptedOnly: true, libraryAccess: true, accountExport,

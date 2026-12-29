@@ -111,6 +111,11 @@ test("Free requires a fresh independent copy and current tablet proof before wit
   expect(await store.usageTotal(user)).toBe(before - entryBytes(b));
   expect(await usage.physical(db.sql)).toBe(before);
   await rejected(handlePacks(new Request(endpoint + "/inventory"), owner), 423);
+  const prefix = JSON.stringify([[identity().writer, 1]]);
+  const inline = () => handlePacks(new Request(endpoint + "/inventory", {
+    headers: { "x-weft-have": prefix },
+  }), owner);
+  await rejected(inline(), 423);
 
   expect(await run({ scopes: [second] }, owner)).toMatchObject({ holders: { [second]: tablet.device } });
   expect(await run({ scopes: [second] })).not.toHaveProperty("holders");
@@ -128,6 +133,7 @@ test("Free requires a fresh independent copy and current tablet proof before wit
   expect((await prove(nonce, b, replacement)).status).toEqual([]);
   expect(await store.usageTotal(user)).toBe(before);
   expect((await handlePacks(new Request(endpoint + "/inventory"), owner))?.status).toBe(200);
+  expect(await (await inline())!.json()).toMatchObject({ page: { saves: [b] } });
 }, 90_000);
 
 test("an original deferred tablet can resume, other replicas cannot fabricate the missing notebook", async () => {

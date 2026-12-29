@@ -20,6 +20,34 @@ export async function appendPack(tx: SQL, ctx: PackContext, admit: Charge,
   return commit(tx, ctx, admit, stream, await authority(tx, ctx, stream, generation, true), batch, false);
 }
 
+// For an open notebook the receiver usually lacks only the last few
+// saves. Accept a small list of contiguous writer prefixes as a read
+// hint. A hole, a long backlog or an older client keeps normal paging.
+// Authority, range reads and the encrypted packets are identical.
+function recent(prefix: string | null, have: { writer: string; ranges: [number, number][] }[]) {
+  if (!prefix || prefix.length > 2048 || have.length > 32) return;
+  const seen = new Map<string, number>();
+  let entries: unknown;
+  try { entries = JSON.parse(prefix); } catch { return; }
+  if (!Array.isArray(entries) || !entries.length || entries.length > 32) return;
+  for (const row of entries) {
+    if (!Array.isArray(row) || row.length !== 2 || !isId(row[0]) || seen.has(row[0]) ||
+        !Number.isSafeInteger(row[1]) || row[1] < 1) return;
+    seen.set(row[0], row[1]);
+  }
+  let count = 0;
+  const want = [];
+  for (const { writer, ranges } of have) {
+    if (ranges.length !== 1 || ranges[0]![0] !== 1) return;
+    const prior = seen.get(writer) ?? 0, end = ranges[0]![1];
+    if (prior >= end) continue;
+    count += end - prior;
+    if (count > 16) return;
+    want.push({ writer, ranges: [[prior + 1, end]] });
+  }
+  if (count) return requested(want);
+}
+
 export async function handlePacks(req: Request, ctx: PackContext): Promise<Response | undefined> {
   const url = new URL(req.url);
   if (url.pathname === "/api/encrypted/v3/commit") {
@@ -52,7 +80,14 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
     ctx.transaction(false, async (tx, _, generation) =>
       fn(tx, await authority(tx, ctx, stream, generation)), stream);
   if (op === "inventory" && get) {
-    return view(async (tx, { generation }) => json({ generation, ...await inventory(tx, ctx.user, stream) }));
+    return view(async (tx, { generation }) => {
+      const state = await inventory(tx, ctx.user, stream);
+      const want = recent(req.headers.get("x-weft-have"), state.have);
+      const page = want && await read(tx, ctx.user, stream, want, false);
+      const reply = json({ generation, ...state, ...(page && { page }) });
+      reply.headers.set("x-weft-inline", "1");
+      return reply;
+    });
   }
   if (op === "events" && get) {
     return events(req.signal, ctx.user, stream, () => view(async (_, state) => state.revision));
