@@ -247,6 +247,52 @@ async fn a_confirmed_book_reports_the_first_local_scan_without_waiting_for_a_new
     Ok(())
 }
 
+#[test]
+fn invalid_data_diagnostics_are_redacted_and_scoped_to_notebook_updates() {
+    let mut worker = Worker::default();
+    let data = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    assert_eq!(
+        worker.reason(&data("Invalid encrypted journal at /private/document")),
+        " (Check, unclassified)"
+    );
+    let json = serde_json::from_slice::<serde_json::Value>(b"private data").unwrap_err();
+    assert_eq!(worker.reason(&json.into()), " (Check, JSON)");
+    assert_eq!(worker.reason(&invalid()), " (notebook validation)");
+    worker.pin = Some("private id".into());
+    assert_eq!(worker.reason(&data("Invalid encrypted journal")), "");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_archive_input_identifies_the_failed_retention_step() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    f.interrupted()?;
+    let content = f.state.store.xochitl_dir.join(format!("{DOC}.content"));
+    fs::hard_link(content, f._temp.path().join("alias"))?;
+    let mut worker = Worker::default();
+    let error = f.step(&mut worker).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(worker.reason(&error), " (Archive, native file)");
+    assert_eq!(fs::read(f.page())?, DIVERGED);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_page_index_is_identified_on_install_and_resume() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let mut worker = Worker::default();
+    let tree = f.state.store.xochitl_dir.join(".tree");
+    let ambiguous = format!("{DOC}/{PAGE}.rm").repeat(2);
+    fs::write(&tree, &ambiguous)?;
+    for label in [" (Install, page index)", " (Resume, page index)"] {
+        let error = f.step(&mut worker).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(worker.reason(&error), label);
+        assert_eq!(fs::read(&tree)?, ambiguous.as_bytes());
+        worker.failure.as_mut().unwrap().retry_at = Instant::now();
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replaced_source_and_its_pen_saves_are_retained_separately() -> io::Result<()> {
     for kind in ["pdf", "epub"] {
@@ -258,10 +304,9 @@ async fn a_replaced_source_and_its_pen_saves_are_retained_separately() -> io::Re
         for (source, pen) in [(b"replaced", INSTALLED), (b"changed!", DIVERGED)] {
             fs::write(&path, source)?;
             fs::write(f.page(), pen)?;
-            assert_eq!(
-                f.step(&mut worker).await.unwrap_err().kind(),
-                io::ErrorKind::InvalidData
-            );
+            let error = f.step(&mut worker).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(worker.reason(&error), " (Capture, source mismatch)");
             assert!(!f.signal.recording.load(Acquire));
             assert_eq!(fs::read(&path)?, source);
             assert!(fs::read(f.page())? == pen);
@@ -329,6 +374,7 @@ async fn failed_replay_is_quiet_until_real_change_and_keeps_all_versions() -> io
     let mut worker = Worker::default();
     let error = f.step(&mut worker).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(worker.reason(&error), " (Resume, journal validation)");
     let at = worker.failure.as_ref().unwrap().retry_at;
     assert!(at > Instant::now() + Duration::from_secs(90));
     assert!(f.book.stamps.is_empty());
@@ -606,8 +652,8 @@ async fn changing_ink_during_capture_retries_without_another_file_event() -> io:
     assert!(fs::read(f.page())? == DIVERGED);
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     let mut worker = Worker {
-        pin: None,
         failure: Some(Failure::new(None, input, error.kind(), None)),
+        ..Worker::default()
     };
     // No file notification or repair sweep. The short retry alone must wake us.
     tokio::time::timeout(Duration::from_secs(2), worker.wait(&f.signal))
