@@ -408,6 +408,28 @@ node node_modules/@playwright/test/cli.js test e2e/narrow-pattern.spec.ts e2e/ar
 
 A native ARGB field controls individual paint operations. In the Paper Pro model, black Fineliner at alpha 128 on white sampled `#7f7f7f` on a single pass and `#3f3f3f` on a retraced segment of the same stroke. In the saved stock custom-color controls, a Marker retained its color even at alpha 0, while a Highlighter with alpha 0 on white left the background white. Different tools have different blending rules. Applying object opacity to every stroke would darken overlaps and would tie the native page to whichever geometry edit happened to produce it. The [opacity cases](../e2e/shape-opacity.spec.ts) check the absence of opacity commands, encrypted sync, the File menu, a two-page import and reload. The [merge cases](../packages/sync-engine/test/projection.test.ts) cover independent geometry and opacity writers, actor ties, invalid values and unchanged native bytes.
 
+### Pauses during a gesture
+
+A 160 × 120 pattern contains 900 separate dashes and one paper stroke. Each accepted position needs its own native records. During a drag the browser can show many intermediate positions. The timer now waits for a completed translation, resize, rotation, handle drag or arrow-label drag before it requests new marks. Canceling an existing shape's move can keep the original identifiers. Explicit navigation still finishes a gesture and drains pending edits. Completed pen draws retain their immediate save path.
+
+The [slow gesture tests](../e2e/gesture-ink.spec.ts) stop for 480 ms at three positions, cancel, then repeat and release. Every exported rectangle had 901 live marks and 1,988 points. The totals below include retired native line records. The comparison uses a Chromium baseline at `a20da266` and production Chromium, WebKit and Firefox downloads after the change.
+
+| Stage | Prior records | New records | Prior bytes | New bytes |
+| --- | ---: | ---: | ---: | ---: |
+| First save | 901 | 901 | 92,646 | 92,646 |
+| After Escape | 4,505 | 901 | 190,068 | 92,646 |
+| After the completed move | 7,208 | 1,802 | 263,049 | 117,087 |
+
+All three engines produced the same counts. The test waits for a new notebook append after the final pause, checks the original IDs and samples on cancellation, and compares the accepted shape and native lines in a fresh profile. In each of the 12 rectangle downloads, live stroke content and color bytes matched the corresponding baseline stage after excluding newly assigned clocks and identifiers. Separate checks cover a pattern with 586 marks through label and border edits, a group with native ink and a bound arrow, Undo, and a queued autosave after an earlier failure. Across the nine workflows the offline stock 3.29.1-1831 reader and writer round-tripped 51 downloads, preserving 31,473 live lines and 31,458 custom colors. These totals include repeated snapshots. There was no new physical display capture.
+
+The editor starts saving completed work before a new pointer gesture. If a write is already busy or a font is still loading, an earlier change can wait with the current batch until release. The pending indicator stays active. This avoids splitting a group or a bound arrow across intermediate positions. Closing the process before an unfinished gesture is saved can lose the pending changes. Committed moves and Undo still create records. Existing history is never compacted.
+
+```sh
+bun --no-env-file test apps/web/src/lib/tldraw/{projection-edges,native-fill}.test.ts
+bun run --cwd apps/web build
+node node_modules/@playwright/test/cli.js test e2e/gesture-ink.spec.ts --browser=all --workers=1
+```
+
 ### Page limits and recovery
 
 Weft reserves room for both the editable sources and their native marks in case a later erase detaches them. Projection checks the 32,768-record editor capacity, including one slot for native text. The native merge reader has a separate 131,072-record budget and a 32 MiB page limit. The estimate includes retained tombstones, nested text and image records, packed point data and the records minted when moving a group or a patterned shape across its neighbors. After a failed save the check measures the provisional page, including pending writes. It reserves a full repaint, so a near-limit edit can be rejected even when partial reuse would save space. A restored placement can pass if replay on a copy proves it adds no records. Independent device edits and concurrent merges can change the page after this check.

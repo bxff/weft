@@ -294,6 +294,7 @@ function sameNativeLine(a: Line, b: Line): boolean {
 }
 
 const EDIT_DEBOUNCE_MS = 180
+type FlushMode = 'autosave' | 'draw' | 'drain'
 
 export class StudioController {
     private session!: OfflineSession
@@ -301,7 +302,7 @@ export class StudioController {
     private readonly fonts: ProjectionFontLoader
     /** tablet ink: itemRefKey -> tldraw shape id */
     private inkShapes = new Map<string, TLShapeId>()
-    private completedDrawUnsub: (() => void) | undefined
+    private pointerEventsUnsub: (() => void) | undefined
     private drawStagePending = false
     private drawSaveFailed = false
     private debounce: ReturnType<typeof setTimeout> | null = null
@@ -511,6 +512,17 @@ export class StudioController {
             },
             { scope: 'document', source: 'user' },
         )
+        const beforeGesture = (info: TLEventInfo) => {
+            if (this.disposed || info.name !== 'pointer_down' || info.button !== 0 ||
+                this.editor.inputs.getIsPointing() || this.editor.getEditingShapeId() ||
+                !this.editor.isInAny('select', 'geo', 'frame', 'note', 'text', 'line', 'arrow')) return
+            // Snapshot completed work before the SDK starts another transform.
+            // A long second gesture should not hold the first in memory.
+            this.editor.store._flushHistory()
+            if (!this.pending.size || this.flushing) return
+            if (this.debounce) clearTimeout(this.debounce)
+            void this.flush('autosave').catch(() => {})
+        }
         const completeDraw = (info: TLEventInfo) => {
             if (this.disposed) return
             // The editor filters palm events before emitting a pointer release.
@@ -525,10 +537,14 @@ export class StudioController {
             if (this.debounce) clearTimeout(this.debounce)
             this.drawStagePending = true
             this.opts.notebook.status('saving')
-            void this.flush(true).catch(() => {})
+            void this.flush('draw').catch(() => {})
         }
+        this.editor.on('before-event', beforeGesture)
         this.editor.on('event', completeDraw)
-        this.completedDrawUnsub = () => this.editor.off('event', completeDraw)
+        this.pointerEventsUnsub = () => {
+            this.editor.off('before-event', beforeGesture)
+            this.editor.off('event', completeDraw)
+        }
         // The first offline text edit needs the font and its outline parser.
         await drawFont
         if (this.disposed || !notebook.current()) return false
@@ -665,8 +681,8 @@ export class StudioController {
         this.anchorHistoryUnsub = null
         this.storeUnsub?.()
         this.storeUnsub = null
-        this.completedDrawUnsub?.()
-        this.completedDrawUnsub = undefined
+        this.pointerEventsUnsub?.()
+        this.pointerEventsUnsub = undefined
         this.stopPhotos?.()
         this.nativeImages.clear()
         this.onMetaChanged = null
@@ -1926,7 +1942,7 @@ export class StudioController {
         // this separate from the journal status since an edit can be canceled.
         if (this.pending.size) this.opts.notebook.pendingShapes?.(true)
         // A burst of edits shares a single journal revision.
-        this.debounce = setTimeout(() => void this.flush().catch(() => {}), EDIT_DEBOUNCE_MS)
+        this.debounce = setTimeout(() => void this.flush('autosave').catch(() => {}), EDIT_DEBOUNCE_MS)
     }
 
     private deferOpacityWhilePending(id: string): boolean {
@@ -2060,19 +2076,21 @@ export class StudioController {
         }
     }
 
-    private flush(stageDraw = false): Promise<void> {
+    private flush(mode: FlushMode = 'drain'): Promise<void> {
         if (this.flushing) return this.flushing.then(
-            () => this.flush(stageDraw),
+            () => this.flush(mode),
             (error) => {
-                if (stageDraw && !this.disposed && this.pending.size > 0) this.schedule()
+                // A rejected earlier save can consume the only timer for a
+                // later gesture. Retry the waiting work, never a direct failure.
+                if (mode !== 'drain' && !this.disposed && this.pending.size > 0) this.schedule()
                 throw error
             },
         )
-        if (stageDraw && !this.hasOnlyFreshCompletedDraws()) {
+        if (mode === 'draw' && !this.hasOnlyFreshCompletedDraws()) {
             if (this.pending.size > 0) this.schedule()
             return Promise.resolve()
         }
-        const work = this.flushBatch(stageDraw)
+        const work = this.flushBatch(mode)
         this.flushing = work
         const clear = () => {
             if (this.flushing !== work) return
@@ -2186,14 +2204,25 @@ export class StudioController {
         return { ops, deferred, overlay, replacements, transforms, projected, orderChanged, deleting, eraseAt, moving }
     }
 
-    private async flushBatch(stageDraw: boolean): Promise<void> {
+    private async flushBatch(mode: FlushMode): Promise<void> {
         if (this.disposed) return
         // A pending refresh can fire between pointer-up and the next frame.
-        if (this.pendingAnchorReflow && !stageDraw) this.editor.store._flushHistory()
+        if (this.pendingAnchorReflow && mode !== 'draw') this.editor.store._flushHistory()
         const missing = this.missingProjectionFonts()
         if (missing.size) {
             await Promise.all([...missing].map(key => this.ensureFont(key)))
             if (this.disposed) return
+        }
+        // A pause mid-transform isn't a committed pose. Native points are
+        // immutable, so projecting it would retire every mark even on Escape.
+        // Check after any font or outstanding journal wait. Keep the batch
+        // together (including bound arrows), and retry even if pointer-up
+        // produces no further document change.
+        if (mode === 'autosave' && this.pending.size && this.editor.inputs.getIsPointing() &&
+            this.editor.isInAny('select.translating', 'select.resizing', 'select.rotating',
+                'select.dragging_handle', 'select.pointing_arrow_label')) {
+            this.schedule()
+            return
         }
         const batch = this.pending
         let plan
