@@ -13,15 +13,19 @@ const SHA = /^[0-9a-f]{40}$/
 export type TabletArch = 'aarch64' | 'armv7'
 type Asset = { path: string; remove(): void; tag: string; commit: string; sha256: string }
 
-function verifyAttestation(args: string[]): void {
-    const env: NodeJS.ProcessEnv = { ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' }
-    // Local bundle verification needs no GitHub API token.
+function githubEnv() {
+    const env: NodeJS.ProcessEnv = { ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' }
+    // Never forward a token from the calling process. Only gh may consult its own account.
     delete env.GH_TOKEN
     delete env.GITHUB_TOKEN
     delete env.GH_ENTERPRISE_TOKEN
     delete env.GITHUB_ENTERPRISE_TOKEN
+    return env
+}
+
+function verifyAttestation(args: string[]): void {
     const run = spawnSync('gh', args, {
-        encoding: 'utf8', timeout: 120_000, maxBuffer: 2 * 1024 * 1024, env,
+        encoding: 'utf8', timeout: 120_000, maxBuffer: 2 * 1024 * 1024, env: githubEnv(),
     })
     if (run.error || run.status !== 0) {
         const exit = run.error?.name ?? run.status ?? 'timeout'
@@ -30,16 +34,30 @@ function verifyAttestation(args: string[]): void {
 }
 
 async function publicBytes(url: string, limit: number): Promise<Buffer> {
+    const metadata = url.startsWith(`https://api.github.com/repos/${REPO}/`)
     const response = await fetch(url, {
         credentials: 'omit',
-        headers: url.startsWith('https://api.github.com/')
+        headers: metadata
             ? { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }
             : { Accept: 'application/octet-stream' },
         signal: AbortSignal.timeout(120_000),
     })
     if (!response.ok || !response.body) {
         if (response.body) await response.body.cancel()
-        const retry = response.status === 403 || response.status === 429 ? ' GitHub may be rate limiting public requests; retry later.' : ''
+        const limited = response.status === 403 || response.status === 429
+        // Only an exhausted public REST quota merits using an existing gh account.
+        // Replay the original fixed repository path, never an asset or a redirect.
+        if (limited && metadata && !response.redirected && response.headers.get('x-ratelimit-remaining') === '0') {
+            const endpoint = url.slice('https://api.github.com'.length)
+            const run = spawnSync('gh', ['api', '--hostname', 'github.com', '--method', 'GET', endpoint], {
+                env: githubEnv(), stdio: ['ignore', 'pipe', 'ignore'], timeout: 120_000, maxBuffer: limit,
+            })
+            if (!run.error && run.status === 0 && run.stdout?.length && run.stdout.length <= limit) return run.stdout
+            const reset = new Date(Number(response.headers.get('x-ratelimit-reset')) * 1000)
+            const when = reset.getTime() > 0 ? ' after ' + reset.toISOString() : ' later'
+            throw Error(`Public GitHub API quota exhausted (HTTP ${response.status}). Retry${when}.`)
+        }
+        const retry = limited ? ' GitHub may be rate limiting public requests; retry later.' : ''
         throw Error(`Public GitHub release request failed (HTTP ${response.status}).${retry}`)
     }
     const reader = response.body.getReader()
@@ -63,8 +81,9 @@ async function publicBytes(url: string, limit: number): Promise<Buffer> {
 }
 
 async function api<T>(path: string): Promise<T> {
-    // Public release metadata and attestations are available without credentials.
-    return JSON.parse((await publicBytes(`https://api.github.com/repos/${REPO}/${path}`, 8 * 1024 * 1024)).toString('utf8'))
+    const data = await publicBytes(`https://api.github.com/repos/${REPO}/${path}`, 8 * 1024 * 1024)
+    try { return JSON.parse(data.toString('utf8')) }
+    catch { throw Error('Invalid GitHub release metadata.') }
 }
 
 type Release = { tag_name: string; draft: boolean; prerelease: boolean }
