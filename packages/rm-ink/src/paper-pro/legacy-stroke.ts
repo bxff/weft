@@ -135,39 +135,41 @@ type Scan = (
   rightStep: number,
 ) => void;
 
+export function scanLegacyTriangle(t: Triangle, group: number, emit: Scan) {
+  let [a, b, c] = t;
+  if (a[1] > b[1]) [a, b] = [b, a];
+  if (a[1] > c[1]) [a, c] = [c, a];
+  if (b[1] > c[1]) [b, c] = [c, b];
+  if (a[1] === c[1]) return;
+  const slope = (p: Vertex, q: Vertex) =>
+    f32(f32(q[0] - p[0]) / f32(q[1] - p[1]));
+  const long = slope(a, c);
+  function half(p: Vertex, q: Vertex, upper: boolean) {
+    if (q[1] <= p[1]) return;
+    const short = slope(p, q);
+    // X coordinates are shifted by half a pixel before stepping the edges.
+    // At equal X the upper half starts on the smaller slope, the lower
+    // half on the short edge. Swapping on a tie can open a one-pixel seam.
+    const first = Math.ceil(p[1] - 0.5) + 0.5;
+    const anchor = upper ? a : c;
+    const delta = f32(first - anchor[1]);
+    const edge = (step: number) =>
+      f32(multiplyAdd(step, delta, anchor[0]) + 0.5);
+    const shortX = edge(short),
+      longX = edge(long);
+    if (longX < shortX || (longX === shortX && upper && long < short))
+      emit(group, first, q[1], longX, shortX, long, short);
+    else emit(group, first, q[1], shortX, longX, short, long);
+  }
+  half(a, b, true);
+  half(b, c, false);
+}
+
 function legacyMesh(line: Line, camera: PencilCamera, emit: Scan) {
   const { width, height, x, y } = camera;
   const scale = f32(camera.scale);
   let group = 0;
-  function triangle(t: Triangle) {
-    let [a, b, c] = t;
-    if (a[1] > b[1]) [a, b] = [b, a];
-    if (a[1] > c[1]) [a, c] = [c, a];
-    if (b[1] > c[1]) [b, c] = [c, b];
-    if (a[1] === c[1]) return;
-    const slope = (p: Vertex, q: Vertex) =>
-      f32(f32(q[0] - p[0]) / f32(q[1] - p[1]));
-    const long = slope(a, c);
-    function half(p: Vertex, q: Vertex, upper: boolean) {
-      if (q[1] <= p[1]) return;
-      const short = slope(p, q);
-      // X coordinates are shifted by half a pixel before stepping the edges.
-      // At equal X the upper half starts on the smaller slope, the lower
-      // half on the short edge. Swapping on a tie can open a one-pixel seam.
-      const first = Math.ceil(p[1] - 0.5) + 0.5;
-      const anchor = upper ? a : c;
-      const delta = f32(first - anchor[1]);
-      const edge = (step: number) =>
-        f32(multiplyAdd(step, delta, anchor[0]) + 0.5);
-      const shortX = edge(short),
-        longX = edge(long);
-      if (longX < shortX || (longX === shortX && upper && long < short))
-        emit(group, first, q[1], longX, shortX, long, short);
-      else emit(group, first, q[1], shortX, longX, short, long);
-    }
-    half(a, b, true);
-    half(b, c, false);
-  }
+  const triangle = (t: Triangle) => scanLegacyTriangle(t, group, emit);
   function quad(from: Section, to: Section, join = false) {
     for (const tri of quadTriangles(from, to, join))
       for (const clipped of clipTileTriangle(tri, width, height))

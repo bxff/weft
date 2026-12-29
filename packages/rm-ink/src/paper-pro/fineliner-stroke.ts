@@ -41,11 +41,12 @@ export function finelinerTriangles(
   return triangles;
 }
 
-function visitSolidTriangles(
+export function visitSolidTriangles(
   line: Line,
   camera: PencilCamera,
   emit: (triangle: Triangle, point: Point) => void,
   lengthFrequency?: number,
+  hard = false,
 ) {
   let activePoint: Point;
   const scale = f32(camera.scale);
@@ -156,7 +157,7 @@ function visitSolidTriangles(
     const sample = {
       x: map(point.x, camera.x),
       y: map(point.y, camera.y),
-      radius: f32(multiplyAdd(f32(point.width * 0.25), scale, feather) * 0.5),
+      radius: f32(multiplyAdd(f32(point.width * 0.25), scale, hard ? 0 : feather) * 0.5),
       length: cumulativeLength,
     };
     if (!previous) {
@@ -186,7 +187,7 @@ function visitSolidTriangles(
     quad(from, to);
     if (previous === first) {
       firstSection = from;
-      cap(previous, from, true);
+      if (!hard) cap(previous, from, true);
     }
     previous = sample;
     previousSection = to;
@@ -201,6 +202,7 @@ function visitSolidTriangles(
         [firstSection[1][0], firstSection[1][1], ...previousSection[1].slice(2)],
       ]);
     } else {
+      if (hard && first && firstSection) cap(first, firstSection, true);
       cap(previous, previousSection, false);
     }
   }

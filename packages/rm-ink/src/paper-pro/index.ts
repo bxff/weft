@@ -1,4 +1,6 @@
 export {
+  beginPaperProLayer,
+  type InkState,
   rasterizePaperProInk,
   placeNativeLine,
   progressivePaperProInk,

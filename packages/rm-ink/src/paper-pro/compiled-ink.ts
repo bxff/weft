@@ -3,6 +3,9 @@ import { strokeCos, strokeSin } from './stroke-angle'
 import { PaperProPen, Pen, type Line } from '@weft/rm-format'
 import { PAPER_PRO_PERMUTATION } from './permutation'
 import { viewerInkColor } from './viewer-colors'
+import {
+    beginPaperProLayer, eraserStrokeSpans, restoreLayer, snapshotEntries, supportsSavedEraser, type InkState,
+} from './eraser-stroke'
 import { paintReferenceStroke, type NativeCamera, type NativeStroke } from './rasterize'
 
 type Writer = {
@@ -132,6 +135,11 @@ export function compiledInk(module: WebAssembly.Module) {
         let largest = 0
         let mixed = false
         for (const { line, argb } of strokes) {
+            if (line.tool === Pen.ERASER) {
+                if (!supportsSavedEraser(line, argb)) return
+                mixed = true
+                continue
+            }
             const brush = brushFor(line, camera)
             needsAlpha ||= viewerInkColor(line.tool, line.color, argb)[3] !== 255
             if (brush < 0) {
@@ -155,12 +163,21 @@ export function compiledInk(module: WebAssembly.Module) {
         const transparent = !!sheet && sheet.foreground === undefined && !mixed
         pixels.fill(transparent ? 0 : 255)
         const scratch = new Float64Array(w.memory.buffer, pointStart, largest * 6)
-        for (const stroke of strokes) {
+        const state: InkState = { alpha }
+        const entries = snapshotEntries(strokes)
+        for (let index = 0; index < strokes.length; index++) {
+            const stroke = strokes[index]!
             const { line, argb } = stroke
+            if (entries?.has(index))
+                beginPaperProLayer(stroke.layer, pixels, state, camera, stroke.layerBounds)
             if (line.points.length < 2) continue
+            if (line.tool === Pen.ERASER) {
+                restoreLayer(eraserStrokeSpans(line, camera), width, pixels, state.saved!, alpha)
+                continue
+            }
             const brush = brushFor(line, camera)
             if (brush < 0) {
-                paintReferenceStroke(stroke, camera, pixels, alpha)
+                paintReferenceStroke(argb === undefined ? { line } : { line, argb }, camera, pixels, alpha)
                 continue
             }
             const entry = packed.get(line)!

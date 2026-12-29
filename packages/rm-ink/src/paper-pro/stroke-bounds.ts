@@ -45,7 +45,9 @@ function pointBounds(line: Line) {
 /** Page-space bounds for tile selection. Packers can supply the centreline extent. */
 export function paperProTileBounds(line: Line, extent = pointBounds(line)) {
   const { left, top, right, bottom } = extent;
-  const margin = multiplyAdd(Math.fround(line.thicknessScale), widths[line.tool] ?? 3, 2) * 0.5;
+  // Eraser applies the thickness setting twice. Radius for paint still follows each sample.
+  const nominal = line.tool === Pen.ERASER ? Math.fround(10 * line.thicknessScale) : widths[line.tool] ?? 3;
+  const margin = multiplyAdd(Math.fround(line.thicknessScale), nominal, 2) * 0.5;
   return {
     left: left - margin,
     top: top - margin,

@@ -2,6 +2,10 @@ import { PAPER_PRO_PERMUTATION } from "./permutation";
 import { paperProTileSize } from "./stroke-bounds";
 import { PaperProPen, Pen, PenColor, type Line } from "@weft/rm-format";
 import { finelinerStrokeSpans } from "./fineliner-stroke";
+import {
+  beginPaperProLayer, eraserStrokeSpans, restoreLayer, snapshotEntries, supportsSavedEraser, type InkState,
+} from "./eraser-stroke";
+export { beginPaperProLayer, type InkState } from "./eraser-stroke";
 import { highlighterStrokeSpans } from "./highlighter-stroke";
 import { isLegacyPen, legacyStrokeSpans, supportsLegacyStroke } from "./legacy-stroke";
 import { legacyProfile, paintbrushMasks } from "./legacy-profile";
@@ -30,6 +34,10 @@ export type NativeRasterRegion = { left: number; top: number; right: number; bot
 export type NativeStroke = {
   line: Line & { grainOrigin?: { dx: number; dy: number } };
   argb?: number;
+  /** Identifies a snapshot entry in paint order. Only a saved eraser needs one. */
+  layer?: string | number;
+  /** Page-space bounds of the group before tile culling. */
+  layerBounds?: NativeRasterRegion;
 };
 
 export function placeNativeLine(
@@ -77,6 +85,7 @@ export function supportsPaperProInk(tool: Pen, color: PenColor, argb?: number): 
 
 /** A single low-pressure sample can change a historical pen from solid to textured. */
 export function supportsPaperProStroke(line: Line, argb?: number): boolean {
+  if (line.tool === Pen.ERASER) return supportsSavedEraser(line, argb);
   if (line.tool === Pen.PAINTBRUSH_1) return supportsLegacyPaintbrush(line, paintbrushMasks);
   if (isLegacyPen(line.tool)) return supportsLegacyStroke(line, argb, legacyProfile);
   return supportsPaperProInk(line.tool, line.color, argb);
@@ -86,7 +95,8 @@ type RasterLayer = {
   kind: "copy" | "paintbrush" | "darken" | "source-over" | "multiply" | "add";
   spans: RasterSpan[];
   color: Rgba;
-};
+} | { kind: "snapshot"; stroke: NativeStroke; spans: [] }
+  | { kind: "restore"; spans: RasterSpan[] };
 
 function* layers(
   strokes: readonly NativeStroke[],
@@ -99,7 +109,16 @@ function* layers(
     y: Math.round(camera.y),
     ...paperProTileSize(camera),
   };
-  for (const { line, argb } of strokes) {
+  const entries = snapshotEntries(strokes);
+  for (let i = 0; i < strokes.length; i++) {
+    const stroke = strokes[i]!;
+    if (entries?.has(i)) yield { kind: "snapshot", stroke, spans: [] };
+    const { line, argb } = stroke;
+    if (line.tool === Pen.ERASER) {
+      if (!supportsSavedEraser(line, argb)) throw new Error("Unsupported saved Eraser");
+      yield { kind: "restore", spans: eraserStrokeSpans(line, camera) };
+      continue;
+    }
     const brush = brushForTool[line.tool];
     // The saved selector routes gray Paintbrush 1 through the solid nib
     // before QPen dispatch. Keep its original tool for tile selection.
@@ -189,10 +208,6 @@ export function rasterizePaperProInk(
   return compositePaperProInk(layers(strokes, camera, PAPER_PRO_PERMUTATION), camera, backing, region);
 }
 
-// Start with an empty state for each page. The displayed RGBA is opaque even
-// when copied ink stores a different alpha for a later highlighter or shader.
-type InkState = { alpha?: Uint8Array };
-
 /** Yield after each stroke. Pass the same state to continue the page after a canvas paint. */
 export function progressivePaperProInk(
   strokes: readonly NativeStroke[], camera: NativeCamera, backing: Uint8ClampedArray, state?: InkState,
@@ -223,7 +238,7 @@ export function retainPaperProInk(strokes: readonly NativeStroke[], camera: Nati
         }
         bytes += 128;
         if (bytes > byteBudget) next = null;
-        else if (layer.spans.length) next.push({layer,bounds});
+        else if (layer.kind === "snapshot" || layer.spans.length) next.push({layer,bounds});
       }
       yield layer;
     }
@@ -232,7 +247,7 @@ export function retainPaperProInk(strokes: readonly NativeStroke[], camera: Nati
 
   function* reuse(entries: RetainedLayer[], region?: NativeRasterRegion) {
     for (const {layer,bounds} of entries) {
-      if (!region || (bounds.left < region.right && bounds.right > region.left &&
+      if (layer.kind === "snapshot" || !region || (bounds.left < region.right && bounds.right > region.left &&
           bounds.top < region.bottom && bounds.bottom > region.top)) yield layer;
     }
   }
@@ -262,7 +277,7 @@ function* compositePasses(
   camera: NativeCamera,
   backing?: Uint8ClampedArray,
   region?: NativeRasterRegion,
-  state?: InkState,
+  state: InkState = {},
 ) {
   const { width, height } = camera;
   if (
@@ -296,7 +311,7 @@ function* compositePasses(
   const stride = right - left;
   const pixels = stride * (bottom - top);
   if (backing && backing.length !== pixels * 4) throw new RangeError("Invalid Paper Pro raster backing");
-  let storedAlpha = state?.alpha;
+  let storedAlpha = state.alpha;
   if (storedAlpha && storedAlpha.length !== pixels) throw new RangeError("Invalid Paper Pro alpha plane");
   const data = backing ?? new Uint8ClampedArray(pixels * 4).fill(255);
 
@@ -312,9 +327,20 @@ function* compositePasses(
     keep: number,
   ) => divide255Word(source * (255 - a + destination) + destination * keep);
   for (const layer of source) {
+    if (layer.kind === "snapshot") {
+      const { layer: id, layerBounds } = layer.stroke;
+      if (!state.saved || state.saved.layer !== id)
+        beginPaperProLayer(id, data, state, camera, layerBounds, region);
+      continue;
+    }
+    if (layer.kind === "restore") {
+      restoreLayer(layer.spans, stride, data, state.saved!, storedAlpha, region);
+      yield;
+      continue;
+    }
     if (layer.kind === "copy" && layer.color[3] !== 255 && !storedAlpha) {
       storedAlpha = new Uint8Array(pixels).fill(255);
-      if (state) state.alpha = storedAlpha;
+      state.alpha = storedAlpha;
     }
     for (const [y, start, alpha] of layer.spans) {
       if (y < top || y >= bottom) continue;
