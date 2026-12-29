@@ -4,7 +4,7 @@ import type { AuthContext } from "./auth";
 import type { createCreemBilling, StoragePlan } from "./creem-billing";
 import { inventoryTag, type PackContext } from "./packs";
 import type { authorizeShare } from "./shares";
-import { hasStorageHeadroom, HOSTED_STORAGE_RESERVE } from "./storage-headroom";
+import { hasStorageHeadroom } from "./storage-headroom";
 import type { CloudStore } from "./store";
 
 type Billing = Awaited<ReturnType<typeof createCreemBilling>>;
@@ -122,7 +122,7 @@ export class Usage {
   }
 
   hasSpace(incoming = 0) {
-    return this.disk === null || hasStorageHeadroom(this.disk, HOSTED_STORAGE_RESERVE, incoming);
+    return this.disk === null || hasStorageHeadroom(this.disk, incoming);
   }
 
   private markCapacity(user: string) {

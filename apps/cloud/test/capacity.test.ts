@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdirSync, rmdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { verifyStorageUsage } from "../src/storage-usage";
 import { Usage } from "../src/usage";
 import { handlePacks } from "../src/packs";
@@ -89,12 +92,25 @@ test("an atomic multi-stream rejection reports committed bytes and the whole fai
 });
 
 test("a missing PostgreSQL volume blocks new data without blocking existing reads", async () => {
-  await using f = await relayFixture(false, true, { WEFT_PG_STORAGE_PATH: "/weft-missing-" + crypto.randomUUID() });
-  const full = await write(f, [save(identity(), libraryId, 1)]);
+  const volume = join(tmpdir(), "weft-missing-" + crypto.randomUUID());
+  await using f = await relayFixture(false, true, { WEFT_PG_STORAGE_PATH: volume });
+  const packet = save(identity(), libraryId, 1);
+  const full = await write(f, [packet]);
   expect(full.status).toBe(507);
   expect(await full.json()).toMatchObject({ reason: "capacity" });
   expect((await fetch(f.base + feed + "/inventory", { headers: headers() })).status).toBe(200);
   expect(await f.cloud.store.usageTotal(owner)).toBe(0);
+
+  mkdirSync(volume);
+  try {
+    expect((await write(f, [packet])).status).toBe(200);
+    expect(await f.cloud.store.usageTotal(owner)).toBe(entryBytes(packet));
+    // A lost reply can send the same retry twice. Charge it once.
+    expect((await write(f, [packet])).status).toBe(200);
+    expect(await f.cloud.store.usageTotal(owner)).toBe(entryBytes(packet));
+  } finally {
+    rmdirSync(volume);
+  }
 });
 
 test("zero removes quota and capacity limits and clearing an override restores the default", async () => {
