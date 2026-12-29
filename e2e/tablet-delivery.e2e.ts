@@ -477,7 +477,7 @@ type Link = Awaited<ReturnType<typeof relayLink>>
 
 async function liveNotebook(page: Page, link: Link, run: (context: {
     root: string; file: string; health: string; canvas: { x: number; y: number; width: number; height: number }
-    index(ink: Buffer): void; refreshes: Delivery['refreshes']; exited: Delivery['exited']
+    index(ink: Buffer): void; indexed(ink: Buffer): boolean; refreshes: Delivery['refreshes']; exited: Delivery['exited']
 }) => Promise<void>) {
     await createLibrary(page)
     const name = 'Live timing'
@@ -491,23 +491,26 @@ async function liveNotebook(page: Page, link: Link, run: (context: {
         const file = join(native, relative)
         const health = await start()
         await expect.poll(() => existsSync(file) && heard(spot.id + '.content'), { timeout }).toBe(true)
+        await delivered(health, 1)
         await page.goto('/library')
         await openNotebook(page, name)
-        const index = (ink: Buffer) => writeFileSync(tree, Buffer.concat([Buffer.from(relative + '\0\0 '), digest(ink)]))
+        const entry = (ink: Buffer) => Buffer.concat([Buffer.from(relative + '\0\0 '), digest(ink)])
+        const index = (ink: Buffer) => writeFileSync(tree, entry(ink))
+        const indexed = (ink: Buffer) => readFileSync(tree).equals(entry(ink))
         index(readFileSync(file))
         const canvas = (await page.locator('.tl-canvas').boundingBox())!
-        await run({ root, file, health, canvas, index, refreshes, exited })
+        await run({ root, file, health, canvas, index, indexed, refreshes, exited })
     })
 }
 
-function penDocument(doc: RmDocument) {
+function penDocument(doc: RmDocument, authorUuid: string = crypto.randomUUID()) {
     doc.appendLine({
         kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLUE, timestamp: crdtId(0, 0), moveId: null,
         thicknessScale: 2, startingLength: 0,
         points: Array.from({ length: 30 }, (_, i) => ({
             x: 240 + i * 8, y: 310 + i * 6, speed: 0, width: 20, direction: 0, pressure: 160,
         })),
-    }, { authorUuid: crypto.randomUUID() })
+    }, { authorUuid })
     return Buffer.from(doc.serialize())
 }
 
@@ -562,9 +565,39 @@ timed('a fresh pen stroke reaches the receiver with a directory read still outst
     })
 })
 
+timed('a finished native pen save reaches the browser during an unrelated burst', async ({ page, link }) => {
+    await liveNotebook(page, link, async ({ root, file, index }) => {
+        const edited = penDocument(RmDocument.parse(readFileSync(file)))
+        const staging = file + '.working'
+        writeFileSync(staging, edited)
+        // A different notebook is still being copied. No completed metadata
+        // or account file is needed for it to keep the global watcher busy.
+        const sibling = join(root, 'xochitl', 'bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb.content')
+        let writes = 0
+        const write = () => writeFileSync(sibling, JSON.stringify({ pageCount: ++writes }))
+        write()
+        const copying = setInterval(write, 25)
+        try {
+            const start = performance.now()
+            renameSync(staging, file)
+            index(edited)
+            await page.waitForFunction(() => document.querySelectorAll('.tl-shape[data-shape-type=draw]').length === 1)
+            await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
+            const elapsed = Math.round(performance.now() - start)
+            console.log('native save during sibling writes to browser paint', elapsed, 'ms')
+            expect(writes).toBeGreaterThan(1)
+            expect(elapsed).toBeLessThan(500)
+            expect(pens(await exported(page))).toEqual(pens(edited))
+        } finally {
+            clearInterval(copying)
+            rmSync(sibling, { force: true })
+        }
+    })
+})
+
 timed('live latency from pen up to native reload and from tablet save to browser paint', async ({ page, link }) => {
     timed.setTimeout(100_000)
-    await liveNotebook(page, link, async ({ root, file, health, canvas, index, refreshes, exited }) => {
+    await liveNotebook(page, link, async ({ root, file, health, canvas, index, indexed, refreshes, exited }) => {
         const x = canvas.x + canvas.width / 2
         await page.keyboard.press('d')
         const draw = async (stroke: number) => {
@@ -596,8 +629,13 @@ timed('live latency from pen up to native reload and from tablet save to browser
             const count = refreshes().length
             results.push(await reload(count, stroke, await draw(stroke)))
         }
-        await delivered(health, 3)
-        const edited = penDocument(RmDocument.parse(readFileSync(file)))
+        // The global receipt counter includes enrollment, plus these three edits.
+        await delivered(health, 4)
+        // Force the native author before the browser author. Once confirmed,
+        // native references are remapped to the canonical author slots.
+        const edited = penDocument(RmDocument.parse(readFileSync(file)), '00000000-0000-4000-8000-000000000001')
+        const canonical = expectedInstall(edited, edited, false)
+        expect(canonical.equals(edited)).toBe(false)
         writeFileSync(join(root, 'pen'), edited)
         const saved = performance.now()
         renameSync(join(root, 'pen'), file)
@@ -606,7 +644,15 @@ timed('live latency from pen up to native reload and from tablet save to browser
         await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
         const incoming = Math.round(performance.now() - saved)
         console.log('native save to browser paint', incoming, 'ms')
-        expect(pens(await exported(page))).toEqual(pens(edited))
+        const rendered = await exported(page)
+        expect(pens(rendered)).toEqual(pens(edited))
+        expect(rendered.equals(canonical)).toBe(true)
+        // Browser paint can precede the native author's slot remap. Match
+        // that receipt to its own bytes before measuring the offline edit.
+        await delivered(health, 5)
+        await expect.poll(() => refreshes().length, { timeout }).toBe(4)
+        expect(readFileSync(file).equals(canonical)).toBe(true)
+        expect(indexed(canonical)).toBe(true)
 
         // Sever both directions with a save outstanding. Recovery is measured
         // separately from connected latency. No reload, remount or manual sync.
@@ -618,7 +664,7 @@ timed('live latency from pen up to native reload and from tablet save to browser
         expect(pens(readFileSync(file))).toHaveLength(4)
         link.reconnect()
         const recovered = await reload(before, 5, performance.now())
-        await delivered(health, 4)
+        await delivered(health, 6)
         expect(pens(await exported(page))).toEqual(pens(readFileSync(file)))
         expect(recovered).toBeLessThan(5000)
         for (const ms of [...results, incoming]) expect(ms).toBeLessThan(500)
@@ -702,7 +748,7 @@ timed('large paste and four real moves reach the native editor with every stroke
                 // Native coordinates are saved as 32-bit floats.
                 expect(maxError).toBeLessThan(0.01)
             }
-            await delivered(health, i + 1)
+            await delivered(health, i + 2) // enrollment, then each gesture
         }
         console.log('paste and move ms', samples, 'append bytes', bytes, 'object bytes', snapshots)
         expect(bytes).toBeGreaterThan(0)
