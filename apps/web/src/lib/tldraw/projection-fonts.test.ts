@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { editorAssets } from './editor-assets'
-import { ProjectionFontLoader, projectionFontKey, type ProjectionFamily } from './projection-fonts'
+import { ProjectionFontLoader, type ProjectionFamily } from './projection-fonts'
+import { projectionFontKey } from './richtext-projection'
 
 // Depending on the Bun version, ?inline yields a file path or the same data URL as Vite.
 const fonts = { ...editorAssets.fonts }

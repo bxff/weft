@@ -7,10 +7,6 @@ const styles = ['bold', 'italic', 'bold-italic'] as const
 export type ProjectionFamily = (typeof families)[number]
 export type ProjectionFontKey = ProjectionFamily | `${ProjectionFamily}:${(typeof styles)[number]}`
 
-export function projectionFontKey(family: ProjectionFamily, bold = false, italic = false): ProjectionFontKey {
-    return bold ? `${family}:${italic ? 'bold-italic' : 'bold'}` : italic ? `${family}:italic` : family
-}
-
 function faceOf(key: ProjectionFontKey) {
     const [family, variant] = key.split(':') as [ProjectionFamily, (typeof styles)[number]?]
     const suffix = variant === 'bold-italic' ? '_italic_bold' : variant === 'bold' ? '_bold' : variant === 'italic' ? '_italic' : ''

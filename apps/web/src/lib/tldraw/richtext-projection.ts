@@ -2,8 +2,13 @@ import { DefaultFontFamilies, renderHtmlFromRichTextForMeasurement, type Editor,
 import type { MeasuredSpan } from '@weft/rm-ink'
 import type { JSONContent } from '@tiptap/core'
 import { textBlocksFromNode } from './richtext-plain'
-import { projectionFontKey, type ProjectionFamily, type ProjectionFontKey, type ProjectionFontLoader } from './projection-fonts'
+import type { ProjectionFamily, ProjectionFontKey, ProjectionFontLoader } from './projection-fonts'
 import { measureFallbackInk } from './fallback-glyph'
+
+// The headless CLI also computes font keys. Only the browser loads font metrics.
+export function projectionFontKey(family: ProjectionFamily, bold = false, italic = false): ProjectionFontKey {
+    return bold ? `${family}:${italic ? 'bold-italic' : 'bold'}` : italic ? `${family}:italic` : family
+}
 
 /** Keep unformatted paragraphs on the established projection path. Heading
  * and list nodes need rich layout even when there are no inline marks. */
