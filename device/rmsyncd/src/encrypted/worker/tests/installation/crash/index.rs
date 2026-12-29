@@ -698,3 +698,60 @@ async fn an_older_index_cannot_acknowledge_a_changed_selection() -> io::Result<(
     }
     Ok(())
 }
+
+// The editor opened the incoming page, updated PageInfo and wrote additional
+// pens before the worker could acknowledge its rename. No prefix matches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_pen_save_with_rewritten_counters() -> io::Result<()> {
+    let key = format!("{PAGE}/ink");
+    let cuts = recordings();
+    for (count, point) in [(1, "ink"), (3, "after-index")] {
+        let base = ink::native_apply(None, &[ink::native_changes(None, cuts[0]).unwrap()]).unwrap();
+        let f = Fixture::with_install("notebook", base.page(), cuts[1], None)?;
+        let root = f._temp.path().canonicalize()?;
+        let page = f.page();
+        let index = root.join("native/.tree");
+        fs::write(&index, tree(&fs::read(&page)?))?;
+        let Fixture {
+            _temp: keep,
+            book,
+            projection,
+            ..
+        } = f;
+        let n = book.journal.lock().unwrap().ids().len();
+        drop(book);
+        interrupt(&root, if point == "ink" { &key } else { point }, &[]).await?;
+        assert!(fs::read(&page)? == projection);
+        let initial = ink::native_changes(None, &projection).unwrap();
+        let delta = ink::native_changes(Some(&projection), cuts[1 + count]).unwrap();
+        let signed = ink::native_apply(None, &[initial, delta]).unwrap();
+        let mut editor = signed.page().to_vec();
+        increment_load(&mut editor);
+        fs::write(&page, &editor)?;
+        let log = open(&root)?;
+        let delivery = log.delivery(WRITER, true)?.unwrap();
+        assert!(log.continued_ink(&delivery, &key, &editor).is_err());
+        drop(log);
+        advance(&root, None).await?;
+        assert!(fs::read(&page)? == editor);
+        assert_eq!(fs::read(&index)?, tree(&editor));
+        let mut log = open(&root)?;
+        assert!(log.delivery(WRITER, true)?.is_none());
+        assert_eq!(log.ids().len(), n + 1);
+        assert!(log.verify_entry(&log.head(WRITER).unwrap(), &key, &editor)?);
+        let merged = log.read("", &key)?.unwrap();
+        assert!(drawing(&merged) == drawing(cuts[1 + count]));
+        log.confirm(&log.inventory())?;
+        drop(log);
+        for _ in 0..2 {
+            advance(&root, None).await?;
+        }
+        let log = open(&root)?;
+        assert_eq!(log.ids().len(), n + 1);
+        assert!(!log.needs_install(WRITER));
+        assert!(fs::read(&page)? == merged);
+        assert_eq!(fs::read(&index)?, tree(&merged));
+        drop(keep);
+    }
+    Ok(())
+}

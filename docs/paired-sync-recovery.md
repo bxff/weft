@@ -84,3 +84,15 @@ WEFT_REQUIRE_DBUS=1 cargo test --manifest-path device/Cargo.toml --locked -p rms
 ```
 
 These tests check the handoff and the actual signal stream. They do not simulate the vendor’s cloud or establish that a specific remote upload completed. Confirm delivery separately by comparing the receiving page to the expected signed result.
+
+## A pen save during an interrupted install
+
+Writing a page and recording that the write succeeded take two steps. In between, reMarkable can reopen the page, save new ink and update the index. The old resume code recognized a byte-for-byte append. A normal editor save can also update a page counter, repack erased strokes or omit an old blank. That was enough to leave two otherwise readable notebooks waiting for a receipt.
+
+The [recovery check](../device/revisions/src/ink/native/changes/restore/physical/rewrite.rs) reads the signed incoming page, the previous file and the editor's save. It requires the same layers, images and author identities. It checks the occupied stroke IDs even inside compact erasures. A new stroke must use a fresh clock. An existing stroke can disappear only with an explicit erasure. If the editor omitted an old blank, replaying the new strokes with the blank retained must reproduce the entire checkpoint. A changed pen bound to an editable shape cannot pass this check.
+
+The new strokes must give the same checkpoint from either starting file. This matters when both files look alike and the interrupted write left no evidence of which copy the editor opened. The check also compares drawing order. A swap is allowed only for supported pens whose padded strokes are disjoint. If the check runs out of work budget, sees an unknown pen in a swap or finds overlapping ink, it keeps the receipt pending.
+
+A stock update to the reading position can arrive in the meantime. We check each intervening catalogue and the current page and overlay. A changed page, asset, paper or restore invalidates the proof. After the file checks, the worker records the original delivery and captures the new ink through the normal save path. It never edits an old save. A second restart must produce zero additional saves.
+
+The [worker regression](../device/rmsyncd/src/encrypted/worker/tests/installation/crash/index.rs) stops a child process on each side of the index update, changes the page counter and writes more recorded pen input. It starts a new worker, checks the file and index, confirms the save and repeats the restart twice. [Native tests](../device/revisions/src/ink/native/tests/rewrite.rs) also cover a missing live pen, a clock reused in a gap, a shortened image erasure and a changed paper setting.
