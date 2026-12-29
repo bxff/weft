@@ -548,6 +548,20 @@ pub(super) struct Text<'a> {
 }
 
 impl<'a> Text<'a> {
+    // Only a complete observed column can show where the author placed
+    // a new command relative to unchanged letters. Sending the command
+    // alone loses the distinction between a snapshot and a later edit.
+    pub(super) fn introduces_stored_format(&self, old: &Self, table: &Table) -> bool {
+        self.runs.0.values().any(|r| {
+            let Links {
+                id, left, right, ..
+            } = r.links;
+            matches!(r.format, Some(1..=4))
+                && (left.1 >= id.1 || right.1 >= id.1)
+                && !old.runs.0.contains_key(&id)
+        }) && self.runs.stored(table)
+    }
+
     // A first pen save can split runs at existing insertions and write the
     // previously implicit default width. Check the characters and origins.
     pub(super) fn reflow_of(&self, old: &Self) -> bool {

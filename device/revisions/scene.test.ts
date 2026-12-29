@@ -363,8 +363,8 @@ test('new layers and independent visible registers retain their native author an
     expect([...merged.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(2)
 })
 
-test('pen edits preserve formatting when a marker names a missing clock or a tombstone', () => {
-    for (const code of [1, 3]) for (const endpoint of ['missing left', 'missing right', 'deleted', 'end']) {
+test('pen edits and checkpoint resume preserve the tablet’s formatting for missing, erased and future origins', () => {
+    for (const code of [1, 3]) for (const endpoint of ['missing left', 'missing right', 'deleted', 'end', 'future left', 'future right']) {
         const initial = RmDocument.empty(owner)
         createRootText(initial)
         const row = (clock: number, left: number, right: number, value: string | number | null, deletedLength = 0) => ({
@@ -374,10 +374,12 @@ test('pen edits preserve formatting when a marker names a missing clock or a tom
         // 990 is the second clock of the deleted run. It is still an anchor.
         if (endpoint === 'deleted') items.push(row(989, 0, 0, null, 2))
         items.push(row(1000, 0, 0, 'A'),
-            row(1010, endpoint === 'missing left' ? 990 : 0, 1000, code),
-            row(1011, 1000, endpoint === 'missing right' || endpoint === 'deleted' ? 990 : 0, code + 1))
+            row(1010, endpoint === 'missing left' ? 990 : endpoint === 'future left' ? 1100 : 0, 1000, code),
+            row(1011, 1000, endpoint === 'missing right' || endpoint === 'deleted' ? 990 : endpoint === 'future right' ? 1100 : 0, code + 1))
         const { base, local, head } = branches(initial)
-        const active = endpoint === 'deleted' || endpoint === 'end'
+        // A recorded Paper Pro export styles A for absent *earlier* clocks.
+        // A future marker remains inactive through unrelated ink changes.
+        const active = !endpoint.startsWith('future')
         const expected = { bold: active && code === 1, italic: active && code === 3 }
         const check = (doc: RmDocument) => {
             const text = doc.rootTextBlock!.text
@@ -390,7 +392,120 @@ test('pen edits preserve formatting when a marker names a missing clock or a tom
         check(replay(base, [local]).page!)
         const { page, checkpoint } = replay(base, [local, head], undefined, true)
         check(page!)
+        check(RmDocument.parse(guest_ink(page!.serialize())!))
         check(RmDocument.parse(checkpoint!, { readOnly: true }))
+    }
+})
+
+test('later literals cannot activate ignored styles after two independent pen saves', () => {
+    for (const side of ['open-left', 'open-right', 'close-left', 'close-right']) for (const second of [false, true]) {
+        const d = RmDocument.empty(owner)
+        createRootText(d)
+        const id = (clock: number) => crdtId(clock ? 1 : 0, clock)
+        const row = (clock: number, left: number, right: number, value: string | number) => ({
+            itemId: id(clock), leftId: id(left), rightId: id(right), value, deletedLength: 0,
+        })
+        d.rootTextBlock!.textItems.push(
+            row(1000, 0, 0, 'A'),
+            row(1010, side === 'open-left' ? 1100 : 0, side === 'open-right' ? 1100 : 1000, 1),
+            row(1011, side === 'close-left' ? 1100 : 1000, side === 'close-right' ? 1100 : 0, 2),
+            row(1100, 1000, 0, 'X'),
+        )
+        if (second) d.rootTextBlock!.textItems.push(
+            row(1200, 1100, 0, 'Y'), row(1210, 1100, 1200, 3), row(1211, 1200, 1400, 4),
+        )
+        const { base, local, head } = branches(d)
+        const check = (doc: RmDocument) => {
+            expect(linearizeRootText(doc.rootTextBlock!.text)[0]!.spans, side)
+                .toEqual([{ text: second ? 'AXY' : 'AX', bold: false, italic: false }])
+            expect(live(doc)).toHaveLength(2)
+        }
+        local.appendLine(line(20), { authorUuid: tablet })
+        head.appendLine(line(40), { authorUuid: relay })
+        const { pending, page, checkpoint } = replay(base, [local, head], undefined, true)
+        expect(pending, side).toEqual([])
+        check(page!)
+        check(RmDocument.parse(checkpoint!))
+        check(merge(base, local, head))
+    }
+})
+
+test('a stroke erase or competing moves retain chronological text and the surviving ink', () => {
+    const original = readFileSync(new URL('../../fixtures/format-origin-chronological.rm', import.meta.url))
+    for (const mode of ['erase', 'move', 'both move']) {
+        const d = RmDocument.parse(original)
+        const pen = d.appendLine(line(10), { authorUuid: owner })
+        const { base, local, head } = branches(d)
+        local.tombstone(pen.itemId)
+        if (mode !== 'erase') local.appendLine({ ...line(20), moveId: pen.itemId }, { authorUuid: tablet })
+        const move = mode === 'both move'
+        if (move) head.tombstone(pen.itemId)
+        head.appendLine({ ...line(30), moveId: move ? pen.itemId : null }, { authorUuid: relay })
+        const { pending, page, checkpoint } = replay(base, [local, head], undefined, true)
+        expect(pending).toEqual([])
+        const visible = (doc: RmDocument) => [...doc.tree().walk()]
+            .flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])
+        const joined = merge(base, local, head)
+        expect(visible(joined)).toHaveLength(mode === 'move' ? 2 : 1)
+        for (const doc of [page!, RmDocument.parse(checkpoint!), joined]) {
+            expect(linearizeRootText(doc.rootTextBlock!.text)[0]!.spans, mode)
+                .toEqual([{ text: 'A', bold: false, italic: false }])
+            expect(visible(doc), mode).toEqual(visible(joined))
+        }
+    }
+})
+
+test('introducing formatting to existing text keeps the observed position of the original letter', () => {
+    for (const code of [1, 3]) for (const left of [false, true]) for (const stored of [false, true]) {
+        const d = RmDocument.empty(owner)
+        createRootText(d)
+        const id = (clock: number) => crdtId(clock ? 1 : 0, clock)
+        const row = (clock: number, a: number, b: number, value: string | number) => ({
+            itemId: id(clock), leftId: id(a), rightId: id(b), value, deletedLength: 0,
+        })
+        d.rootTextBlock!.textItems.push(row(1000, 0, 0, 'A'))
+        const { base, local, head } = branches(d)
+        const items = local.rootTextBlock!.textItems
+        items.splice(stored ? 0 : 1, 0, row(1010, left ? 1100 : 0, 1000, code))
+        items.push(row(1011, 1000, left ? 0 : 1100, code + 1))
+        head.appendLine(line(20), { authorUuid: tablet })
+        for (const saves of [[local], [local, head]]) {
+            const { pending, checkpoint } = replay(base, saves, undefined, true)
+            expect(pending).toEqual([])
+            const page = RmDocument.parse(checkpoint!)
+            expect(linearizeRootText(page.rootTextBlock!.text)[0]!.spans).toEqual([
+                { text: 'A', bold: stored && code === 1, italic: stored && code === 3 },
+            ])
+            expect(live(page)).toHaveLength(saves.length - 1)
+        }
+    }
+})
+
+// Recorded from the Paper Pro export of synthetic columns. The expected
+// characters and style bits come from the exported text and font names,
+// independently of both linearizeRootText and the revision engine.
+test('inking either side of an archived format boundary preserves the exported text', () => {
+    const bytes = readFileSync(new URL('../../fixtures/format-boundaries.json.gz', import.meta.url))
+    const cases: [string, string, [string, number][]][] = JSON.parse(new TextDecoder().decode(Bun.gunzipSync(bytes)))
+    expect(new Set(cases.map(([name]) => name)).size).toBe(272)
+    for (const [name, encoded, expected] of cases) {
+        const base = Buffer.from(encoded, 'base64')
+        const local = RmDocument.parse(base), head = RmDocument.parse(base)
+        const check = (doc: RmDocument) => {
+            const paragraphs = linearizeRootText(doc.rootTextBlock!.text)
+            const letters = paragraphs.flatMap(p => p.spans.flatMap(s =>
+                Array.from(s.text, c => [c, Number(s.bold) + 2 * Number(s.italic)])))
+            expect(letters, name).toEqual(expected)
+        }
+        check(local)
+        local.appendLine(line(20), { authorUuid: tablet })
+        head.appendLine(line(40), { authorUuid: relay })
+        const { page, checkpoint, pending } = replay(base, [local, head], undefined, true)
+        expect(pending, name).toEqual([])
+        for (const doc of [page!, RmDocument.parse(checkpoint!, { readOnly: true })]) {
+            check(doc)
+            expect(live(doc), name).toHaveLength(2)
+        }
     }
 })
 

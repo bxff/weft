@@ -33,15 +33,37 @@ impl Runs<'_> {
         let a = mate.links.left;
         let b = mate.links.right;
         let known = if left == future { right } else { left };
-        let body = covering(spans, a)?;
-        require(
-            mate.format == Some(expected)
-                && b == (a.0, a.1 + 1)
-                && covering(spans, b) == Some(body)
-                && covering(spans, known) == Some(body)
-                && !self.0[&body].value.is_empty()
-                && if opening { known <= a } else { known >= b },
-        )?;
+        let body = covering(spans, known)?;
+        require(mate.format == Some(expected) && !self.0[&body].value.is_empty())?;
+        if opening && b == END {
+            // The style ends at the last character, so there is no
+            // interior cut. Require both ends of the original literal
+            // and the independent row appended to it below.
+            require(
+                left == future
+                    && known == body
+                    && a == (body.0, spans[&body] - 1)
+                    && self.0.contains_key(&future),
+            )?;
+        } else if !opening && right == future && b == body && self.0[&body].links.left == a {
+            // The opener is between adjacent literals, not inside one.
+            // Check the two sides meet at the same character boundary.
+            let previous = covering(spans, a)?;
+            require(
+                previous != body
+                    && !self.0[&previous].value.is_empty()
+                    && a.1 + 1 == spans[&previous]
+                    && self.0[&previous].links.right == END
+                    && covering(spans, future).is_none(),
+            )?;
+        } else {
+            require(
+                b == (a.0, a.1 + 1)
+                    && covering(spans, a) == Some(body)
+                    && covering(spans, b) == Some(body)
+                    && if opening { known <= a } else { known >= b },
+            )?;
+        }
         if let Some(start) = covering(spans, future) {
             // Only an independent literal or deletion appended after
             // the body. No reciprocal link or command dependencies.
@@ -79,6 +101,49 @@ impl Runs<'_> {
 }
 
 impl TextOrder {
+    // A chronologically written column can contain a style operation
+    // that was ignored at insertion time. Reordering the commands around
+    // their letters can make it look like a stored (already styled) snapshot.
+    // Recover only the physical order, never a replacement command.
+    pub(in crate::ink::native) fn chronology(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        require(self.snapshots.is_empty() && self.split.is_empty())?;
+        let mut rest = bytes.strip_prefix(HEADER)?;
+        // Skip ink-only pages without decoding any strokes.
+        let (start, end, root) = loop {
+            let start = bytes.len() - rest.len();
+            let frame = crate::codec::read_frame(&mut rest)?;
+            if frame.header[3] == 7 {
+                break (start, bytes.len() - rest.len(), frame);
+            }
+        };
+        let table = authors(bytes)?;
+        let slots = Slots::new(&table, &table)?;
+        let mut remaining = MAX_RECORDS;
+        let mut text = Text::read(root.header, root.payload, &slots, &mut remaining)?;
+        require(!text.has_extra() && text.runs.0.keys().all(|(slot, _)| table.contains_key(slot)))?;
+        require(text.runs.stored(&table))?;
+        // No marker is removed. Even a command used as an anchor must
+        // retain its exact clock, payload and links.
+        require(text.runs.0.values().any(|r| {
+            let Links {
+                id, left, right, ..
+            } = r.links;
+            matches!(r.format, Some(1..=4)) && (left.1 >= id.1 || right.1 >= id.1)
+        }))?;
+        let mut writer = Writer::default();
+        text.write(&mut writer);
+        require(writer.data == bytes[start..end])?;
+        text.runs
+            .0
+            .sort_unstable_by_key(|&(slot, clock), _| (clock, table[&slot]));
+        let mut out = Writer::default();
+        out.data.extend_from_slice(&bytes[..start]);
+        text.write(&mut out);
+        require(out.data.len() == end)?;
+        out.data.extend_from_slice(&bytes[end..]);
+        Some(out.data)
+    }
+
     pub(in crate::ink::native) fn observe(&mut self, text: &Text, table: &Table) {
         if text.runs.stored(table) {
             self.snapshots.insert(
@@ -205,7 +270,7 @@ impl TextOrder {
                 && ((left.1 >= id.1 && right == END) || (right.1 >= id.1 && left == END))
         })?;
         runs.pair_inside_literal(close)?;
-        self.intact(
+        let count = self.intact(
             runs,
             table,
             Anchors {
@@ -213,6 +278,8 @@ impl TextOrder {
                 styles: &text.styles,
             },
         )?;
+        // Omission on a later native rewrite proves just one pair.
+        require(count == 1)?;
         Some(id)
     }
 
@@ -359,12 +426,14 @@ impl TextOrder {
     // would retain it, potentially changing the styling. Keep all records
     // in their original order only if both readings agree on every other
     // clock, including deletion and formatting.
-    fn intact(&self, runs: &Runs, table: &Table, anchors: Anchors<'_>) -> Option<()> {
+    fn intact(&self, runs: &Runs, table: &Table, anchors: Anchors<'_>) -> Option<usize> {
         require(self.snapshots.is_empty() && self.split.is_empty() && !runs.stored(table))?;
         let spans: Ranges = runs.0.iter().map(|(&k, r)| (k, r.end())).collect();
         let mut cuts = BTreeSet::new();
         let mut interior = false;
-        let mut exception = None;
+        let mut exceptions = BTreeSet::new();
+        let mut erase = None;
+        let mut single_only = false;
         for run in runs.0.values() {
             let Links {
                 id, left, right, ..
@@ -377,7 +446,7 @@ impl TextOrder {
                         || matches!(run.format, Some(1..=4))),
             )?;
             if left.1 >= id.1 || right.1 >= id.1 {
-                // One noncausal edge only. An absent older neighbour
+                // One noncausal edge per command. An absent older neighbour
                 // cannot turn a different, incomplete row into evidence.
                 let future = if left.1 >= id.1 { left } else { right };
                 require(
@@ -386,13 +455,17 @@ impl TextOrder {
                         && future.0 != 0
                         && future != id,
                 )?;
-                require(exception.replace((id, None)).is_none())?;
+                exceptions.insert(id);
                 if left == future && right == END {
                     require(covering(&spans, future).is_none())?;
                     runs.pair_inside_literal(run)?;
                 } else if left == future || future.0 == id.0 || covering(&spans, future).is_some() {
                     runs.interior_marker(run, &spans, future)?;
                     interior = true;
+                } else {
+                    // The older cross-author recovery proves just one
+                    // command. Keep the stricter check for compound cases.
+                    single_only = true;
                 }
                 continue;
             }
@@ -426,29 +499,27 @@ impl TextOrder {
                         && ((r.end() == target.1 && body.links.left == (target.0, target.1 - 1))
                             || (r.links.id.1 == body.end() && r.links.left == left))
                 }))?;
-                require(exception.replace((id, Some(target))).is_none())?;
+                require(erase.replace((id, target)).is_none())?;
+                exceptions.insert(id);
             }
         }
-        let (id, target) = exception?;
+        let count = exceptions.len();
+        require(count != 0 && (count == 1 || (erase.is_none() && !single_only)))?;
         // Even a hidden position can determine the placement of a
         // paragraph or handwriting attached to the text column.
-        require(
-            !anchors.styles.contains_key(&id)
-                && !anchors
-                    .layers
-                    .values()
-                    .any(|node| node.target(0x7c) == Some(id)),
-        )?;
-        require(target.is_some() || !cuts.is_empty())?;
+        self.unused(&mut exceptions, runs, table, anchors)?;
+        require(exceptions.len() == count)?;
+        require(erase.is_some() || interior || !cuts.is_empty())?;
         for run in runs.0.values() {
             let l = run.links;
             for (origin, after) in [(l.left, true), (l.right, false)] {
-                if origin == END || (target.is_none() && l.id == id && origin.1 >= id.1) {
+                if origin == END
+                    || (erase.is_none() && exceptions.contains(&l.id) && origin.1 >= l.id.1)
+                {
                     continue;
                 }
-                require(origin != id)?;
                 let start = covering(&spans, origin)?;
-                if target.is_none() {
+                if erase.is_none() {
                     // The browser uses individual UTF-16 positions in the
                     // projected graph. Keep a compact chain only between
                     // consecutive junctions, including one-sided origins.
@@ -464,7 +535,7 @@ impl TextOrder {
         let ordinary = runs
             .0
             .values()
-            .filter(|r| r.links.id != id)
+            .filter(|r| !exceptions.contains(&r.links.id))
             .map(item)
             .collect::<Vec<_>>();
         // Both compatibility paths must prove every possible split. An
@@ -473,7 +544,7 @@ impl TextOrder {
         require(runs.0.len() + cuts.len() <= MAX_RECORDS)?;
         let split = runs.partition(&cuts, false)?;
         let expected = crate::order::native_text_runs(&ordinary, &[]).ok()?;
-        let (rows, order) = if let Some(target) = target {
+        let (rows, order) = if let Some((id, target)) = erase {
             let rows = runs.0.values().map(item).collect::<Vec<_>>();
             let order = crate::order::native_tail_erase(&rows, key(id), key(target)).ok()?;
             (rows, order)
@@ -481,7 +552,7 @@ impl TextOrder {
             let rows = split.0.values().map(item).collect::<Vec<_>>();
             // A future left origin can close a cycle through the literal.
             // Compare the browser's *display* order against strict replay
-            // without this one unused command. Never serialize that order.
+            // without the unused commands. Never serialize that order.
             let order = match crate::order::native_text_runs(&rows, &[]) {
                 Err("Cyclic CRDT sequence origins") if interior => {
                     crate::order::sequence(&rows, false)
@@ -503,12 +574,16 @@ impl TextOrder {
             let id = rows[p.index].id;
             (p.offset..p.offset + p.len).map(move |j| (id.0, id.1 + j))
         };
-        let actual = order.iter().filter(|p| rows[p.index].id != key(id));
+        let omitted = exceptions.into_iter().map(key).collect::<BTreeSet<_>>();
+        let actual = order
+            .iter()
+            .filter(|p| !omitted.contains(&rows[p.index].id));
         require(
             actual
                 .flat_map(|r| ids(r, &rows))
                 .eq(expected.iter().flat_map(|r| ids(r, &ordinary))),
-        )
+        )?;
+        Some(count)
     }
 
     pub(super) fn arrange<'a>(

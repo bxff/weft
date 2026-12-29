@@ -4,9 +4,9 @@
 use super::*;
 
 // Bump when the same signed saves can legitimately produce a different
-// result. Version 2 corrects native text formatting. Save and checkpoint
-// encodings remain readable, so their wire rules must stay independent.
-const AGREEMENT_RULES: u8 = 2;
+// result. Version 3 preserves chronological formatting in the delivered
+// page. Save and checkpoint encodings are unchanged.
+const AGREEMENT_RULES: u8 = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +58,7 @@ impl Log {
         exact.update(&self.vault.scope);
         for name in self.keys("")?.iter().filter(|k| k.ends_with("/ink")) {
             let digest: [u8; 32] = match self.view(name, None)? {
-                delta::Cached::Page(p) => Sha256::digest(p.page()).into(),
+                delta::Cached::Page(p) => Sha256::digest(p.delivery_bytes()).into(),
                 delta::Cached::Original(bytes, _) => Sha256::digest(bytes).into(),
                 delta::Cached::Opaque(file) => file.digest(),
                 _ => return Err(INVALID),

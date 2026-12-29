@@ -226,6 +226,29 @@ impl NativeCheckpoint {
         &self.view.bytes
     }
 
+    // Old signatures include the canonical frame order. A different
+    // spelling on disk must reproduce this entire checkpoint on capture,
+    // including evidence that is invisible in the exported .rm.
+    fn physical_order(&self) -> Option<Vec<u8>> {
+        require(self.conversions.is_empty() && !self.has_omitted_format())?;
+        let bytes = self.view.evidence.text.chronology(self.page())?;
+        let observation = native_changes(Some(self.page()), &bytes)?;
+        require(native_apply(Some(self), &[observation])?.eq(self))?;
+        Some(bytes)
+    }
+
+    pub(crate) fn matches_delivery_digest(&self, digest: &[u8]) -> bool {
+        Sha256::digest(self.page()).as_slice() == digest
+            || self
+                .physical_order()
+                .is_some_and(|bytes| Sha256::digest(bytes).as_slice() == digest)
+    }
+
+    pub(crate) fn delivery_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        self.physical_order()
+            .map_or_else(|| self.page().into(), Into::into)
+    }
+
     // Empty rows generated for hidden rivals or split from a compact
     // erase do not certify an independent retirement of a revived pen.
     pub(crate) fn explicit_alias_erases(
@@ -334,7 +357,11 @@ impl NativeCheckpoint {
     // This spelling is never an alternative history or agreement hash.
     #[cfg(unix)]
     pub(crate) fn prior_projection(&self) -> Option<Vec<u8>> {
-        require(self.has_omitted_format() && native_apply(Some(self), &[]).as_ref() == Some(self))?;
+        if !self.has_omitted_format() {
+            self.physical_order()?;
+            return Some(self.page().to_vec());
+        }
+        require(native_apply(Some(self), &[]).as_ref() == Some(self))?;
         let sources = self
             .inputs()?
             .map(|(r, initial, frames)| Source::read(r, initial, frames))
@@ -1153,6 +1180,11 @@ fn observe(
             let mut any = false;
             let images_changed = page.images != old.images;
             let mut emitted_text = false;
+            let full_text = page.text.as_ref().is_some_and(|t| {
+                old.text
+                    .as_ref()
+                    .is_none_or(|prior| t.introduces_stored_format(prior, &table))
+            });
             for &record in &page.order {
                 let before = data;
                 let frame = read_block(&mut data)?;
@@ -1171,8 +1203,8 @@ fn observe(
                         let mut writer = Writer::default();
                         let text = page.text.as_ref()?;
                         match &old.text {
-                            Some(prior) => text.difference(prior).write(&mut writer),
-                            None => text.write(&mut writer),
+                            Some(prior) if !full_text => text.difference(prior).write(&mut writer),
+                            _ => text.write(&mut writer),
                         }
                         bytes.extend(writer.data);
                         emitted_text = true;
@@ -1199,7 +1231,7 @@ fn observe(
                     add_authors(&mut bytes, extra)?;
                 }
                 items::witness(&old, &page, &table, evidence)?;
-                if old.text.is_none() {
+                if full_text {
                     if let Some(t) = &page.text {
                         evidence.text.observe(t, &table);
                     }

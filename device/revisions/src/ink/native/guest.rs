@@ -168,8 +168,9 @@ fn export(names: Table, mut page: Page<'_>, size: usize) -> Option<Vec<u8>> {
     let page = Page { order, ..page };
     let bytes = page.write(&retained, &names, size)?;
     let view = changes::identity_apply(&[changes::native_changes(None, &bytes)?])?;
-    images::bindings(view.page())?;
-    Some(view.page().to_vec())
+    let public = view.delivery_bytes();
+    images::bindings(&public)?;
+    Some(public.into_owned())
 }
 
 // Check spans without expanding a native range into individual clocks.

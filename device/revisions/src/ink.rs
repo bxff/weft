@@ -157,7 +157,7 @@ pub fn merge_scene(
         ];
         let view = identity_apply(&records)?;
         require(images_bound(view.page(), verified))?;
-        return Some(view.page().to_vec());
+        return Some(view.delivery_bytes().into_owned());
     }
     native::merge(
         base,

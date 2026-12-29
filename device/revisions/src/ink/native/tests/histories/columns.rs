@@ -94,7 +94,7 @@ impl Column {
         self.build(None)
     }
 
-    fn build(self, boundary: Option<u64>) -> Vec<u8> {
+    fn build(self, boundary: Option<(u64, bool)>) -> Vec<u8> {
         let mut w = page(2);
         if self.photo {
             w.data = photo();
@@ -146,15 +146,19 @@ impl Column {
         let bounded;
         let mut body = s;
         let mut extra = None;
-        if let Some(seed) = boundary {
+        if let Some((seed, whole)) = boundary {
             let side = (seed % 4) as usize;
             author = 1 + (seed / 4 % 2) as Slot;
             let kind = seed / 8 % 4;
             let tail = first.1 + s.encode_utf16().count() as u64;
             bounded = format!("{s}!");
             body = &bounded;
-            ends[2] = (1, tail - 1);
-            ends[3] = (1, tail);
+            if whole {
+                ends = [END, first, (1, tail), END];
+            } else {
+                ends[2] = (1, tail - 1);
+                ends[3] = (1, tail);
+            }
             let clock = if kind == 3 && author != 1 {
                 // UUID 1 sorts before UUID 2 at the same clock.
                 self.clock + (side / 2) as u64
@@ -274,8 +278,9 @@ fn check_page(raw: Vec<u8>) -> Result<[Vec<u8>; 5], &'static str> {
             return Err("branch order changed checkpoint");
         }
     }
-    exchange::check_from(&raw, [&a, &b], combined.page())?;
-    Ok([raw, cp.page().to_vec(), a, b, combined.page().to_vec()])
+    let joined = combined.delivery_bytes().into_owned();
+    exchange::check_from(&raw, [&a, &b], &joined)?;
+    Ok([raw, cp.delivery_bytes().into_owned(), a, b, joined])
 }
 
 // A complete column can point beyond the current insertion clock even
@@ -291,14 +296,16 @@ fn format_boundary_histories() {
         let seed = first.unwrap_or(0).wrapping_add(offset);
         let mut c = Column::generate(seed);
         c.bold = seed / 32 % 2 == 0;
-        let [raw, checkpoint, _, _, joined] = check_page(c.build(Some(seed)))
-            .unwrap_or_else(|why| panic!("boundary seed {seed}: {why}"));
-        let before = read(&raw);
-        for bytes in [&checkpoint, &joined] {
-            assert!(
-                before.text == read(bytes).text,
-                "changed column in seed {seed}"
-            );
+        for whole in [false, true] {
+            let [raw, checkpoint, _, _, joined] = check_page(c.build(Some((seed, whole))))
+                .unwrap_or_else(|why| panic!("boundary seed {seed} whole {whole}: {why}"));
+            let before = read(&raw);
+            for bytes in [&checkpoint, &joined] {
+                assert!(
+                    before.text == read(bytes).text,
+                    "changed column in seed {seed} whole {whole}"
+                );
+            }
         }
     }
 }

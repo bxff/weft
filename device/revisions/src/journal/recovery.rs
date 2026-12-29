@@ -46,26 +46,29 @@ impl Journal {
         observed: &[u8],
         parent: &[u8],
     ) -> Option<Vec<u8>> {
-        if observed.len() <= projected.len() || observed.starts_with(projected) {
+        if observed.len() < projected.len() || observed.starts_with(projected) {
             return None;
         }
         // Ordinary pen saves must not trigger a second replay of the
-        // installed page. Only a larger root text frame can contain the
-        // missing formatting command. The full proof below is still required.
-        fn text_size(bytes: &[u8]) -> Option<usize> {
+        // installed page. A displaced command changes the order of rows
+        // without changing their size. An omitted command shortens the
+        // frame. Neither case is authoritative without the signed replay.
+        fn column(bytes: &[u8]) -> Option<&[u8]> {
             let mut rest = bytes.strip_prefix(crate::codec::HEADER)?;
             while let Some(frame) = crate::codec::read_frame(&mut rest) {
                 if frame.header[3] == 7 {
-                    return Some(frame.payload.len());
+                    return Some(frame.payload);
                 }
             }
             None
         }
-        if text_size(observed)? <= text_size(projected)? {
+        let old = column(observed)?;
+        let new = column(projected)?;
+        if old.len() < new.len() || old == new {
             return None;
         }
         let signed = self.log.archived_ink(pin, key).ok()?;
-        if signed.page() != projected {
+        if signed.delivery_bytes().as_ref() != projected {
             return None;
         }
         let prior = signed.prior_projection()?;

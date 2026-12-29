@@ -335,10 +335,11 @@ impl Journal {
                     // The native editor can finish the correction itself.
                     // Do not sign a deletion for its omitted formatting row.
                     if let Some(page) = self.prior_entry(&copy.view, &key)? {
-                        if crate::ink::native_changes(Some(page.page()), &physical)
+                        let delivered = page.delivery_bytes();
+                        if crate::ink::native_changes(Some(&delivered), &physical)
                             .is_some_and(|edit| edit.is_empty())
                         {
-                            before = Some(page.page().to_vec());
+                            before = Some(delivered.into_owned());
                         }
                     }
                 }

@@ -527,7 +527,7 @@ impl Journal {
         // Existing installs update only the digest, leaving the editor's old
         // size and load time intact. Never search arbitrary older versions.
         let base = self.log.archived_ink(&prior.tag, key).ok()?;
-        if Sha256::digest(base.page()).as_slice() == digest {
+        if base.matches_delivery_digest(digest) {
             return Some(());
         }
         // Reconstructing a pre-orientation file needs a stronger proof.
