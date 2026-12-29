@@ -18,8 +18,13 @@ async function control() {
     const path = process.env.WEFT_TEST_COLOR_READBACK
     if (path) {
         const buffer = await readFile(path)
-        expect(createHash('sha256').update(buffer).digest('hex')).toBe('0f094600520bffb4de98ea65f9edf26c7c32aeb97ca3243f91075e9d02d99707')
-        return { buffer, count: 1120 }
+        const sha = createHash('sha256').update(buffer).digest('hex')
+        // Physical compact lettering page. Its last line of type sits
+        // lower than the palette fixture, above the same isolated pen.
+        if (sha === '2d5e30bee4e6a48df89bee99a5229e20be6e218a0bd76baa5236c0b55a093cc0')
+            return { buffer, count: 157, below: 520 }
+        expect(sha).toBe('0f094600520bffb4de98ea65f9edf26c7c32aeb97ca3243f91075e9d02d99707')
+        return { buffer, count: 1120, below: 450 }
     }
     return syntheticControl()
 }
@@ -42,7 +47,7 @@ function syntheticControl() {
         }], { authorUuid })
     }
     for (const block of doc.blocks) if (block.type === 'sceneLineItem') block.version = { min: 2, current: 2 }
-    return { buffer: Buffer.from(doc.serialize()), count: 2 }
+    return { buffer: Buffer.from(doc.serialize()), count: 2, below: 450 }
 }
 
 const saved = (page: Page) => downloadProjection(page, { privatePage: !!process.env.WEFT_TEST_COLOR_READBACK })
@@ -74,7 +79,7 @@ function portable({ bytes, strokes }: Awaited<ReturnType<typeof downloadProjecti
 test('native v2 ink imports, moves and syncs without disturbing existing paint', async ({ page, browser }) => {
     test.setTimeout(240_000)
     const key = await createLibrary(page)
-    const { buffer, count } = await control()
+    const { buffer, count, below } = await control()
     await page.getByLabel('Import files').setInputFiles({ name: 'Return.rm', mimeType: 'application/octet-stream', buffer })
     await openEditor(page, 'Return')
     const first = await saved(page)
@@ -90,17 +95,17 @@ test('native v2 ink imports, moves and syncs without disturbing existing paint',
     let moved = first
     await freshEditor(browser, key, 'Return', async other => {
         expect((await saved(other)).bytes.equals(buffer)).toBe(true)
-        await other.evaluate(() => {
+        await other.evaluate(y => {
             const { editor } = window as unknown as Debug
             const all = editor.getCurrentPageShapes()
-            const marks = all.filter(s => s.type === 'draw' && s.y > 450)
+            const marks = all.filter(s => s.type === 'draw' && s.y > y)
             if (marks.length !== 1 || all.some(s => s.type !== 'draw')) throw Error('Unexpected native ink set ' + marks.length + '/' + all.length)
             const pen = marks[0]!
             editor.markHistoryStoppingPoint('Move the stock pen stroke')
             editor.select(pen.id)
             editor.updateShape({ type: 'draw', id: pen.id, x: pen.x + 32, y: pen.y - 12 })
             editor.selectNone()
-        })
+        }, below)
         moved = await saved(other)
         const colors = (p: typeof first) => portable(p).filter(s => s.argb !== undefined)
         expect(isDeepStrictEqual(colors(moved), colors(first))).toBe(true)

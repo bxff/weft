@@ -75,9 +75,13 @@ export function sampleScreen(screen: Buffer, crop: Crop) {
 }
 
 export function compareRegions(sdk: Buffer, actual: Buffer, { width, height }: Crop,
-    { channel = 0, threshold = 171, dx = 24, dy = 18 } = {}) {
-    const dark = (p: Buffer, x: number, y: number) =>
-        x >= 0 && x < width && y >= 0 && y < height && p[3 * (x + y * width) + channel]! < threshold
+    { channel = 0, minimum = false, threshold = 171, dx = 24, dy = 18 } = {}) {
+    const dark = (p: Buffer, x: number, y: number) => {
+        if (x < 0 || x >= width || y < 0 || y >= height) return false
+        const index = 3 * (x + y * width)
+        const value = minimum ? Math.min(p[index]!, p[index + 1]!, p[index + 2]!) : p[index + channel]!
+        return value < threshold
+    }
     const near = (p: Buffer, x: number, y: number) => {
         for (let i = -2; i <= 2; i++) for (let j = -2; j <= 2; j++) if (dark(p, x + i, y + j)) return true
         return false
