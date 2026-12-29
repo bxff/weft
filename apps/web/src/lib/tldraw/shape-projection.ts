@@ -18,7 +18,7 @@ import { arrowRuns, geometryRuns, splitDashRun, type PathRun } from './vector-pa
 
 export const STROKE_SIZES: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
 export const RETRY_TEXT_PROJECTION = Symbol('retry-text-projection')
-export const legacyProjections = ['scanlines', true, 'v10', 'v11', 'v12', 'v13', 'v15'] as const
+export const legacyProjections = ['separate', 'scanlines', true, 'v10', 'v11', 'v12', 'v13', 'v15'] as const
 type LegacyProjection = false | typeof legacyProjections[number]
 
 /** Both web edits and headless writes use the same native strokes, part
@@ -40,7 +40,9 @@ export class ShapeInkProjector {
     ) {}
 
     project(shape: TLShape): GlyphPart[] | null | typeof RETRY_TEXT_PROJECTION {
-        const previous = !this.source.editor && this.source.legacyProjection
+        const revision = !this.source.editor && this.source.legacyProjection
+        const previous = revision === 'separate' || revision === 'scanlines' ? false : revision
+        const join = !revision && mayJoinPasses(shape.type, shape.props)
         const legacy = previous === true || previous === 'v10' ? 'legacy' : undefined
         switch (shape.type) {
             case 'draw':
@@ -61,7 +63,7 @@ export class ShapeInkProjector {
                     return [{ partKey: 'whole', strokes: [ink] }]
                 }
                 const { fill, dash, scale = 1 } = shape.props
-                const parts = contour.length ? shapeFill([contour], fill, ink.color, scale, toRm, 'nonzero', legacy) : []
+                const parts = contour.length ? shapeFill([contour], fill, ink.color, scale, toRm, 'nonzero', legacy, false, join) : []
                 if (dash === 'none') return parts
                 ink.argb = strokeColor(ink.color)
                 if (!tap && (dash === 'dashed' || dash === 'dotted')) {
@@ -118,9 +120,9 @@ export class ShapeInkProjector {
                         shape.type === 'note' ? 'note' : fill, color, scale, toRm, 'evenodd',
                         (!previous || previous === 'v12') && narrowFill(shape.type, shape.props) ? 'narrow' :
                             legacy ?? fillGridAxis(shape.type, this.transform, shape.props),
-                        (!previous || previous === 'v15') && narrowPattern(shape.type, shape.props))
+                        (!previous || previous === 'v15') && narrowPattern(shape.type, shape.props), join)
                     : closed.flatMap(head => shapeFill([head.points], fill, color, scale, toRm, 'evenodd',
-                        !previous && smallPatternHead(shape.type, shape.props) ? { headWidth: width } : legacy))
+                        !previous && smallPatternHead(shape.type, shape.props) ? { headWidth: width } : legacy, false, join))
                         .map((part, i) => ({ ...part, partKey: 'fill:' + i }))
                 const label = extractPlainText(shape.props as { richText?: unknown; text?: string })
                 const showLabel = needsLabel(shape, label)
@@ -348,6 +350,17 @@ function mayHaveDetails(type: TLShape['type'], props: object) {
     return dash === 'draw' || (geo !== 'rectangle' && geo !== 'check-box' && geo !== 'x-box')
 }
 
+function mayJoinPasses(type: TLShape['type'], props: object) {
+    if (!mayHaveDetails(type, props)) return false
+    return type !== 'arrow' || hasClosedHead(props)
+}
+
+function hasClosedHead(props: object) {
+    const { arrowheadStart, arrowheadEnd } = props as TLShape<'arrow'>['props']
+    return [arrowheadStart, arrowheadEnd].some(
+        head => head === 'triangle' || head === 'inverted' || head === 'diamond' || head === 'square' || head === 'dot')
+}
+
 // At full fill width, retain the established contour and detail passes.
 // Narrow nonrectangular shapes can still have room for a one-unit nib.
 function narrowFill(type: TLShape['type'], props: object) {
@@ -364,9 +377,8 @@ function narrowPattern(type: TLShape['type'], props: object) {
 
 function smallPatternHead(type: TLShape['type'], saved: object) {
     if (type !== 'arrow') return false
-    const { size, fill, arrowheadStart, arrowheadEnd } = saved as TLShape<'arrow'>['props']
-    return size === 's' && fill === 'pattern' && [arrowheadStart, arrowheadEnd].some(
-        head => head === 'triangle' || head === 'inverted' || head === 'diamond' || head === 'square' || head === 'dot')
+    const { size, fill } = saved as TLShape<'arrow'>['props']
+    return size === 's' && fill === 'pattern' && hasClosedHead(saved)
 }
 
 export function projectionRevision(type: TLShape['type'], t: Mat, saved: object, route?: unknown,
@@ -384,9 +396,11 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
     // filtered details and the original cuts. Preserve both on verification.
     // Earlier labels used scan rows, including on the latest arrowheads
     // and checks. Verify their full body revision independently of the text.
-    const compact = !legacyProjection && labeled
-    if (legacyProjection === 'scanlines') legacyProjection = false
+    const joined = !legacyProjection && mayJoinPasses(type, saved)
+    const compact = (!legacyProjection || legacyProjection === 'separate') && labeled
+    if (legacyProjection === 'scanlines' || legacyProjection === 'separate') legacyProjection = false
     const version = () => {
+        if (joined) return 21
         if (compact) return 20
         if (!legacyProjection && smallPatternHead(type, saved)) return 19
         if (!legacyProjection && type === 'draw' && 'dash' in saved &&

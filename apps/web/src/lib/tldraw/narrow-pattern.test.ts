@@ -63,17 +63,23 @@ test('a narrow pattern leaves editable strokes inside the rotated shape and SDK 
 
 test('narrow patterns verify earlier paper strokes and preserve ordinary pattern ownership', () => {
     // Unmodified projections from the grid and narrow-fill revisions.
-    for (const [geo, key, hashes] of [
-        ['rectangle', 'bc719581', ['2:59fa4d95']],
-        ['triangle', '62dc2d25', ['2:14fe8130', '2:69bf1c2f']],
-        ['star', 'c2eaa05', ['2:1e610d12', '2:6fe64c6a']],
+    for (const [geo, key, hashes, separateKey] of [
+        ['rectangle', 'bc719581', ['2:59fa4d95'], 'ee68fe93'],
+        ['triangle', '62dc2d25', ['2:14fe8130', '2:69bf1c2f'], '44d11cbe'],
+        ['star', 'c2eaa05', ['2:1e610d12', '2:6fe64c6a'], '79f9cffa'],
     ] as const) {
         const obj = shape(geo, 1.15, 1)
         const verified = project(obj, key), current = project(obj)
         expect(verified.renderRevision).toBe(key)
         expect(verified.parts.map(p => hashStrokes(p.strokes))).toEqual([...hashes])
         expect(current.renderRevision).not.toBe(key)
-        expect(current.parts.slice(0, verified.parts.length)).toEqual(verified.parts)
+        const separate = project(obj, separateKey)
+        expect(separate.renderRevision).toBe(separateKey)
+        expect(separate.parts.slice(0, verified.parts.length)).toEqual(verified.parts)
+        expect(current.parts.at(-1)).toEqual(separate.parts.at(-1))
+        const paper = (parts: typeof current.parts) => parts.slice(0, -1).flatMap(p =>
+            p.strokes.flatMap(s => s.points.map(q => [q.x, q.y, q.width].join(',')))).sort()
+        expect(paper(current.parts)).toEqual(paper(separate.parts))
         expect(current.parts.at(-1)!.strokes.every(s => s.argb === ink)).toBe(true)
         expect(project(obj, 'unknown')).toEqual(current)
     }

@@ -89,6 +89,7 @@ export function fillWidth(extent: number) {
 export function shapeFill(
     contours: Xy[][], fill: string, color: string, scale: number, toRm: (p: Xy) => Xy,
     rule: 'nonzero' | 'evenodd' = 'evenodd', layout?: 'x' | 'y' | 'legacy' | 'narrow' | { headWidth: number }, finePattern = false,
+    compact = true,
 ): GlyphPart[] {
     if (fill === 'none' || !contours.length) return []
     const gridAxis = layout === 'x' || layout === 'y' ? layout : undefined
@@ -106,6 +107,12 @@ export function shapeFill(
     const argb = fillColor(color, fill)
     const parts: GlyphPart[] = []
     const wire = (n: number) => Math.fround(Math.round(n * 100) / 100)
+    const collapsed = (p: Xy, q: Xy) => wire(p.x) === wire(q.x) && wire(p.y) === wire(q.y)
+    // Drop unpaintable slivers before linking passes. Otherwise a buried
+    // one-point remnant could turn into a visible extra line.
+    const join = compact && layout !== 'legacy' ? {
+        keepDetail: (path: Xy[]) => path.length !== 2 || !collapsed(toRm(path[0]!), toRm(path[1]!)),
+    } : undefined
     const add = (paths: Iterable<Xy[]>, width: number, paint: number, pass?: 'x' | 'y' | 'detail') => {
         const ink = flatInk(color, paint)
         // A separate native stroke for every separated dash. Share provenance
@@ -115,9 +122,7 @@ export function shapeFill(
             const points = path.map(toRm)
             // An isolated fine pass has no native area if both ends encode
             // to one point. Keep primary passes and legacy ownership intact.
-            if (pass === 'detail' && points.length === 2 &&
-                wire(points[0]!.x) === wire(points[1]!.x) &&
-                wire(points[0]!.y) === wire(points[1]!.y)) continue
+            if (pass === 'detail' && points.length === 2 && collapsed(points[0]!, points[1]!)) continue
             if (!strokes.length || strokes.length === 128) {
                 if (parts.length >= budget / 128) throw tooLarge()
                 strokes = []
@@ -137,15 +142,20 @@ export function shapeFill(
     let width = fillWidth(extent)
     while (true) {
         const fine = Math.min(width, 2)
-        const { paths, details, tips } = insetContourFill(contours, width * RM_SCALE / 8, fine * RM_SCALE / 8,
-            rule, tipRadius)
+        const { paths, details, tips, joinedDetails } = insetContourFill(contours, width * RM_SCALE / 8, fine * RM_SCALE / 8,
+            rule, tipRadius, join)
         if (paths.length || width === 1) {
             const rectangle = width === 16 && gridAxis && contours.length === 1 && paths.length === 1 &&
                 contours[0]!.length === 5 && contours[0]!.every(p =>
                     (p.x === left || p.x === right) && (p.y === top || p.y === bottom))
-            add(paths, width, patterned ? paperColor : argb, rectangle ? gridAxis : undefined)
-            add(details, fine, patterned ? paperColor : argb, layout === 'legacy' ? undefined : 'detail')
-            if (tips.length) add(tips, 1, patterned ? paperColor : argb, 'detail')
+            const paint = patterned ? paperColor : argb
+            const broad = () => add(paths, width, paint, rectangle ? gridAxis : undefined)
+            // Draw fine turns first so the opaque interior also paints
+            // over their feather. Keep the original order if no turns were added.
+            if (!joinedDetails) broad()
+            add(details, fine, paint, layout === 'legacy' ? undefined : 'detail')
+            if (tips.length) add(tips, 1, paint, 'detail')
+            if (joinedDetails) broad()
             break
         }
         width = Math.floor(width / 2)

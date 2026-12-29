@@ -162,8 +162,9 @@ export function createHeadlessProjector(readFont: (family: ProjectionFamily) => 
         let geometry: Geometry2d | undefined
         let label: ReturnType<typeof plainLabel> | undefined
         const projector = new ShapeInkProjector(transform, () => geometry ??= bodyGeometry(shape), {
-            legacyProjection: legacyProjection === 'scanlines' ? false : legacyProjection ?? false,
-            label: (s, text) => label ??= plainLabel(s, text, fonts.get(projectionFamily(s)), transform, !!legacyProjection),
+            legacyProjection: legacyProjection ?? false,
+            label: (s, text) => label ??= plainLabel(s, text, fonts.get(projectionFamily(s)), transform,
+                !!legacyProjection && legacyProjection !== 'separate'),
         })
         const parts = projector.project(shape)
         if (!Array.isArray(parts)) throw Error('Cannot project this shape as native ink')

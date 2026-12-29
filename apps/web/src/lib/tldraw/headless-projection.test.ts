@@ -5,6 +5,7 @@ import { RM_SCALE } from '@weft/rm-ink'
 import { hashStrokes } from '../../../../../packages/sync-engine/src/apply-ops'
 import { createHeadlessProjector } from './headless-projection'
 import { projectionRevision } from './shape-projection'
+import { paperColor } from './native-paint'
 
 const origin = { id: 'shape:example', x: 15, y: -6, rotation: Math.PI / 2 }
 
@@ -51,6 +52,33 @@ test('plain text uses the regular face once, with stable glyph keys across TipTa
     const richText = { ...props.richText, attrs: { dir: 'auto' } }
     expect(project({ ...shape, props: { ...props, richText } })).toEqual(result)
     expect(reads).toEqual(['sans'])
+})
+
+test('pre-join solids retain exact fill hashes on verification, with and without compact text', () => {
+    const project = createHeadlessProjector(() => Uint8Array.from(readFileSync(
+        new URL('../../../static/fonts/ShantellSans.ttf', import.meta.url),
+    )).buffer)
+    const make = (label: string, geo: 'diamond' | 'rectangle') => ({
+        id: 'shape:sample', x: 0, y: 0, rotation: 0, type: 'geo' as const, props: {
+            ...GeoShapeUtil.prototype.getDefaultProps(), geo, w: 200, h: 200, fill: 'fill',
+            dash: 'none', color: 'black', richText: toRichText(label),
+        },
+    })
+    for (const [label, revision] of [['', '9a441aa0'], ['Bio', '89274e89']] as const) {
+        const shape = make(label, 'diamond')
+        const old = project(shape, revision)
+        expect(old.renderRevision).toBe(revision)
+        expect(old.parts.map(p => hashStrokes(p.strokes))).toEqual([
+            '2:b5e18960', '2:e5c47368', '2:9d538c12', '2:666a6cf9',
+            ...label ? ['2:435509b6', '2:f914aae6', '2:634fcf9f'] : [],
+        ])
+        const current = project(shape)
+        expect(current.renderRevision).not.toBe(revision)
+        expect(current.parts.filter(p => p.partKey.startsWith('fill:')).flatMap(p => p.strokes)).toHaveLength(2)
+        expect(current.parts.filter(p => p.partKey.startsWith('label:'))).toEqual(old.parts.slice(4))
+        expect(project(shape, 'abcdef01')).toEqual(current)
+        expect(project(make(label, 'rectangle')).renderRevision).toBe(label ? '647721f0' : '3f6e5b7a')
+    }
 })
 
 test('CLI geometry checks full letter width, including side bearings after rotation', () => {
@@ -107,6 +135,16 @@ test('note, outline and label paint keep the SDK colors even where the old pen p
     }
 })
 
+function expectJoinedHeads(current: ReturnType<ReturnType<typeof createHeadlessProjector>>, prior: typeof current) {
+    const paper = (projection: typeof current) => projection.parts.flatMap(p => p.strokes.filter(s => s.argb === paperColor))
+    const rest = (projection: typeof current) => projection.parts.flatMap(p => p.strokes.filter(s => s.argb !== paperColor))
+    const samples = (projection: typeof current) => paper(projection).flatMap(s => s.points.map(
+        p => [p.x, p.y, p.width, p.pressure].join(','))).sort()
+    expect(rest(current)).toEqual(rest(prior))
+    expect(samples(current)).toEqual(samples(prior))
+    expect(paper(current).length).toBeLessThan(paper(prior).length)
+}
+
 test('labeled arrows reproduce past shaft and glyph revisions while compacting new text', () => {
     const project = createHeadlessProjector(() =>
         Uint8Array.from(readFileSync(new URL('../../../static/fonts/ShantellSans.ttf', import.meta.url))).buffer)
@@ -147,12 +185,18 @@ test('labeled arrows reproduce past shaft and glyph revisions while compacting n
     expect(scanlines.renderRevision).toBe('931b5dab')
     expect(unmasked(scanlines)).toEqual(unmasked(project(filled, oldKey)))
     const body = (ink: ReturnType<typeof project>) => ink.parts.filter(p => !p.partKey.startsWith('label:'))
-    expect(body(project(filled))).toEqual(body(scanlines))
+    const separate = project(filled, 'e50bf3f5')
+    expect(separate.renderRevision).toBe('e50bf3f5')
+    expect(body(separate)).toEqual(body(scanlines))
+    expectJoinedHeads(project(filled), separate)
     const noShaft = { ...filled, props: { ...filled.props, dash: 'none' } }
     // Verify both earlier detail passes even when there is no shaft.
     const filtered = project(noShaft, 'd8cfc9ac')
     expect(filtered.renderRevision).toBe('d8cfc9ac')
-    expect(body(project(noShaft))).toEqual(body(filtered))
+    const separateHeads = project(noShaft, '8d344984')
+    expect(separateHeads.renderRevision).toBe('8d344984')
+    expect(body(separateHeads)).toEqual(body(filtered))
+    expectJoinedHeads(project(noShaft), separateHeads)
     expect(project(noShaft, 'd726728d').renderRevision).toBe('d726728d')
 })
 
@@ -223,7 +267,11 @@ test('a pattern clipped to the rims of two heads keeps earlier fill, shaft and l
         expect(prior.parts.filter(p => !p.strokes.some(s => s.argb === 0xff6681ee)).map(p => hashStrokes(p.strokes)))
             .toEqual(previous.parts.map(p => hashStrokes(p.strokes)))
         const body = (ink: typeof current) => ink.parts.filter(p => !p.partKey.startsWith('label:'))
-        expect(body(current)).toEqual(body(prior))
+        const revision = label ? '14c82720' : '38dca7e6'
+        const separate = project(input, revision)
+        expect(separate.renderRevision).toBe(revision)
+        expect(body(separate)).toEqual(body(prior))
+        expectJoinedHeads(current, separate)
         if (label) expect(current.parts.slice(-2).map(p => p.strokes.length)).toEqual([1, 1])
     }
 })
