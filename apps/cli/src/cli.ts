@@ -1262,6 +1262,14 @@ function showHistory(result: string) {
     else if (Number.isSafeInteger(paired) && paired > 0) {
         console.log(`${paired} reMarkable ${paired === 1 ? 'copy is' : 'copies are'} still pending. Keep both libraries until they match.`)
     }
+    const registrations = state?.registrationPending
+    if (Number.isSafeInteger(registrations) && registrations > 0) {
+        console.log(registrations === 1
+            ? '1 notebook is waiting for validation before its first upload.'
+            : `${registrations} notebooks are waiting for validation before their first upload.`)
+        console.log('Missing images can delay registration. Keep the original files until the upload completes.')
+        if (pending === 0) return
+    }
     if (pending === undefined || pending !== null && (!Number.isSafeInteger(pending) || pending < 0)) return
     if (pending === 0) return console.log('Offline history is ready for registered notebooks.')
     console.log(pending === null ? 'Checking the library.' :

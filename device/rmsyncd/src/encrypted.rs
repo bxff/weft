@@ -108,6 +108,7 @@ struct Progress {
     scanned: bool,
     stock_pending: bool,
     paired_pending: Option<usize>,
+    registration_pending: usize,
     refused: Option<relay::StorageLimit>,
     // The editor and stopped stock copy are scanned independently.
     // Key by document so one missing file counts once. A true value means
@@ -145,6 +146,9 @@ impl OfflineHistory {
             health["uploadPaused"] = serde_json::json!(reason);
         }
         health["historyPending"] = progress.scanned.then_some(pending.len()).into();
+        if progress.registration_pending > 0 {
+            health["registrationPending"] = progress.registration_pending.into();
+        }
         let oversized = pending.values().filter(|&&large| large).count();
         if oversized > 0 {
             health["sourceOversized"] = oversized.into();

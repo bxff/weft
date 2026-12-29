@@ -155,6 +155,7 @@ fn delayed_photo_invalidates_a_pending_notebook_without_another_pen_edit() -> io
     assert!(pending.upload.is_none());
     // The bounded retry still revalidates a persistently broken tip.
     pending.checked.as_mut().unwrap().retry = Some(std::time::Instant::now());
+    assert!(pending.validation_pending());
     assert!(pending.candidate(doc, None).is_err());
     assert!(pending.checked.as_ref().unwrap().retry.unwrap() > deadline);
     // The scheduling cache is not a receipt and does not survive restart.
@@ -174,6 +175,7 @@ fn delayed_photo_invalidates_a_pending_notebook_without_another_pen_edit() -> io
         [Ok((format!("{page}/{photo}"), png.to_vec()))],
         || Ok(()),
     )?;
+    assert!(!pending.validation_pending());
     assert!(!pending.validation_deferred(deadline - Duration::from_secs(1)));
     assert!(pending.candidate(doc, None)?.is_some());
     assert!(pending.checked.as_ref().unwrap().retry.is_none());
@@ -366,6 +368,21 @@ impl Pending {
                     .and_then(|log| log.live_head(&self.library))
                     .is_some_and(|tip| tip == check.tip)
         })
+    }
+
+    // An expired deadline permits another check. It cannot clear a
+    // failure. Keep the last result visible while the writer is busy,
+    // until we can observe a new selection or a handoff.
+    fn validation_pending(&self) -> bool {
+        let (Some(log), Some(check)) = (&self.log, &self.checked) else {
+            return false;
+        };
+        self.target.is_none()
+            && self.joined.is_none()
+            && check.retry.is_some()
+            && log.try_lock().map_or(true, |log| {
+                log.live_head(&self.library).as_ref() == Some(&check.tip)
+            })
     }
 
     fn candidate(
@@ -774,8 +791,22 @@ impl Directory {
                 _ => (),
             }
         }
+        // Local capture can be complete before a notebook passes its
+        // first publication checks. Sample both copies even when offline.
+        let registration_pending = self
+            .local
+            .books
+            .iter()
+            .filter(|(doc, pending)| {
+                pending.validation_pending()
+                    && !registered.contains(&doc.to_ascii_lowercase())
+                    && !self.hidden.contains(*doc)
+                    && !(pending.stock && self.trash[1].contains_key(*doc))
+            })
+            .count();
         {
             let mut progress = self.offline.0.lock().unwrap();
+            progress.registration_pending = registration_pending;
             progress.scanned = true;
             progress.skipped[side] = skipped;
         }
@@ -912,6 +943,24 @@ async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo(
     let writer = registry.lock().unwrap()[doc].1.clone();
     tokio::time::timeout(Duration::from_secs(4), root.received.notified()).await?;
     assert!(scan(&mut dir, &[])?.is_empty());
+    let health = |dir: &Directory| {
+        let mut report = serde_json::json!({});
+        dir.offline.report(&mut report);
+        report
+    };
+    assert_eq!(
+        health(&dir),
+        serde_json::json!({"historyPending":0,"registrationPending":1})
+    );
+    // A worker holding the journal must not hide the last failed check
+    // or delay the next scan while it records a possible fix.
+    {
+        let journal = dir.local.books[doc].log.clone().unwrap();
+        let _writing = journal.lock().unwrap();
+        assert!(scan(&mut dir, &[])?.is_empty());
+        assert_eq!(health(&dir)["registrationPending"], 1);
+        assert!(dir.enrollment_due());
+    }
     let before = writer.report_state();
     assert!(before.1 && before.2);
     assert_eq!(dir.enrolling(), 1);
@@ -928,6 +977,7 @@ async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo(
             }
         }
         assert_eq!(passes, expected);
+        assert_eq!(health(&dir)["registrationPending"], 1);
     }
     dir.retry_listing = true;
     assert_eq!(dir.scan_interval(true), Duration::from_secs(1));
@@ -954,6 +1004,7 @@ async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo(
     let listed = scan(&mut dir, &[])?;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].document, other);
+    assert_eq!(health(&dir)["registrationPending"], 1);
     let other_writer = registry.lock().unwrap()[other].1.clone();
     {
         let mut log = dir.local.books[other].log.as_ref().unwrap().lock().unwrap();
@@ -990,7 +1041,19 @@ async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo(
     waiting.target = Some(target);
     assert_eq!(dir.scan_interval(false), Duration::from_secs(1));
     assert_eq!(dir.scan_interval(true), Duration::from_secs(1));
+    assert!(scan(&mut dir, &listed)?.is_empty());
+    assert!(health(&dir)["registrationPending"].is_null());
     dir.local.books.get_mut(doc).unwrap().target = None;
+    dir.hidden.insert(doc.into());
+    assert!(scan(&mut dir, &listed)?.is_empty());
+    assert!(health(&dir)["registrationPending"].is_null());
+    dir.hidden.remove(doc);
+    let mut registered = listed[0].clone();
+    registered.document = doc.into();
+    assert!(scan(&mut dir, &[listed[0].clone(), registered])?.is_empty());
+    assert!(health(&dir)["registrationPending"].is_null());
+    assert!(scan(&mut dir, &listed)?.is_empty());
+    assert_eq!(health(&dir)["registrationPending"], 1);
     assert_eq!(dir.scan_interval(false), Duration::from_secs(30));
     assert_eq!(dir.scan_interval(true), Duration::from_secs(10));
     for page in [a, b] {
@@ -1003,10 +1066,12 @@ async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo(
             // One photo is still absent. No status bit changed, yet the
             // first verified append woke validation and armed it again.
             assert_eq!(writer.report_state(), before);
+            assert_eq!(health(&dir)["registrationPending"], 1);
             assert!(ready.is_empty());
             assert_eq!(dir.scan_interval(true), Duration::from_secs(10));
         } else {
             assert_eq!(ready.len(), 1);
+            assert_eq!(health(&dir), serde_json::json!({"historyPending":0}));
             let pending = &dir.local.books[doc];
             assert!(pending.upload.is_some());
             let log = pending.log.as_ref().unwrap().lock().unwrap();
