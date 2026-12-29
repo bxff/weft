@@ -98,6 +98,7 @@ function effectiveSizeCode(line: RichLine): number | undefined {
 function toParagraph(line: RichLine): LayoutParagraph {
     return {
         style: effectiveStyle(line),
+        deviceStyle: line.deviceStyle ?? undefined,
         sizeCode: effectiveSizeCode(line),
         indentLevel: line.kind === 'bullet' || line.kind === 'bullet2' ? line.listDepth : undefined,
         spans: line.segments,

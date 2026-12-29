@@ -30,19 +30,22 @@ test('a native row break inside a fallback cluster retains each source unit once
     }
 })
 
-test('an explicit size overrides the legacy bold style for native rows', () => {
+test('size controls layout while native rows retain the original device style', () => {
     const original = rowProvider.rows
     const calls: (number | undefined)[][] = []
     try {
-        rowProvider.rows = (p, m) => { calls.push([p.style, p.sizeCode, m.emInk]); return undefined }
+        rowProvider.rows = (p, m) => { calls.push([p.style, p.sizeCode, m.emInk, p.deviceStyle]); return undefined }
         const spans = [{ text: 'Bold', bold: true, italic: true }]
         const rich = paragraphsToRichText([
             { style: 3, startId: crdtId(0, 0), spans },
             { style: 3, startId: crdtId(0, 1), sizeCode: 2, spans },
             { style: 4, startId: crdtId(0, 2), sizeCode: 2, spans },
+            { style: 1, startId: crdtId(0, 3), sizeCode: 2, spans },
         ])
         const lines = buildSvgLines(rich, 936)
-        expect(calls).toEqual([[3, undefined, 36], [1, 2, 36], [1, 2, 36]])
+        expect(calls).toEqual([
+            [3, undefined, 36, 3], [1, 2, 36, 3], [1, 2, 36, 4], [1, 2, 36, 1],
+        ])
         expect(lines.some(line => !!line.marker)).toBe(false)
     } finally {
         if (original) rowProvider.rows = original

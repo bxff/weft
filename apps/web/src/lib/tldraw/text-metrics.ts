@@ -804,7 +804,7 @@ function wrapParagraph(
     return { lineStarts, lineWidthsInk, wordsOnlyFrom }
 }
 
-export type LayoutParagraph = Omit<TextParagraph, 'startId'>
+export type LayoutParagraph = Omit<TextParagraph, 'startId'> & { deviceStyle?: number }
 
 /**
  * The one layout: line boxes + baselines in ink units relative to the text
