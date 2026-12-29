@@ -251,6 +251,9 @@
         for (const item of items) if (!item.excluded) (item.trashed ? removed : live).set(item.document, item)
         entries = live
         trash = removed
+        // A hold or move to Trash unmounts BranchPanel without a close
+        // event. Restoring this book must also restore the live editor.
+        if (!active || active.availability) branchDialog = false
         // A later policy refresh cannot turn a held view into a new visit.
         if (active?.availability) visited = true
         if (active) folder = here(active)
@@ -305,7 +308,7 @@
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let header = $state.raw<ReturnType<typeof NotebookHeader>>()
-    const watchedBook = $derived(!excluded && !active?.availability && canvas && !canvas.preview && session?.book)
+    const watchedBook = $derived(!excluded && !active?.availability && canvas && !canvas.preview && !branchDialog && session?.book)
     let status = $state('')
     let pendingShapes = $state(false)
     // A local page is immediately editable. Only a successful exchange
@@ -327,7 +330,7 @@
     let pdf = new NotebookPdf()
     let background: { stop: AbortController; task: Promise<void> } | undefined
     let pendingPage = false, nextPageProbe = 0
-    let yieldDrain: (() => void) | undefined
+    let readDuringDrain: (() => void) | undefined
     let drainFirst = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let due = 0
@@ -352,7 +355,7 @@
     function pageChanged() {
         pendingPage = true
         nextPageProbe = 0
-        yieldDrain?.()
+        readDuringDrain?.()
     }
 
     $effect(() => {
@@ -414,6 +417,7 @@
 
     async function poll(stop: AbortSignal) {
         let update = false, checked = false, probing = false
+        let owner: Session | undefined
         // Firefox can recover connectivity after an offline reload without
         // dispatching an online event to the new document.
         connected = navigator.onLine
@@ -437,16 +441,15 @@
         }
         try {
             // A different browser can pause sync while this page is open.
-            // A hung foreground exchange can take the entire deadline. Let
-            // the outbox have one fresh, policy-checked pass before retrying.
+            // A foreground exchange can leave too little of the deadline
+            // for a sibling. Reserve a fresh policy-checked pass if needed.
             const drainOnly = drainFirst && !!open
             // Consume the turn even if another directory race rejects it.
             drainFirst = false
-            const foreground = !drainOnly && watchedBook && !branch && performance.now() >= nextPageProbe && session
-            probing = !!foreground
-            if (open && await open.refresh(signal, foreground ? {
+            const foreground = watchedBook && !branch && session
+            const reader = foreground ? {
                 document: foreground.document, book: foreground.book,
-                onRead: async changed => {
+                onRead: async (changed: boolean) => {
                     if (!current() || session !== foreground || !watchedBook || branch) return
                     if (changed) await exchange(signal, 'pulled')
                     // Directory-only hints can arrive on every rejected retry.
@@ -455,22 +458,33 @@
                     if (current() && session === foreground && !pendingPage && !foreground.book.editorUpdate())
                         nextPageProbe = performance.now() + 5000
                 },
-            } : undefined) && current()) {
+            } : undefined
+            const probe = !drainOnly && performance.now() >= nextPageProbe ? reader : undefined
+            probing = !!probe
+            if (open && await open.refresh(signal, probe) && current()) {
                 list()
                 if (!excluded) canvas?.templates?.refresh?.()
             }
             probing = false
-            if (!current() || canvas?.preview) return
-            if (!drainOnly && !excluded && !active?.availability && canvas && session) {
-                const parent = displayed, owner = session
+            if (!current()) return
+            // History, Trash and Branches suspend this canvas. Keep its
+            // session reserved below while unrelated saves still drain.
+            if (!drainOnly && watchedBook && session) {
+                const parent = displayed
+                owner = session
                 try {
+                    // This exchange covers earlier hints, including the
+                    // initial live frame received during a reconnect.
+                    pendingPage = false
                     await exchange(signal)
                     if (current()) {
                         checked = true
                         deferred = !!session?.book.editorUpdate()
                     }
                 } catch (cause) {
-                    if (!current() || access.localOnly || !canvas || displayed !== parent) return
+                    // A new edit keeps its own save label. It must not
+                    // strand the other notebooks in this session.
+                    if (!current() || access.localOnly || !canvas || session !== owner) return
                     deferred = true
                     verification = 'retry'
                     const idle = editor?.idleNotebook()
@@ -480,34 +494,35 @@
                     else if (code === 409 || code === 423) {
                         if (status === 'synced') status = ''
                         if (await open?.refresh(signal) && current()) list()
-                    } else if (idle) status = code === 507
+                    } else if (idle && displayed === parent) status = code === 507
                         ? 'Waiting for storage space. Weft will retry.' : 'Sync paused. Weft will retry.'
-                } finally {
-                    if (deadline?.aborted && !stop.aborted && session === owner && open === library)
-                        drainFirst = true
                 }
             }
             if (!current()) return
             needsUpdate = update
             if (!open) return
-            // A sibling upload may be stuck for the entire 20 s deadline.
-            // Give it a short grace period when this canvas needs another
-            // check. Navigation and the next pass keep their own lifetimes.
-            let interrupt: ReturnType<typeof setTimeout> | undefined
-            const yieldToPage = () => {
-                interrupt ??= setTimeout(() => {
-                    if (background?.stop.signal !== stop) return
-                    outgoing = true // the interrupted outbox still needs a turn
-                    background.stop.abort()
-                }, 650)
-            }
-            yieldDrain = yieldToPage
-            if (watchedBook && pendingPage) yieldToPage()
-            const retrying = await open.resumeEdits(signal, session, true).finally(() => {
-                clearTimeout(interrupt)
-                if (yieldDrain === yieldToPage) yieldDrain = undefined
+            // Never abort an upload for a page hint. A burst can trigger
+            // one verified Main read alongside a slow drain. Keep the hint
+            // for a full policy-checked exchange when both tasks finish.
+            let delay: ReturnType<typeof setTimeout> | undefined
+            let reading: Promise<void> | undefined, readFailure: unknown
+            const readHint = reader ? () => {
+                if (delay !== undefined || !current()) return
+                const read = open.foregroundRead(reader, signal)
+                delay = setTimeout(() => {
+                    if (!current() || session !== foreground || !watchedBook || branch || document.hidden) return
+                    reading = read().catch(cause => { readFailure = cause })
+                }, 180)
+            } : undefined
+            readDuringDrain = readHint
+            if (pendingPage) readHint?.()
+            const retrying = await open.resumeEdits(signal, session, true).finally(async () => {
+                clearTimeout(delay)
+                if (readDuringDrain === readHint) readDuringDrain = undefined
+                await reading
             })
             if (!current()) return
+            if (readFailure) throw readFailure
             heldEdits = open.heldEdits
             if (policy && (session || selected?.availability || [...entries.values()].some(i => i.availability))) list()
             // Draining can change policy and the listing. Recheck before
@@ -526,10 +541,9 @@
             if (!stop.aborted && access.current() && !access.localOnly && open === library) {
                 if (deadline?.aborted) {
                     paused = true
-                    // The optional read during a directory race shares
-                    // this deadline. Skip it once to let policy and the
-                    // other notebooks finish before the next attempt.
-                    if (probing) drainFirst = true
+                    // Even a successful foreground exchange may have
+                    // consumed most of this pass before the drain expired.
+                    if (probing || owner && owner === session) drainFirst = true
                 }
                 if (paused && !checked && watchedBook && !needsUpdate) {
                     if (verification !== 'retry') schedule(1000)
@@ -573,14 +587,14 @@
         timer = setTimeout(() => {
             timer = undefined
             if (background) return // Its completion schedules the next pass.
-            if (busy || branchDialog || editing?.kind === 'revise') return schedule(pendingHint ? 1000 : 5000)
+            if (busy || editing?.kind === 'revise') return schedule(pendingHint ? 1000 : 5000)
             // Offline, only a visible editor with a fresh hint needs the
             // local journal. Keep the upload wakeup for reconnection.
             const offline = !navigator.onLine
             if (!access.current() || (offline ? document.hidden || !pendingHint : document.hidden && !outgoing)) return schedule(5000)
             const sending = outgoing
             pendingHint = false
-            pendingPage = false
+            if (!drainFirst) pendingPage = false
             outgoing = false
             const stop = new AbortController()
             const task = poll(stop.signal).finally(() => {
@@ -1033,7 +1047,7 @@
                         if (canvas === view) status = 'Saved in this browser. Reopen the notebook when your tablet is online.'
                     })
                 }
-                pageChanged()
+                nextPageProbe = 0
                 schedule(650, true)
             },
         }

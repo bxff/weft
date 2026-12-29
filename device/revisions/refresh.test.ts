@@ -195,3 +195,49 @@ test('a stalled first outbox cannot consume every retry after a browser restart'
         expect(restored.book.trace().filter(row => row.revision === first && row.confirmed)).toHaveLength(1)
     } finally { restored.book.close() }
 })
+
+test('a healthy edit reaches another writer while the first inventory is still open', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const first = (await book.pages(tip))[0]!
+    await book.saveText(tip, first, 'Waiting locally')
+    const other = await f.library.open(f.second)
+    const page = (await other.book.pages(other.tip))[0]!
+    const expected = await other.book.saveText(other.tip, page, 'Read before the stall ends')
+    other.book.close()
+    await f.restart()
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    f.intercept(async path => {
+        if (path.endsWith(library + '/inventory')) {
+            entered.resolve()
+            await release.promise
+        }
+    })
+    const controller = new AbortController()
+    const task = f.library.resumeEdits(controller.signal)
+    try {
+        await entered.promise
+        const started = performance.now()
+        while ((await LocalLog.pendingStreams(f.disk)).length !== 1 && performance.now() - started < 2000)
+            await Bun.sleep(10)
+        expect(await LocalLog.pendingStreams(f.disk)).toEqual([library])
+        const received = await f.peer.open(f.second)
+        try {
+            expect(received.book.trace().filter(row => row.revision === expected && row.confirmed)).toHaveLength(1)
+            expect(await received.book.text(expected, page)).toBe('Read before the stall ends')
+            expect(await received.book.text(received.tip, page)).toBe('Read before the stall ends')
+        } finally { received.book.close() }
+    } finally {
+        controller.abort(Error('Close while pending'))
+        release.resolve()
+        await expect(task).rejects.toThrow('Close while pending')
+    }
+    f.intercept()
+    await f.restart()
+    expect(await f.library.resumeEdits(new AbortController().signal)).toBe(0)
+    expect(await LocalLog.pendingStreams(f.disk)).toEqual([])
+    const received = await f.peer.open(f.first)
+    try { expect(await received.book.text(received.tip, first)).toBe('Waiting locally') }
+    finally { received.book.close() }
+})
