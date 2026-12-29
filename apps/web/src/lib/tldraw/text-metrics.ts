@@ -788,7 +788,9 @@ function wrapParagraph(
             if (char === ' ') {
                 pen = next
                 candidate = at
-                candidateWidth = visible
+                // The first space can kern the preceding glyph. Trim
+                // the spaces' advances without losing that adjustment.
+                if (text[index - 1] !== ' ') candidateWidth = visible + kern
                 candidateOverflows = visible + kern > availInk
                 word = 0
                 continue
@@ -821,7 +823,7 @@ function wrapParagraph(
             }
         }
     }
-    lineWidthsInk.push(visible)
+    lineWidthsInk.push(candidate === at ? candidateWidth : visible)
     return { lineStarts, lineWidthsInk, wordsOnlyFrom }
 }
 

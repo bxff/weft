@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spyOn } from "bun:test";
 
-const widths = { A: .5, X: .5, f: .4, i: .25, fi: .6, ffi: .8, é: .625, o: .5, "-": .25, "•": .25 };
+const widths = { " ": .25, A: .5, X: .5, f: .4, i: .25, fi: .6, ffi: .8, é: .625, o: .5, "-": .25, "•": .25 };
 const profile = {
   fallbackFaces: { sansRegular: {
     primary: { unitsPerEm: 256, ascent: 192, descent: 64, lineGap: 0 },
@@ -13,7 +13,7 @@ const profile = {
     ],
   } },
   advances: {}, staticAdvances: { sansRegular: widths, sansBold: { f: .5, i: .375 } },
-  kerning: { sansRegular: { fo: -125, Af: -125, "A•": -125 } },
+  kerning: { sansRegular: { fo: -125, Af: -125, "A•": -125, "A ": -125, "X ": 125, " A": -125 } },
   latinKerning: { sansRegular: { unitsPerEm: 1000, left: { é: 0, fi: 1 }, right: { X: 0 }, values: [[-125], [125]] } },
 };
 Bun.plugin({
@@ -45,6 +45,21 @@ assert.deepEqual(rows("f\u00ado", 28), [[0, 2, ["f-"], [4, 12.796875, 20.796875]
 // A kerns with f, but the letter after this break belongs to fi.
 assert.deepEqual(rows("A\u00adfi", 33), [[0, 2, ["A-"], [4, 20, 28]], [2, 4, ["fi"], [4, 13.59375, 23.1875]]]);
 assert.deepEqual(rows("A•"), [[0, 2, ["A•"], [4, 16, 24]]]);
+
+// A trailing space can kern without contributing its own advance.
+// Keep that adjustment on a completed row and on its unwrapped suffix.
+function widthsAt(text: string, width: number, spans = [span(text)]) {
+  const p = layoutText([{ style: 1, spans }], width).paras[0]!;
+  return [p.lineStarts, p.lineWidthsInk, p.wordsOnlyFrom];
+}
+assert.deepEqual(widthsAt("\u00adA ", 16), [[0, 1], [8, 12], 3]);
+assert.deepEqual(widthsAt("A ", 16), [[0], [12], undefined]);
+assert.deepEqual(widthsAt("A  XX", 24), [[0, 3, 4], [12, 16, 16], undefined]);
+assert.deepEqual(widthsAt("A XXX", 20), [[0, 2, 3], [12, 16, 32], 3]);
+assert.deepEqual(widthsAt("A XXX", 20 - 1 / 64), [[0, 2], [12, 48], 2]);
+assert.deepEqual(widthsAt("X ", 24), [[0], [20], undefined]);
+assert.deepEqual(widthsAt("A A", 40), [[0], [32], undefined]);
+assert.deepEqual(widthsAt("A ", 24, [span("A"), span(" ", true)]), [[0], [16], undefined]);
 
 // The primary face still wins for A. Independent fallbacks contribute
 // the tallest ascent and deepest descent on the row that uses them.

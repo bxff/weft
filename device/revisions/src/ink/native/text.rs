@@ -945,8 +945,8 @@ impl<'a> Text<'a> {
             let next = rows
                 .get(&end)
                 .filter(|r| r.links.left == (end.0, end.1 - 1));
-            // The native reader coalesces a reciprocal pair before
-            // checking for forward references elsewhere on the page.
+            // The ordering engine coalesces reciprocal links in the expanded
+            // replay graph. Materialized wire rows must still obey chronology.
             if l.left.1 >= l.id.1 || l.right.1 >= l.id.1 && (l.right != end || next.is_none()) {
                 return None;
             }
