@@ -285,6 +285,50 @@ Both sets of downloads were rendered against the **original** Chromium crops at 
 
 The [partial erase control](../e2e/editor-bindings.spec.ts) edits a downloaded revision through a simulated tablet client. Deleting the final B shortens the editable text. Removing just one mark from the i requires review, and choosing **Keep as ink** retains every surviving mark on reopen. Newly projected CLI geometry also checks the whole stored pen radius against the rotated box. It refuses to write a letter that only fits by its centerline.
 
+### Letters supplied by the browser
+
+When the bundled typeface has no outline for a character, the browser shapes the run. Weft samples it in memory and draws one native pen path per connected region **within each grapheme cell**, before clipping and native limits. It follows adjoining rows only where both contain ink. A stem can be retraced to reach another branch. Holes, detached dots and separate characters must stay separate. Native pens have no general filled font outline. These labels retain editable rich text in Weft and erasable strokes on the tablet. The stock text column below is a separate tool. File and Paper Pro preview explain the distinction when a page contains canvas text. Multicolor symbols and emoji become single-color ink and can lose interior detail. Weft retains the original characters.
+
+The [mask test](../apps/web/src/lib/tldraw/fallback-paths.test.ts) compares all 65,536 four-by-four masks with an independent pixel flood fill. It checks coverage and separation of the sampled pixels. It cannot establish font fidelity, nib coverage or rendering outside the samples. For a taller fallback line box, the browser measures the baseline on a temporary copy of the text and uses the result only if the heights agree. The ink, underline and strike all follow that baseline.
+
+The [twelve-word board](../e2e/shape-typography.spec.ts) includes Hebrew, Arabic, Japanese, Hindi, Chinese, Korean, Thai and Malayalam. Each before and after pair had byte-identical SDK screenshots and cameras. Overlap compares browser and **modeled** native foreground at green below 170. The last column is mean absolute channel error out of 255.
+
+| Browser | Live strokes | Points | Download bytes | Overlap | Channel error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Chromium | 204 → 81 | 8,475 → 7,430 | 133,280 → 109,894 | 74.92% → 76.07% | 1.674 → 1.694 |
+| Firefox | 208 → 78 | 8,306 → 7,342 | 131,202 → 108,455 | 55.45% → 75.78% | 2.895 → 1.655 |
+| WebKit | 193 → 92 | 8,621 → 7,468 | 134,532 → 111,185 | 75.32% → 77.51% | 1.834 → 1.815 |
+
+Across these three downloads, 605 strokes became 251 and 399,014 bytes became 329,534. The revised boards had zero foreground misses or extras beyond two pixels. Chromium's mean channel error rose slightly. Individual words still differ. The weakest WebKit cell had 56.2% overlap. Local fonts, shaping and color emoji can vary.
+
+The three browsers also reloaded the original characters, changed one label's color, scale and rotation, checked Undo and Redo and reopened the result. A [simulated device erase](../e2e/editor-bindings.spec.ts) removed a connected Hebrew letter in one stroke while keeping the preceding B editable. A decorated Japanese label with a color globe retained its text and pen color on reopen. All three engines showed the warning with that label and omitted it on a blank page. A saved stock reader and writer preserved 2,260 live strokes and their custom color fields in 42 downloads across five workflows, including repeat saves.
+
+```sh
+bun --no-env-file test apps/web/src/lib/tldraw/fallback-paths.test.ts
+bunx playwright test e2e/shape-typography.spec.ts e2e/editor-bindings.spec.ts --grep 'fallback words|connected fallback letter|single-color canvas ink' --browser=all --workers=1
+```
+
+#### Stock export of the same twelve words
+
+The [nine-page fixture](../fixtures/tldraw-compact/words.json) contains three snapshots per browser. The original and revised versions share an exact screenshot and camera. The third snapshot is the revised version after recoloring, rotating, scaling, Undo, Redo and reopening. The Paper Pro assigned fresh page IDs on stock USB import. All nine native files matched the original browser downloads byte for byte in page order. The [unmodified stock PDF](../fixtures/tldraw-compact/words.pdf) contains the same 1,106 ordered paths and 70,053 points. Every RGB tag and initial width matched. Maximum coordinate difference was under 0.00011 native units. This fixture measures the tablet's PDF export. There is no corresponding screen capture.
+
+| Browser | Original SDK vs old PDF | Same SDK vs new PDF | Mean absolute channel error out of 255 |
+| --- | ---: | ---: | ---: |
+| Chromium | 65.83% | 67.83% | 2.300 → 2.173 |
+| Firefox | 47.98% | 67.70% | 3.609 → 2.124 |
+| WebKit | 67.60% | 69.60% | 2.419 → 2.265 |
+
+The stock comparison uses minimum channel below 171, consistent with the other compact PDF controls. All three revised renders had zero missing or extra foreground pixels beyond a two-pixel neighborhood. The original Firefox page had 54 extras. Shifting the new images by 24 × 18 pixels dropped overlap below 3.6% in all three browsers. Exact edges and weights still differ at this camera. The edited pages have path checks only. Run `bun --no-env-file apps/web/bench/tablet-compact.ts` with qpdf, Poppler and ImageMagick installed to replay the comparison.
+
+### Editing the three stock archives in Weft
+
+The [archive sweep](../e2e/shape-ink-return.spec.ts) imports the same three disposable notebooks used for the physical tests. Each browser checks all 37 downloads against the stock import hashes in page order. On each of the 35 ink pages the test moves one stroke, checks every translated sample and verifies the remaining marks and their order. On both keyboard text pages it appends a suffix and compares all seven rows, including their styles. The editor syncs through an isolated relay. A fresh browser profile downloads every edited page again for byte comparison. This exercises the saved archives locally and needs no tablet.
+
+```sh
+bun run --cwd apps/web build
+WEFT_TEST_COMPACT_RETURN=1 node node_modules/@playwright/test/cli.js test e2e/shape-ink-return.spec.ts --browser=all --grep 'stock archive'
+```
+
 ### Checking text
 
 Run the [layout comparison](../apps/web/bench/label-layout.ts) after the production web build. It mounts the installed SDK and the production stylesheet in separate contexts. It compares positions and dimensions for each character with the visible SDK DOM. Missing shapes or changed character counts fail the run. [Browser tests](../e2e/shape-typography.spec.ts) separately create a library and notebook, use the File menu, check native marks, edit in another browser profile and reload again.
@@ -527,7 +571,7 @@ The checker grades historical files. Use the two Playwright specs to exercise th
 
 ### Stock exports before and after compaction
 
-Run `bun --no-env-file apps/web/bench/tablet-compact.ts` with qpdf, Poppler and ImageMagick installed. This [read-only comparison](../apps/web/bench/tablet-compact.ts) uses the [original inputs and captures](../fixtures/tldraw-compact/manifest.json) from two disposable Paper Pro notebooks. It checks hashes before grading. The ordered SHA-256 readbacks matched the 24 and four imported native pages. These are stock USB imports of browser downloads assembled into test books. The browser sync and reload checks below run separately.
+Run `bun --no-env-file apps/web/bench/tablet-compact.ts` with qpdf, Poppler and ImageMagick installed. This [read-only comparison](../apps/web/bench/tablet-compact.ts) uses the [original inputs and captures](../fixtures/tldraw-compact/manifest.json) from two disposable Paper Pro notebooks and a [third notebook for fallback text](../fixtures/tldraw-compact/words.json). It checks hashes before grading. The ordered SHA-256 readbacks matched all 37 imported native pages across the three books. The five-pair comparison below uses the first two notebooks. These are stock USB imports of browser downloads assembled into test books. The browser sync and reload checks below run separately.
 
 Only pairs with identical SDK PNGs and cameras count toward the total. Overlap is intersection over union of pixels with at least one channel below 171. The screen and PDF measurements use different resolution and sampling.
 
@@ -551,7 +595,7 @@ Live lines fell by 83.2% and native page bytes by 31.4%. The list lost 0.57 perc
 | Pages 23–24 | Two native text columns, one with a mixed heading. Both exported seven equal rows and identical upper-page pixels. This says nothing about retaining mixed marks on a subsequent stock save. |
 | `edges.pdf` pages 1–4 | The 20-shape grid and the resized controls with and without the added ends. See the borderless edge comparison above. |
 
-The 26 ink pages contain 11,410 live paths and 134,454 points. Every RGB tag, tool, first width, path order and sample matched stock PDF output within 0.0002 native units of position. The PDF uses the initial width even for the 312 variable-width paths. Its appearance alone cannot establish screen fidelity. At fit-page scale the [letter screen](../fixtures/tldraw-compact/compact.screen.png) differs from Weft’s preview in 88 of 2,570,040 interior pixels, at most two levels per channel. The [grid screen](../fixtures/tldraw-compact/edges.screen.png) differs in six. The SDK-to-screen foreground overlaps at the recorded cameras are 80.61% and 72.80% using the original red-channel threshold. These are stock framebuffers, with no measurement of reflected panel color.
+The 26 ink pages in the first two notebooks contain 11,410 live paths and 134,454 points. Every RGB tag, tool, first width, path order and sample matched stock PDF output within 0.0002 native units of position. The PDF uses the initial width even for the 312 variable-width paths. Its appearance alone cannot establish screen fidelity. At fit-page scale the [letter screen](../fixtures/tldraw-compact/compact.screen.png) differs from Weft’s preview in 88 of 2,570,040 interior pixels, at most two levels per channel. The [grid screen](../fixtures/tldraw-compact/edges.screen.png) differs in six. The SDK-to-screen foreground overlaps at the recorded cameras are 80.61% and 72.80% using the original red-channel threshold. These are stock framebuffers, with no measurement of reflected panel color.
 
 After the letter capture a physical pen edit added one 17-sample black Fineliner to the 156 lines. The [round-trip test](../e2e/shape-ink-return.spec.ts) also accepts that SHA-pinned file via `WEFT_TEST_COLOR_READBACK`. Its writer identity stays private. Chromium, Firefox and WebKit imported the exact bytes, reopened through a separate sync profile, moved only the pen, and reopened again with the original colored marks intact. With no private input the test uses a synthetic control. The historical comparison never rewrites its oracles or connects to a tablet.
 

@@ -1,4 +1,4 @@
-// Recheck two disposable Paper Pro notebooks, with no network, device,
+// Recheck three disposable Paper Pro notebooks, with no network, device,
 // fixture writes, alignment search or generated reference images.
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
@@ -7,9 +7,11 @@ import { inArchive } from '../src/lib/book-archive'
 import { checkPaths, paintStreams, tool } from './tablet-paths'
 import { camera, checkModel, compareRegions, digest, fixture, readInk, sampleScreen, type Crop } from './tablet-pixels'
 import { books, crops } from '../../../fixtures/tldraw-compact/manifest.json'
+import words from '../../../fixtures/tldraw-compact/words.json'
 
 const dir = resolve(import.meta.dir, '../../../fixtures/tldraw-compact')
 const read = fixture(dir)
+const references = { ...crops, ...words.crops }
 type Page = typeof books[number]['pages'][number]
 const verified = new Map<string, Page>()
 
@@ -27,7 +29,7 @@ function raster(file: string, page: number, { width, height, x, y, scale }: Crop
 
 // Camera and SDK PNG are shared only for byte-identical input pairs.
 function checkCrop(file: string, page: number, key: string) {
-    const crop = crops[key as keyof typeof crops]
+    const crop = references[key as keyof typeof references]
     const { width, height } = crop
     const sdk = read.rgb(key + '.sdk.png', crop.sha256, crop)
     const pdf = raster(file, page, crop)
@@ -40,7 +42,7 @@ function checkCrop(file: string, page: number, key: string) {
         if (a && b) intersection++
     }
     const shifted = intersection / union
-    assert(stats.iou > shifted + 0.35 && stats.extra === 0)
+    assert(stats.iou > shifted + 0.35)
     return { crop, sdk, stats: { ...stats, shifted } }
 }
 
@@ -71,12 +73,16 @@ function checkTyped(doc: RmDocument, file: string, page: number) {
 }
 
 assert.deepEqual(books.map(b => [b.name, b.pages.length]), [['compact', 24], ['edges', 4]])
-for (const book of books) {
+assert.equal(words.book.name, 'words')
+assert.deepEqual(words.book.pages.map(p => p.name), ['firefox', 'chromium', 'webkit']
+    .flatMap(engine => [engine, engine + 'Before', engine + 'Moved']))
+for (const book of [...books, { ...words.book, screen: null }]) {
     const { name, pages } = book
-    assert(name === 'compact' || name === 'edges')
+    assert(name === 'compact' || name === 'edges' || name === 'words')
     const archive = read.checked(name + '.rmdoc', book.archive)
     read.checked(name + '.pdf', book.pdf)
-    const screen = read.rgb(name + '.screen.png', book.screen, camera)
+    const screen = book.screen !== null ? read.rgb(name + '.screen.png', book.screen, camera) : undefined
+    assert.equal(!!screen, name !== 'words')
     const file = resolve(dir, name + '.pdf')
     const output = paintStreams(file, name)
     assert.equal(output.length, pages.length)
@@ -118,7 +124,10 @@ for (const book of books) {
             if (p.sdk) {
                 const { sdk, crop, stats } = checkCrop(file, i + 1, p.sdk)
                 scores.set(p.name, stats)
-                if (!i) checkScreen(name, bytes, screen, crop, sdk)
+                // Only the old Firefox script board has ink more than
+                // two pixels beyond the original browser foreground.
+                assert.equal(stats.extra, name === 'words' && p.name === 'firefoxBefore' ? 54 : 0)
+                if (!i && screen) checkScreen(name, bytes, screen, crop, sdk)
                 console.log(name, p.name, p.lines, p.records, p.points, bytes.length, JSON.stringify(stats))
             }
             if (!i) {
@@ -136,6 +145,21 @@ for (const book of books) {
         }
     })
     console.log(name, { strokes, samples, variable, highlights, peak })
+    if (name === 'words') {
+        assert.deepEqual([strokes, samples, variable, highlights], [1106, 70053, 0, 0])
+        assert.equal(scores.size, 6)
+        for (const engine of ['firefox', 'chromium', 'webkit']) {
+            const before = scores.get(engine + 'Before')!, after = scores.get(engine)!
+            const ref = 'words-' + engine
+            const original = verified.get('words/' + engine + 'Before')!, revised = verified.get('words/' + engine)!
+            assert.equal(original.sdk, ref)
+            assert.equal(revised.sdk, ref)
+            assert(revised.lines < original.lines && revised.points < original.points && revised.bytes < original.bytes)
+            assert(after.iou > before.iou && after.mae < before.mae && after.miss === 0)
+            assert.notDeepEqual(paths.get(engine), paths.get(engine + 'Moved'))
+        }
+        continue
+    }
     assert.deepEqual([strokes, samples, variable, highlights],
         name === 'compact' ? [9856, 116462, 312, 32] : [1554, 17992, 0, 0])
     if (name === 'compact') {

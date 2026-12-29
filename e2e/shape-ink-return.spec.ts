@@ -2,12 +2,14 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { expect, type Page } from '@playwright/test'
-import { crdtIdKey, Pen, PenColor, RmDocument, type CrdtId } from '../packages/rm-format/src/index'
+import { crdtIdKey, linearizeRootText, Pen, PenColor, RmDocument, type CrdtId } from '../packages/rm-format/src/index'
 import { applyOps } from '../packages/sync-engine/src/apply-ops'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { RM_SCALE } from '../packages/rm-ink/src/pen'
-import { button, createLibrary, test } from './notebook'
-import { downloadProjection, freshEditor, openEditor, profile, syncEditor, type Debug, type ShapeId } from './projection'
+import compact from '../fixtures/tldraw-compact/manifest.json' with { type: 'json' }
+import words from '../fixtures/tldraw-compact/words.json' with { type: 'json' }
+import { button, canvas, createLibrary, test } from './notebook'
+import { debugEditor, downloadProjection, freshEditor, openEditor, profile, syncEditor, type Debug, type ShapeId } from './projection'
 
 test.use({ ...profile, trace: 'off', screenshot: 'off', video: 'off' })
 
@@ -54,15 +56,19 @@ const saved = (page: Page) => downloadProjection(page, { privatePage: !!process.
 
 // Sync can renumber an author's slot. Compare stable CRDT identities,
 // including move origins and timestamps, as well as every point and tag.
-function portable({ bytes, strokes }: Awaited<ReturnType<typeof downloadProjection>>) {
-    const doc = RmDocument.parse(bytes, { strictFraming: true })
+function nativeRef(doc: RmDocument) {
     const refs = new RefResolver(doc)
-    function ref(id: CrdtId | null) {
+    return (id: CrdtId | null) => {
         if (!id || (id.part1 === 0 && id.part2 === 0)) return id
         const resolved = refs.toRef(id)
         if (!resolved) throw Error('Unresolved native identifier')
         return resolved
     }
+}
+
+function portable({ bytes, strokes }: Awaited<ReturnType<typeof downloadProjection>>) {
+    const doc = RmDocument.parse(bytes, { strictFraming: true })
+    const ref = nativeRef(doc)
     const items = new Map(doc.blocks.flatMap(b => b.type === 'sceneLineItem' ? [[crdtIdKey(b.itemId), b] as const] : []))
     return strokes.map(({ id, line, argb }) => {
         const block = items.get(crdtIdKey(id))!
@@ -274,3 +280,102 @@ test('rotating the parent and resizing a child still bake the new paths', async 
     expect(span(resized, 'y')).toBeCloseTo(span(moved, 'y') * 1.5, 0)
     expect(other(resized)).toEqual(other(moved))
 })
+
+// The full sweep opens 37 pages twice per browser. Every book is synthetic.
+// The digests in devicePageSha256 came from the stock USB import.
+async function archivePage(page: Page, index: number) {
+    if (!index) return
+    await button(page, 'Next page').click()
+    await expect(button(page, 'Page ' + (index + 1))).toBeVisible()
+    await expect(canvas(page)).toBeVisible()
+    await expect(page.locator('.wf-editor-opening').first()).toBeHidden()
+    await debugEditor(page)
+}
+
+async function moveImportedMark(page: Page, original: Awaited<ReturnType<typeof saved>>) {
+    const selected = await page.evaluate(count => {
+        const { editor } = window as unknown as Debug
+        const marks = editor.getCurrentPageShapesSorted().filter(s => s.type === 'draw')
+        if (marks.length !== count) throw Error(`Expected ${count} marks, found ${marks.length}`)
+        const mark = marks[Math.floor(count / 2)]!
+        editor.markHistoryStoppingPoint('Move an imported stroke')
+        editor.select(mark.id)
+        editor.updateShape({ id: mark.id, type: 'draw', x: mark.x + 12.375, y: mark.y - 8 })
+        editor.selectNone()
+        return mark.id
+    }, original.strokes.length)
+    const edited = await downloadProjection(page)
+    const before = portable(original), after = portable(edited)
+    expect(after.length).toBe(before.length)
+    const changes = before.flatMap((s, i) => isDeepStrictEqual(s, after[i]) ? [] : [i])
+    const i = Math.floor(before.length / 2)
+    expect(changes).toEqual([i])
+    const a = before[i]!, b = after[i]!
+    if (!a.id || !('authorUuid' in a.id)) throw Error('Missing imported mark identity')
+    expect(selected).toBe(`shape:native-${a.id.authorUuid}-${a.id.clock}`)
+    expect(b.id).not.toEqual(a.id)
+    expect(b.argb).toBe(a.argb)
+    expect(b.meta).toEqual(a.meta)
+    expect(b.line.moveId).toEqual(a.id)
+    expect(b.line.points).toEqual(a.line.points.map(p => ({
+        ...p, x: Math.fround(p.x + 12.375 / RM_SCALE), y: Math.fround(p.y - 8 / RM_SCALE),
+    })))
+    return edited.bytes
+}
+
+async function editImportedColumn(page: Page, original: Buffer) {
+    const rows = (bytes: Buffer) => {
+        const doc = RmDocument.parse(bytes, { strictFraming: true })
+        const ref = nativeRef(doc)
+        return linearizeRootText(doc.rootTextBlock!.text).map(p => ({ ...p, startId: ref(p.startId) }))
+    }
+    const expected = rows(original)
+    expect(expected.map(p => p.spans.map(s => s.text).join(''))).toEqual(
+        Array.from({ length: 7 }, (_, i) => 'Row ' + (i + 1)))
+    await page.getByTestId('tools.device-text').click()
+    await expect(page.locator('[data-shape-type=device-text] .ProseMirror')).toBeFocused()
+    await page.keyboard.press('ControlOrMeta+End')
+    await page.keyboard.insertText(' edit')
+    await page.keyboard.press('Escape')
+    const edited = await downloadProjection(page)
+    expect(edited.strokes).toHaveLength(0)
+    expected.at(-1)!.spans.at(-1)!.text += ' edit'
+    expect(rows(edited.bytes)).toEqual(expected)
+    return edited.bytes
+}
+
+for (const book of process.env.WEFT_TEST_COMPACT_RETURN === '1' ? [...compact.books, words.book] : []) {
+    test('stock archive imports, edits and reopens every page of ' + book.name, async ({ page, browser }) => {
+        test.setTimeout(540_000)
+        const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
+        const key = await createLibrary(page)
+        const name = book.name + '.rmdoc'
+        const buffer = await readFile('fixtures/tldraw-compact/' + name)
+        expect(digest(buffer)).toBe(book.archive)
+        expect(book.pages.map(p => p.sha256)).toEqual(book.devicePageSha256)
+        await page.getByLabel('Import files').setInputFiles({ name, mimeType: 'application/zip', buffer })
+        await openEditor(page, book.name)
+        const hashes: string[] = []
+        for (const [i, info] of book.pages.entries()) {
+            await test.step('Import and edit ' + info.name, async () => {
+                await archivePage(page, i)
+                const first = await downloadProjection(page)
+                expect(digest(first.bytes)).toBe(info.sha256)
+                expect(first.strokes.length).toBe(info.lines)
+                expect(first.strokes.reduce((n, s) => n + s.line.points.length, 0)).toBe(info.points)
+                const bytes = info.lines ? await moveImportedMark(page, first) : await editImportedColumn(page, first.bytes)
+                expect(digest(bytes)).not.toBe(info.sha256)
+                hashes.push(digest(bytes))
+            })
+        }
+        await syncEditor(page)
+        await button(page, 'Close').click()
+        await expect(button(page, book.name)).toBeVisible()
+        await freshEditor(browser, key, book.name, async other => {
+            for (const [i, info] of book.pages.entries()) {
+                await archivePage(other, i)
+                expect(digest((await downloadProjection(other)).bytes), info.name).toBe(hashes[i])
+            }
+        })
+    })
+}

@@ -2,6 +2,7 @@ import { hasUnresolvedLayer } from '@weft/sync-engine'
 import { downloadBytes } from '../download'
 import { PaperProInk } from './PaperProInk'
 import { PaperProPreview } from './PaperProPreview'
+import { extractPlainText } from './shape-projection'
 import { DeviceTextDraft } from './DeviceTextDraft'
 import { DetachedActions } from './DetachedActions'
 
@@ -379,9 +380,19 @@ function WeftKeyboardShortcutsDialog(props: TLUiKeyboardShortcutsDialogProps) {
     )
 }
 
+// Derive this from the saved source as well as fresh edits. On reopen the
+// browser can restore accepted ink without measuring the glyphs again.
+function canvasTextNotice(editor: Editor) {
+    const labels = editor.getCurrentPageShapes().some(shape =>
+        !shape.meta.detached && (shape.type === 'text' || shape.type === 'geo' ||
+            shape.type === 'arrow' || shape.type === 'note') && extractPlainText(shape.props).trim())
+    return labels ? 'Canvas text becomes pen strokes on the tablet. Edit the text in Weft. Color emoji and symbols use one ink color and can lose detail.' : ''
+}
+
 function NativeDownload({ download }: { download: () => void }) {
     const editor = useEditor()
     const notice = useId()
+    const text = useValue('canvas text notice', () => canvasTextNotice(editor), [editor])
     // Subscribe only while the File submenu is mounted, including shapes in
     // groups and on hidden layers. Detached sources are hidden by Weft.
     const faded = useValue('browser opacity', () => editor.getCurrentPageShapes().some(shape =>
@@ -390,12 +401,13 @@ function NativeDownload({ download }: { download: () => void }) {
     return <>
         <TldrawUiDropdownMenuItem>
             <TldrawUiButton type="menu" data-testid="main-menu.export-rm" onClick={download}
-                aria-describedby={faded ? notice : undefined}>
+                aria-describedby={faded || text ? notice : undefined}>
                 <TldrawUiButtonLabel>Download .rm (reMarkable)</TldrawUiButtonLabel>
             </TldrawUiButton>
         </TldrawUiDropdownMenuItem>
-        {faded && <div id={notice} role="note" style={{ padding: '4px 10px 8px', maxWidth: 232, whiteSpace: 'normal', lineHeight: 1.4 }}>
-            Shape and group opacity only affect the browser. The tablet and .rm file keep the original ink and photos, even at 0%.
+        {(faded || text) && <div id={notice} role="note" style={{ padding: '4px 10px 8px', maxWidth: 232, whiteSpace: 'normal', lineHeight: 1.4 }}>
+            {faded && <div>Shape and group opacity only affect the browser. The tablet and .rm file keep the original ink and photos, even at 0%.</div>}
+            {text && <div>{text}</div>}
         </div>}
     </>
 }
@@ -433,7 +445,7 @@ function weftMainMenu(controller: StudioController, notebook: NotebookPage, page
                                 <TldrawUiMenuItem id="paper-pro-preview" label="Paper Pro preview" readonlyOk
                                     onSelect={() => void addDialog({
                                         id: 'paper-pro-preview',
-                                        component: () => <PaperProPreview {...{ controller, notebook, template }} />,
+                                        component: () => <PaperProPreview {...{ controller, notebook, template }} textNotice={canvasTextNotice(editor)} />,
                                     })} />
                                 <NativeDownload download={async () => {
                                     const bytes = await controller.exportRmBytes()

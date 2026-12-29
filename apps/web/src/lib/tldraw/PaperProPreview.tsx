@@ -34,7 +34,7 @@ async function paint({ controller, notebook, template }: Props, canvas: HTMLCanv
     return [...notes].join(' ')
 }
 
-export function PaperProPreview({ controller, notebook, template }: Props) {
+export function PaperProPreview({ controller, notebook, template, textNotice }: Props & { textNotice: string }) {
     const ref = useRef<HTMLCanvasElement>(null)
     const [zoom, setZoom] = useState(false)
     const [result, setResult] = useState<{ notes: string } | 'failed'>()
@@ -62,6 +62,7 @@ export function PaperProPreview({ controller, notebook, template }: Props) {
             {!result ? 'Preparing the saved page…' : result === 'failed' ?
                 'Couldn’t preview this page. Check that your changes have saved and try again.' :
                 <>Local model of the saved page. Color, ink and text can differ on the tablet.
+                    {textNotice && <> {textNotice}</>}
                     {result.notes && <strong> {result.notes}</strong>}
                 </>}
         </div>
