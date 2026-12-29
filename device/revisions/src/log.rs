@@ -334,6 +334,7 @@ pub struct Log {
     linked_retained: BTreeMap<String, std::sync::Arc<[u8]>>,
     inherited_assets: BTreeSet<String>,
     prefix: Option<checkpoint::Prefix>,
+    drawing: shapes::Cache,
     cache: std::cell::RefCell<BTreeMap<String, delta::Cached>>,
     archive_cut: std::cell::RefCell<Option<delta::ArchiveCut>>,
     page_order: std::cell::OnceCell<std::sync::Arc<[String]>>,
@@ -372,6 +373,7 @@ impl Log {
             page_order: Default::default(),
             paper: Default::default(),
             photos: Default::default(),
+            drawing: Default::default(),
             cache: Default::default(),
             archive_cut: Default::default(),
         }

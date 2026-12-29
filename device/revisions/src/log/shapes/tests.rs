@@ -5,6 +5,10 @@ const INK: &str = "11111111-1111-1111-1111-111111111111/ink";
 const OVERLAY: &str = "11111111-1111-1111-1111-111111111111/overlay";
 const AUTHOR: &str = "11111111-1111-1111-1111-111111111111";
 
+thread_local! {
+    pub(super) static EDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn log() -> Log {
     Log::new(Vault::new(&[6; 16], &[2; 32]).unwrap())
 }
@@ -131,10 +135,14 @@ fn converges(seed: &Package, updates: &[&Package], live: &[u64]) -> Value {
     for dst in [&mut a, &mut b] {
         accept(dst, seed)
     }
+    // Exercise a warm projection between *every* arrival. A lower rank
+    // arriving late or an independent erase can invalidate a prior winner.
     for u in updates {
+        a.pending();
         accept(&mut a, u)
     }
     for u in updates.iter().rev() {
+        b.pending();
         accept(&mut b, u)
     }
     let (checkpoint, objects) = a.checkpoint(&[7; 32], 0).unwrap();
@@ -155,6 +163,79 @@ fn converges(seed: &Package, updates: &[&Package], live: &[u64]) -> Value {
     ids.sort();
     assert_eq!(ids, live);
     serde_json::from_slice(&result).unwrap()
+}
+
+#[test]
+fn ink_and_editable_drawing_share_one_incremental_replay() {
+    let (mut book, _, ink, mut old) = setup("ab");
+    EDITS.set(0);
+    assert!(book.pending().is_empty());
+    for n in 2..=20 {
+        let mut next = old.clone();
+        next["shapes"][0]["opacity"] = json!(f64::from(n) / 32.0);
+        next["shapes"][0]["opacityVersion"] = json!({"actor":"web", "ts":100+n});
+        let change = concurrent(&book, n, 100 + n as u64, &ink, None, &old, Some(&next));
+        accept(&mut book, &change);
+        if n % 2 == 0 {
+            read(&book, OVERLAY);
+        } else {
+            read(&book, INK);
+        }
+        assert!(book.pending().is_empty());
+        let live: Value = serde_json::from_slice(&read(&book, OVERLAY)).unwrap();
+        assert_eq!(live["shapes"][0]["opacity"], next["shapes"][0]["opacity"]);
+        old = next;
+    }
+    assert_eq!(EDITS.get(), 20);
+}
+
+#[test]
+fn a_finished_reader_releases_the_expanded_page_even_if_the_book_remains_open() {
+    let (book, ..) = setup("ab");
+    let book = std::thread::spawn(move || {
+        read(&book, OVERLAY);
+        assert!(book.drawing.0.lock().unwrap().is_some());
+        book
+    })
+    .join()
+    .unwrap();
+    assert!(book.drawing.0.lock().unwrap().is_none());
+    assert!(book.pending().is_empty());
+}
+
+#[test]
+fn late_assignment_between_visible_ranks_rebuilds_the_exact_selected_drawing() {
+    let (mut book, seed, ink, old) = setup("ab");
+    let mut order = old.clone();
+    order["shapes"][0]["browserIndex"] = json!("b1");
+    order["shapes"][0]["browserIndexVersion"] = json!({"actor":"order","ts":40});
+    let last = concurrent(&book, 3, 40, &ink, None, &old, Some(&order));
+    let mut style = old.clone();
+    style["shapes"][0]["opacity"] = json!(0.25);
+    style["shapes"][0]["opacityVersion"] = json!({"actor":"style","ts":20});
+    let missing = concurrent(&book, 2, 20, &ink, None, &old, Some(&style));
+    accept(&mut book, &last);
+    let before = read(&book, OVERLAY);
+    let old_tip = book.have();
+    let copy = book.clone();
+    copy.cache.borrow_mut().clear();
+    assert!(copy.drawing.0.lock().unwrap().is_none());
+    accept(&mut book, &missing);
+    let after = read(&book, OVERLAY);
+    assert_ne!(after, before);
+    let mut cold = log();
+    for p in [&seed, &missing, &last] {
+        accept(&mut cold, p);
+    }
+    assert_eq!(read(&cold, OVERLAY), after);
+    // Alternate frozen and live views without relying on the outer file cache.
+    let path = &book.paths[OVERLAY];
+    for at in [None, Some(old_tip.as_slice()), None] {
+        let result = fold(&book, OVERLAY, path, at, at).unwrap();
+        assert_eq!(&result.bytes, if at.is_some() { &before } else { &after });
+    }
+    assert_eq!(read(&copy, OVERLAY), before);
+    assert!(book.drawing.0.lock().unwrap().is_none());
 }
 
 #[test]
@@ -752,4 +833,44 @@ fn signed_tablet_erase_without_an_overlay_delta_replays_in_both_orders() {
     next["tombstones"] = replay["tombstones"].clone();
     let recreate = concurrent(&later, 5, 30, &erased, Some(&redrawn), &replay, Some(&next));
     assert_eq!(converges(&seed, &[&old_writer, &recreate], &[26]), next);
+}
+
+#[test]
+fn compact_retirements_preserve_gaps_authors_and_releases() {
+    let mut removed = Retired::default();
+    let a = [1; 16];
+    let b = [2; 16];
+    let range = 0..748 * 100;
+    removed.extend(range.clone().map(|n| (a, n)));
+    assert_eq!(removed.0.len(), 1169);
+    let mut expected: HashSet<_> = range.clone().map(|n| (a, n)).collect();
+    for n in [
+        0,
+        1,
+        63,
+        64,
+        65,
+        127,
+        128,
+        748,
+        65_535,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        for id in [(a, n), (b, n)] {
+            removed.extend([id, id]);
+            expected.insert(id);
+        }
+    }
+    for n in range.clone().step_by(3) {
+        removed.remove(&(a, n));
+        expected.remove(&(a, n));
+    }
+    for n in range.chain([u64::MAX - 1, u64::MAX]) {
+        for id in [(a, n), (b, n)] {
+            assert_eq!(removed.contains(&id), expected.contains(&id));
+            removed.remove(&id);
+        }
+    }
+    assert!(removed.0.is_empty());
 }

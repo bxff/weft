@@ -5,7 +5,9 @@ use super::*;
 use crate::ink::Portable;
 use crate::overlay::{version, Overlay, Shape};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Record {
@@ -148,11 +150,12 @@ impl Update {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Projection {
     pub bytes: Vec<u8>,
     pub claims: BTreeMap<Portable, usize>,
     layers: Vec<Option<Portable>>,
-    obsolete: HashSet<Portable>,
+    obsolete: Retired,
 }
 
 impl Projection {
@@ -462,33 +465,154 @@ struct Binding {
     alternatives: Vec<Shape>,
 }
 
+// A redraw typically retires a contiguous run of native clocks. Retain
+// the exact set for late concurrent arrivals without keeping one allocation
+// per old stroke. Removing the last bit frees the block.
+#[derive(Clone, Default)]
+struct Retired(BTreeMap<Portable, u64>);
+
+impl Retired {
+    fn slot((writer, clock): Portable) -> (Portable, u64) {
+        ((writer, clock / 64), 1 << (clock % 64))
+    }
+
+    fn extend(&mut self, ids: impl IntoIterator<Item = Portable>) {
+        for id in ids {
+            let (slot, mask) = Self::slot(id);
+            *self.0.entry(slot).or_default() |= mask;
+        }
+    }
+
+    fn remove(&mut self, id: &Portable) {
+        let (slot, mask) = Self::slot(*id);
+        if let Some(bits) = self.0.get_mut(&slot) {
+            *bits &= !mask;
+            if *bits == 0 {
+                self.0.remove(&slot);
+            }
+        }
+    }
+
+    fn contains(&self, id: &Portable) -> bool {
+        let (slot, mask) = Self::slot(*id);
+        self.0.get(&slot).is_some_and(|bits| bits & mask != 0)
+    }
+}
+
 #[derive(Default)]
 struct Drawing {
     bindings: BTreeMap<String, Binding>,
     tombstones: BTreeMap<String, Value>,
-    obsolete: HashSet<Portable>,
+    obsolete: Retired,
+}
+
+// Replaying an overlay is shared by native ink and editable shapes. A path
+// in one Log is append-only by rank (linking a fork resets the cache). A late
+// lower rank or a different paper/history selection can change its middle.
+// Reuse only an exact ordered prefix of the visible assignments.
+#[derive(Default)]
+struct Replay {
+    key: String,
+    ranks: Vec<Rank>,
+    drawing: Drawing,
+    flat: Option<Projection>,
+}
+
+type Slot = Mutex<Option<Replay>>;
+
+struct Last(Weak<Slot>);
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        if let Some(old) = self.0.upgrade() {
+            let previous = old.lock().unwrap().take();
+            drop(previous);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Cache(Arc<Slot>);
+
+impl Clone for Cache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Cache {
+    fn collect(&self, key: &str, path: &Path, have: Option<&[Have]>) -> R<Replay> {
+        let visible = || path.iter().filter(|(_, v)| v.visible(have));
+        let prior = self.0.lock().unwrap().take();
+        let mut replay = prior
+            .filter(|old| {
+                old.key == key
+                    && visible()
+                        .map(|(rank, _)| rank)
+                        .take(old.ranks.len())
+                        .eq(&old.ranks)
+            })
+            .unwrap_or_else(|| Replay {
+                key: key.into(),
+                ..Default::default()
+            });
+        for (at, located) in visible().skip(replay.ranks.len()) {
+            replay.flat = None;
+            replay.ranks.push(at.clone());
+            match &located.data {
+                Change::Remove => replay.drawing = Drawing::default(),
+                Change::Shapes(update) => {
+                    for (id, (prior, next)) in &update.edits {
+                        replay.drawing.edit(id, prior, next, update.force)?;
+                    }
+                }
+                _ => return Err(INVALID),
+            }
+        }
+        Ok(replay)
+    }
+
+    fn keep(&self, replay: Replay) {
+        // Do not retain every open notebook's expanded drawing. Only a Log
+        // owns its data. Each worker remembers a weak eviction handle for
+        // its last page. No lock is held during replay or a dependent read.
+        thread_local! {
+            static LAST: std::cell::Cell<Last> = const { std::cell::Cell::new(Last(Weak::new())) };
+        }
+        if replay.ranks.len() > 4096
+            || replay.drawing.obsolete.0.len() > 8192
+            || replay
+                .flat
+                .as_ref()
+                .is_none_or(|p| p.bytes.len() > 2 << 20 || p.claims.len() > 32768)
+        {
+            return;
+        }
+        LAST.set(Last(Arc::downgrade(&self.0)));
+        *self.0.lock().unwrap() = Some(replay);
+    }
+}
+
+impl Replay {
+    fn projection(mut self, log: &Log, page: Option<&[u8]>) -> R<Projection> {
+        // Resolving competing renders depends on the actual native page,
+        // including any concurrent erasure. Never memoize that choice.
+        if self.drawing.competing() {
+            return self.drawing.finish(page);
+        }
+        if self.flat.is_none() {
+            self.flat = Some(self.drawing.finish(None)?);
+        }
+        let result = self.flat.as_ref().unwrap().clone();
+        log.drawing.keep(self);
+        Ok(result)
+    }
 }
 
 impl Drawing {
-    fn collect(path: &Path, have: Option<&[Have]>) -> R<Self> {
-        let mut page = Self::default();
-        for located in path.values().filter(|v| v.visible(have)) {
-            let update = match &located.data {
-                Change::Remove => {
-                    page = Self::default();
-                    continue;
-                }
-                Change::Shapes(u) => u,
-                _ => return Err(INVALID),
-            };
-            for (id, (prior, next)) in &update.edits {
-                page.edit(id, prior, next, update.force)?;
-            }
-        }
-        Ok(page)
-    }
-
     fn edit(&mut self, id: &str, prior: &Record, next: &Record, force: bool) -> R<()> {
+        #[cfg(test)]
+        tests::EDITS.set(tests::EDITS.get() + 1);
         let before = prior.read(id)?;
         let after = next.read(id)?;
         let same_lifetime = prior.deleted == next.deleted;
@@ -569,7 +693,9 @@ impl Drawing {
         self.bindings.values().any(|b| !b.alternatives.is_empty())
     }
 
-    fn finish(mut self, page: Option<&[u8]>) -> R<Projection> {
+    fn finish(&self, page: Option<&[u8]>) -> R<Projection> {
+        let mut obsolete = self.obsolete.clone();
+        let mut tombstones = Cow::Borrowed(&self.tombstones);
         // Missing records are not erasures. Only explicit native tombstones
         // can make another concurrent render preferable to the latest one.
         let mut candidates = HashSet::new();
@@ -591,15 +717,15 @@ impl Drawing {
         let mut owners = BTreeMap::new();
         let mut layers = vec![];
         let mut origins = None;
-        for (id, mut binding) in self.bindings {
-            let mut shape = binding.current;
+        for (id, binding) in &self.bindings {
+            let mut shape = Cow::Borrowed(&binding.current);
             let affected = |s: &Shape| s.projections(|p| !erased.contains(&p)).is_none();
             if !binding.alternatives.is_empty() && affected(&shape) {
-                self.obsolete.extend(claims(&shape)?);
+                obsolete.extend(claims(&shape)?);
                 if let Some(index) = binding.alternatives.iter().rposition(|s| !affected(s)) {
-                    let mut valid = binding.alternatives.swap_remove(index);
+                    let mut valid = binding.alternatives[index].clone();
                     style(&mut valid, &shape, None, true);
-                    shape = valid;
+                    shape = Cow::Owned(valid);
                 } else {
                     // Separate tablet gestures can both have left their
                     // mark. Follow surviving moves before testing whether
@@ -609,14 +735,17 @@ impl Drawing {
                         .as_ref()
                         .ok_or(UNREADABLE)?;
                     shape
+                        .to_mut()
                         .recover_moves(&binding.alternatives, &erased, origins)
                         .ok_or(UNREADABLE)?;
                     let mut changes = ink::LineChanges::default();
                     changes
                         .erased
                         .extend(claims(&shape)?.into_iter().filter(|p| erased.contains(p)));
-                    if shape.rebind(&changes).is_none() {
-                        self.tombstones.insert(id, shape.data["version"].take());
+                    if shape.to_mut().rebind(&changes).is_none() {
+                        tombstones
+                            .to_mut()
+                            .insert(id.clone(), shape.to_mut().data["version"].take());
                         continue;
                     }
                 }
@@ -627,23 +756,25 @@ impl Drawing {
             layers.push(shape.layer());
             rows.push(shape);
         }
-        self.obsolete.retain(|p| !owners.contains_key(p));
+        for id in owners.keys() {
+            obsolete.remove(id);
+        }
         #[derive(Serialize)]
-        struct Sheet {
-            shapes: Vec<Shape>,
+        struct Sheet<'a> {
+            shapes: Vec<Cow<'a, Shape>>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            tombstones: BTreeMap<String, Value>,
+            tombstones: &'a BTreeMap<String, Value>,
         }
         let bytes = serde_json::to_vec(&Sheet {
             shapes: rows,
-            tombstones: self.tombstones,
+            tombstones: &tombstones,
         })
         .map_err(|_| INVALID)?;
         Ok(Projection {
             bytes,
             claims: owners,
             layers,
-            obsolete: self.obsolete,
+            obsolete,
         })
     }
 }
@@ -655,39 +786,47 @@ pub(super) fn fold(
     have: Option<&[Have]>,
     source: Option<&[Have]>,
 ) -> R<Projection> {
-    let drawing = Drawing::collect(path, have)?;
-    let page = if drawing.competing() {
+    let replay = log.drawing.collect(key, path, have)?;
+    let page = if replay.drawing.competing() {
         let id = key.strip_suffix("/overlay").ok_or(INVALID)?;
         log.view(&format!("{id}/ink"), source)?
             .bytes(log, |_| Err(UNREADABLE))?
     } else {
         None
     };
-    drawing.finish(page.as_deref())
+    replay.projection(log, page.as_deref())
 }
 
 pub(super) fn project(
-    _log: &Log,
-    _key: &str,
+    log: &Log,
+    key: &str,
     path: &Path,
     have: Option<&[Have]>,
     page: &ink::NativeCheckpoint,
 ) -> R<Option<ink::NativeCheckpoint>> {
-    let drawing = Drawing::collect(path, have)?;
-    if drawing.obsolete.is_empty() && !drawing.competing() {
+    let mut replay = log.drawing.collect(key, path, have)?;
+    if replay.drawing.obsolete.0.is_empty() && !replay.drawing.competing() {
+        // An invalid overlay must not make otherwise independent ink unreadable.
+        if replay.flat.is_none() {
+            replay.flat = replay.drawing.finish(None).ok();
+        }
+        log.drawing.keep(replay);
         return Ok(None);
     }
-    let mut projection = drawing.finish(Some(page.page()))?;
-    if projection.obsolete.is_empty() {
+    let projection = replay.projection(log, Some(page.page()))?;
+    if projection.obsolete.0.is_empty() {
         return Ok(None);
     }
     let live = ink::live_lines(page.page()).ok_or(UNREADABLE)?;
-    projection.obsolete.retain(|id| live.contains_key(id));
-    if projection.obsolete.is_empty() {
+    let obsolete: HashSet<_> = live
+        .into_keys()
+        .filter(|id| projection.obsolete.contains(id))
+        .collect();
+    if obsolete.is_empty() {
         return Ok(None);
     }
     let mut after = page.page().to_vec();
-    ink::retire_lines(&mut after, projection.obsolete).ok_or(UNREADABLE)?;
+    ink::retire_lines(&mut after, obsolete).ok_or(UNREADABLE)?;
     let derived = ink::native_changes(Some(page.page()), &after).ok_or(UNREADABLE)?;
     ink::native_apply(Some(page), &[derived])
         .map(Some)
