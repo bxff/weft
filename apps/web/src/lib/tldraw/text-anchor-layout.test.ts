@@ -159,6 +159,36 @@ test('the tablet applies a text offset to a child, never a direct layer with ide
     ])
 })
 
+test('reopened descendants share their direct group frame even with their own anchor', () => {
+    const doc = sentinelDocument(ANCHOR_TEXT_END, 1, 'one')
+    const parent = doc.anchoredGroups()[0]!
+    const child = addInkGroup(doc, sentinelAuthor, parent.nodeId)
+    const grandchild = addInkGroup(doc, sentinelAuthor, child.nodeId)
+    const other = addInkGroup(doc, sentinelAuthor)
+    const dormant = addInkGroup(doc, sentinelAuthor, other.nodeId)
+    const stamp = doc.nextId(sentinelAuthor)
+    for (const group of [grandchild, dormant]) {
+        group.anchorId = lww(stamp, ANCHOR_TEXT_START)
+        group.anchorType = lww(stamp, 2)
+        group.anchorOriginX = lww(stamp, 30)
+        group.anchorThreshold = lww(stamp, 0)
+    }
+    const bytes = doc.serialize()
+    const saved = RmDocument.parse(bytes)
+    const check = (dy: number) => {
+        const offsets = computeAnchorOffsets(saved, measure)
+        expect(offsets.size).toBe(3)
+        for (const group of [parent, child, grandchild]) {
+            expect(offsets.get(crdtIdKey(group.nodeId))).toEqual({ dx: -464, dy })
+        }
+        expect(offsets.has(crdtIdKey(dormant.nodeId))).toBe(false)
+    }
+    check(267.59375)
+    expect(saved.serialize()).toEqual(bytes)
+    insertText(saved, null, 'first\n', { authorUuid: sentinelAuthor })
+    check(337.140625)
+})
+
 test('type 1 follows the pen, type 2 keeps the recorded x, and a missing id leaves the ink alone', () => {
     const doc = sentinelDocument(ANCHOR_TEXT_START, 1, '\t\n\tZ')
     const text = doc.rootTextBlock!.text

@@ -5,16 +5,17 @@ import type { DeviceTextShape } from './DeviceTextShapeUtil'
 import { checkboxBounds, notesPaintLines, STRIKE_RISE_INK, STRIKE_WIDTH_INK } from './device-text-svg'
 import { displayParagraphs } from './text-anchor-layout'
 import { canvasMeasure, columnWidthInk, DEVICE_TEXT_LEFT_MARGIN_INK, layoutText, MARKER_BASELINE_DROP_INK, metricsFor } from './text-metrics'
+import { rowProvider, type StockNotdef } from './native-row-provider'
 import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF, usesNativeFontFaces, type NativeNotesRaster } from './native-font-profile'
 
-type Glyph = { glyphId?: number; ch: string; font: string; em: number; x: number; y: number; marker: boolean }
+type Glyph = { glyphId?: number; stockNotdef?: StockNotdef; ch: string; font: string; em: number; x: number; y: number; marker: boolean }
 export type NotesFacePhase = { delta: [number, number]; transform: [number, number, number, number] }
 export type NotesTextPaint = {
     textOrigin: { x: number; y: number }
     repaint?: NativeRasterRegion
     glyphs: Glyph[]
     browserGlyphs: ({ path: string; x: number; y: number } | Omit<Glyph, 'marker'>)[]
-    boxes: { x: number; y: number; size: number; checked?: boolean; height?: number }[]
+    boxes: { x: number; y: number; size: number; checked?: boolean; height?: number; scriptBox?: true }[]
     raster: NativeNotesRaster
 }
 
@@ -113,8 +114,22 @@ export function prepareNotesTextPaint(shape: DeviceTextShape, raster: NativeNote
         }
         if (line.shaped) {
             if (!raster.glyphIds) return
-            for (const { glyphId, font, ch, x, dy } of line.shaped.glyphs) {
-                if (!raster.faces.includes(font) || !Number.isSafeInteger(glyphId) || glyphId <= 0) return
+            for (const entry of line.shaped.scriptBoxes ?? []) {
+                if (raster.missingGlyphs !== 'stock-sdk-diagnostic-v1' || !rowProvider.confirmsAbsence?.(entry) ||
+                    !Number.isFinite(entry.x) || !Number.isFinite(entry.dy)) return
+                boxes.push({ scriptBox: true, x: entry.x, y: line.y + entry.dy - line.emInk, size: line.emInk })
+            }
+            for (const entry of line.shaped.glyphs) {
+                const { glyphId, font, ch, x, dy, stockNotdef } = entry
+                if (!raster.faces.includes(font)) return
+                if (stockNotdef !== undefined) {
+                    if (raster.missingGlyphs !== 'stock-sdk-diagnostic-v1' || !rowProvider.confirmsAbsence?.(entry) ||
+                        glyphId !== 0 || (stockNotdef !== 'no-cmap' && stockNotdef !== 'upright-only' && stockNotdef !== 'unloaded-face') ||
+                        !Number.isFinite(x) || !Number.isFinite(dy) || [...ch].length !== 1) return
+                    glyphs.push({ glyphId, stockNotdef, font, ch, x, y: line.y + dy, em: line.emInk, marker: false })
+                    continue
+                }
+                if (!Number.isSafeInteger(glyphId) || glyphId <= 0 || glyphId > 65535) return
                 glyphs.push({ glyphId, font, ch, x, y: line.y + dy, em: line.emInk, marker: false })
             }
         } else for (const run of line.runs) {

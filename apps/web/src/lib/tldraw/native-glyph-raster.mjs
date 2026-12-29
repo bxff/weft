@@ -58,14 +58,30 @@ export function createGlyphRaster({wasmUrl, fontUrl, weights}) {
   }
   async function drawNativeText(data) {
     const start=performance.now(), {rows,w,h,scale}=data
+    const stock = data.missingGlyphs === 'stock-sdk-diagnostic-v1'
+    // Keep the ordinary indexed and cmap paths independent of glyph zero.
+    for (const { glyphId, stockNotdef, em, ch } of rows) {
+      if (stockNotdef !== undefined) {
+        if (!stock || glyphId !== 0 || scale !== 1 || ![32,36,46,64].includes(em) ||
+            (stockNotdef !== 'no-cmap' && stockNotdef !== 'upright-only' && stockNotdef !== 'unloaded-face') || [...ch].length !== 1)
+          throw Error('Invalid .notdef request')
+      } else if (glyphId !== undefined && (!Number.isSafeInteger(glyphId) || glyphId <= 0 || glyphId > 65535)) {
+        throw Error('Invalid glyph index')
+      }
+    }
+    for (const box of data.boxes) {
+      if (box.scriptBox !== undefined && (!stock || box.scriptBox !== true || scale !== 1 ||
+          ![32,36,46,64].includes(box.size) || box.height !== undefined || box.checked !== undefined ||
+          !Number.isFinite(box.x) || !Number.isFinite(box.y))) throw Error('Invalid script box request')
+    }
     const api=await warmFaces(rows)
     const loaded=performance.now()
     // Qt keeps the transform delta on the shared FreeType face after a bitmap
     // cache miss. At fit the matrix is identity, so selecting the outline
     // pass does not clear that delta. The sorted fit rows model an empty cache.
     const cacheMisses = new Set(), faceDelta = new Map()
-    for (const {ch,font,em,x,y,glyphId} of data.fitRows) {
-      if (x < -em || x >= w || y < 0 || y >= h + em || !ch.trim()) continue
+    for (const {ch,font,em,x,y,glyphId,stockNotdef} of data.fitRows) {
+      if (x < -em || x >= w || y < 0 || y >= h + em || (!stockNotdef && !ch.trim())) continue
       const xFixed = Math.trunc(x*64)
       const phase = 16*Math.floor((((xFixed % 64) + 64) % 64 + 1)/16)
       const key = [font,em,glyphId === undefined ? ch : -glyphId,phase].join('/')
@@ -104,14 +120,17 @@ export function createGlyphRaster({wasmUrl, fontUrl, weights}) {
         paints.push({ mask, x, y, ...bounds })
       }
     }
-    for(const {ch,font,x,y,em,glyphX,glyphY,glyphId} of rows){
+    for(const {ch,font,x,y,em,glyphX,glyphY,glyphId,stockNotdef} of rows){
       // Qt converts the projected origin to 26.6 by truncation. Rounding
       // here can advance a mask by a quarter pixel on a fractional column.
       const x64=Math.trunc(x*64),outline=em*scale>64
       const left=outline?Math.floor(x):Math.floor(x64/64)
       const phase=16*Math.floor(((x64-left*64)+1)/16)
       const baseline=outline?Math.floor(y):Math.round(Math.round(y*64)/64)
-      const idx=slots.get(font),code=glyphId===undefined ? ch.codePointAt(0) : -glyphId
+      const idx=slots.get(font)
+      // Each missing scalar must pass the native face's cmap check before
+      // reuse, even when two absences draw the same .notdef bitmap.
+      const code=stockNotdef ? 'absent-' + ch.codePointAt(0) : glyphId===undefined ? ch.codePointAt(0) : -glyphId
       function mask(tileX,tileY){
         const shift = faceDelta.get(font) ?? 0
         const key = outline ? [idx,em,code,glyphX,glyphY,left,baseline,tileX,tileY,shift].join('/') :
@@ -119,7 +138,9 @@ export function createGlyphRaster({wasmUrl, fontUrl, weights}) {
         const cached = masks.get(key)
         if (cached) return cached
         renderedMasks++
-        const ptr=outline
+        const ptr=stockNotdef
+          ? api.bitmap_notdef(idx,ch.codePointAt(0),Math.round(em*64),65536,phase)
+          : outline
           ? api.outline_glyph(idx,code,Math.round(em*64),scale,glyphX,glyphY,shift,0,
               panX,panY,left,baseline,tileX,tileY,w,h,textX,textY)
           : api.bitmap(idx,code,Math.round(em*64),Math.round(scale*65536),phase)
@@ -153,7 +174,7 @@ export function createGlyphRaster({wasmUrl, fontUrl, weights}) {
     let bounds = full
     let baseId
     const boxesKey = retain && data.boxes.map(box =>
-      [box.x,box.y,box.size,box.height,box.checked].join('/')).join(';')
+      [box.x,box.y,box.size,box.height,box.checked,box.scriptBox].join('/')).join(';')
     if (retain && previous && previous.id === retain.baseId &&
         previous.viewport === currentViewport && previous.boxesKey === boxesKey) {
       bounds = findDamage(previous.paints, paints)
@@ -198,6 +219,22 @@ export function createGlyphRaster({wasmUrl, fontUrl, weights}) {
           for (let x = left; x < right; x++) {
             const pos = ((y - bounds.top) * width + x - bounds.left) * 4
             frame.data[pos] = frame.data[pos + 1] = frame.data[pos + 2] = 0
+          }
+        }
+        continue
+      }
+      if (box.scriptBox) {
+        // Qt 6.10.3's 1x raster draws a one-pixel outline inset by two.
+        // The PDF exporter uses a different, filled vector path.
+        const left = Math.floor(box.x) + 2
+        const top = Math.round(box.y) + 2
+        const right = left + box.size - 5
+        const bottom = top + box.size - 5
+        for (let y = Math.max(0,top); y <= Math.min(h-1,bottom); y++) {
+          for (let x = Math.max(0,left); x <= Math.min(w-1,right); x++) {
+            if (x !== left && x !== right && y !== top && y !== bottom) continue
+            const i = 4 * (y*w + x)
+            frame.data[i] = frame.data[i+1] = frame.data[i+2] = 0
           }
         }
         continue

@@ -3,6 +3,8 @@ import staged from './native-font-profile.generated.json'
 type GlyphTable = Record<string, Record<string, number>>
 export type NativeNotesRaster = {
     glyphIds?: true
+    /** Explicit desktop test profile. Ordinary profiles reject missing shapes. */
+    missingGlyphs?: 'stock-sdk-diagnostic-v1'
     weights?: Record<string, number>
     decorations?: true
     fontBase: string

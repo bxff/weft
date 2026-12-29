@@ -360,7 +360,10 @@ function positionUnits(
 }
 
 function tabAdvance(pen: number): number {
-    return 48 - pen % 48
+    // Qt rounds the quotient to 26.6 before truncating the tab index.
+    // A pen half a quotient tick short already reaches the next stop.
+    const stop = 48
+    return (Math.floor((pen + stop / 128) / stop) + 1) * stop - pen
 }
 
 type LineBox = { top: number; baseline: number; height: number }
@@ -509,6 +512,7 @@ export interface GlyphRun extends TextSpan { xs: number[] }
  * anchored handwriting and SVG must use the same kerning and tab stops. */
 export function* positionedRows(
     spans: readonly TextSpan[], m: StyleMetrics, starts: readonly number[], measure?: MeasureFn,
+    widthInk = Infinity,
 ) {
     const paint = graphemePaintSpans(spans)
     const length = paint.reduce((n, s) => n + s.text.length, 0)
@@ -565,6 +569,19 @@ export function* positionedRows(
                 base = end
                 unit = 0
                 shaped = undefined
+            }
+        }
+        // The last painted character can precede spaces that did not
+        // fit. Expose that dash without moving the space or newline caret.
+        if (to < length || pen > widthInk - DEVICE_TEXT_RIGHT_MARGIN_INK) {
+            for (let j = runs.length - 1; j >= 0; j--) {
+                const run = runs[j]!
+                let end = run.text.length
+                while (end && run.text[end - 1] === ' ') end--
+                if (!end) continue
+                if (run.text[end - 1] === '\u00ad')
+                    run.text = run.text.slice(0, end - 1) + '-' + run.text.slice(end)
+                break
             }
         }
         yield { i, from, to, runs, penEnd: pen }
@@ -688,7 +705,11 @@ function wrapControls(
         }
         // A forced cut can paint a dash that contributed no break cost.
         // Tabs and trailing spaces affect carets but add no visible ink.
-        return { end, natural: advance + dash, ink: ink + units[end - 1]!.dash }
+        let painted = end
+        if (end < units.length || advance + pending > max)
+            while (painted > start && units[painted - 1]!.char === ' ') painted--
+        const shown = painted > start ? units[painted - 1]!.dash : 0
+        return { end, natural: advance + dash, ink: ink + shown }
     }
     for (let start = 0; start < units.length;) {
         let row = fit(start, limit, false)
@@ -824,7 +845,7 @@ export function layoutText(
         const m = metricsFor(p.style, p.sizeCode, p.indentLevel)
         const left = m.indentInk > 0 ? m.indentInk : DEVICE_TEXT_LEFT_MARGIN_INK
         const avail = widthInk - left - DEVICE_TEXT_RIGHT_MARGIN_INK
-        const glyphRows = rowProvider.rows?.(p, m, widthInk)
+        const glyphRows = rowProvider.rows?.(p, m, widthInk, paras.length)
         const lines = glyphRows ? {
             glyphRows, lineStarts: glyphRows.map(r => r.start), lineWidthsInk: glyphRows.map(r => r.advance),
         } : wrapParagraph(p.spans, m, avail, measure)

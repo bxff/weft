@@ -227,3 +227,39 @@ test('discretionary breaks keep the original UTF-16 positions and paint one fina
     expect(rows[0]!.runs[0]!.text).toBe('\u00ad-')
     expect(rows[0]!.endX).toBe(rows[0]!.source.penEnd)
 })
+
+test('a discretionary dash before discarded spaces paints without advancing their carets', () => {
+    const body = metricsFor(1)
+    const before = penPositions('w', body).end + 4
+    const width = penPositions('w\u00ad ', body).end + 8
+    const word = para('w\u00ad ')
+    const tight = svg([word], width - 1 / 64)[0]!
+    const fit = svg([word], width)[0]!
+    expect(tight.runs[0]!.text).toBe('w- ')
+    expect(fit.runs[0]!.text).toBe('w\u00ad ')
+    expect(tight.runs[0]!.xs).toEqual([4, before, before])
+    expect(tight.source.penEnd).toBe(fit.source.penEnd)
+    expect(tight.endX).toBe(before + penPositions('-', body).end)
+    expect(fit.endX).toBe(before)
+    const split = { style: 1, spans: [span('w\u00ad'), span('  ', true), span('Z')] }
+    const [head, tail] = svg([split], 50)
+    expect(head!.runs.map(r => r.text)).toEqual(['w-', '  '])
+    expect(head!.runs[1]!.xs[0]).toBe(before)
+    expect(tail!.source.from).toBe(4)
+})
+
+test('tab stops round the quotient before resolving the following glyph and wrap', () => {
+    const body = metricsFor(1)
+    const next = (x: number) => x + penPositions('\tZ', body, undefined, undefined, x).xs[1]!
+    for (const stop of [48, 96, 144]) {
+        const edge = stop - 0.375
+        expect(next(edge - 1 / 64)).toBe(stop)
+        expect(next(edge)).toBe(stop + 48)
+        expect(next(edge + 1 / 64)).toBe(stop + 48)
+        expect(next(stop)).toBe(stop + 48)
+    }
+    const starts = (width: number) =>
+        layoutText([para('♢\tZ')], 100, () => width / INK_PER_PX).paras[0]!.lineStarts
+    expect(starts(47.609375)).toEqual([0])
+    expect(starts(47.625)).toEqual([0, 2])
+})

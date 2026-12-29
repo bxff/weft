@@ -2,7 +2,7 @@
 import {
     ANCHOR_TEXT_END, ANCHOR_TEXT_START, END_MARKER,
     crdtIdEquals, crdtIdKey, linearizeRootText, parseStyleExtra, rootTextCharPositions,
-    type CharPosition, type RmDocument, type Text, type TextParagraph,
+    type CharPosition, type Group, type RmDocument, type Text, type TextParagraph,
 } from '@weft/rm-format'
 import {
     canvasMeasure, caretXs, layoutText, lineBox, metricsFor, PARA_STRIDE_INK, positionedRows,
@@ -61,13 +61,16 @@ export function computeAnchorOffsets(
     const tree = doc.tree()
     const text = tree.rootText
     if (!text) return out
-    // Xochitl applies anchors to groups inside a layer, never the layer
-    // itself. Retain the layer records on disk even when they have anchors.
-    const layers = new Set([crdtIdKey(tree.root.nodeId)])
-    for (const [, item] of tree.root.children.entries()) {
-        if (item.kind === 'group') layers.add(crdtIdKey(item.nodeId))
+    // On reopen only direct children of a layer register text anchors.
+    // A nested group keeps its metadata but draws in its parent's frame.
+    const direct = new Map<string, Group>()
+    for (const [, layer] of tree.root.children.entries()) {
+        if (layer.kind !== 'group') continue
+        for (const [, item] of layer.children.entries()) {
+            if (item.kind === 'group') direct.set(crdtIdKey(item.nodeId), item)
+        }
     }
-    const groups = anchored.filter(g => !layers.has(crdtIdKey(g.nodeId)))
+    const groups = anchored.filter(g => direct.has(crdtIdKey(g.nodeId)))
     if (!groups.length) return out
     const raw = linearizeRootText(text)
     const ps = displayParagraphs(text, raw)
@@ -141,7 +144,17 @@ export function computeAnchorOffsets(
                 }
             }
         }
-        out.set(id, { dx, dy: text.posY + y })
+        const offset = { dx, dy: text.posY + y }
+        const pending = [direct.get(id)!]
+        while (pending.length) {
+            const group = pending.pop()!
+            const key = crdtIdKey(group.nodeId)
+            if (out.has(key)) continue
+            out.set(key, offset)
+            for (const [, item] of group.children.entries()) {
+                if (item.kind === 'group' && !direct.has(crdtIdKey(item.nodeId))) pending.push(item)
+            }
+        }
     }
     return out
 }

@@ -4,6 +4,47 @@ import { itemRefKey, RefResolver, type OverlayShape } from '@weft/sync-engine'
 import { END_MARKER, Pen, PenColor, RmDocument, type Line } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
 import { StudioController } from './controller'
+import { addInkGroup } from '../../../../../fixtures/text-group'
+
+test('a nested visibility register masks descendants without hiding siblings or changing the saved ink', () => {
+    const authorUuid = '88d9ec19-979a-4d44-8056-bfd889d42f93'
+    const doc = RmDocument.empty(authorUuid)
+    const holder = addInkGroup(doc, authorUuid)
+    const child = addInkGroup(doc, authorUuid, holder.nodeId)
+    const resolver = new RefResolver(doc)
+    const inkShapes = new Map<string, string>()
+    for (const [id, parentId] of [['parent', holder.nodeId], ['child', child.nodeId], ['sibling', doc.defaultLayerId()!]] as const) {
+        const item = doc.appendLine({
+            kind: 'line', tool: Pen.MARKER_2, color: PenColor.BLACK, thicknessScale: 1, startingLength: 0,
+            timestamp: END_MARKER, moveId: null,
+            points: [0, 10].map(x => ({ x, y: 0, speed: 60, width: 40, direction: 0, pressure: 120 })),
+        }, { authorUuid, parentId })
+        inkShapes.set(itemRefKey(resolver.toRef(item.itemId)!), id)
+    }
+    let hidden = new Set<string>()
+    const controller = Object.assign(Object.create(StudioController.prototype), {
+        session: { document: doc, currentOverlay: { shapes: [] } }, inkShapes, inkLineSources: inkShapes,
+        detachedInk: new Set(), detachedShapes: new Set(), overlayLayers: new Map(),
+        setHiddenShapes: (masked: Set<string>) => { hidden = masked },
+    })
+    const check = (...ids: string[]) => {
+        const bytes = doc.serialize()
+        controller.session.document = RmDocument.parse(bytes)
+        controller.applyLayerVisibility()
+        expect(hidden).toEqual(new Set(ids))
+        expect(controller.session.document.serialize()).toEqual(bytes)
+    }
+    check()
+    doc.setLayerVisible(child.nodeId, false, { authorUuid })
+    check('child')
+    doc.setLayerVisible(holder.nodeId, false, { authorUuid })
+    check('parent', 'child')
+    doc.setLayerVisible(child.nodeId, true, { authorUuid })
+    check('parent', 'child')
+    doc.blocks.push({ ...holder })
+    doc.setLayerVisible(holder.nodeId, true, { authorUuid })
+    check()
+})
 
 test('a native label change updates the visible text once and replay preserves its derived index', () => {
     const record: OverlayShape = {
