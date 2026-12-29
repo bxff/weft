@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Schema } from 'effect'
-import { Mat } from 'tldraw'
+import { GeoShapeUtil, Mat, toRichText } from 'tldraw'
+import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
 import { projectionRevision } from '../../web/src/lib/tldraw/shape-projection'
 import { RmDocument } from '../../../packages/rm-format/src/index'
 import { applyOps } from '../../../packages/sync-engine/src/apply-ops'
@@ -426,3 +427,58 @@ test('an accepted solid with separate edge passes survives a fresh read and comp
         expect(write({ type: 'delete_shape', shapeId }).strokes).toHaveLength(0)
     }
 })
+
+function browserPattern(text: string) {
+    const fixture = sheet()
+    const { doc, overlay } = fixture
+    const shapeId = 'shape:room'
+    const props = { ...GeoShapeUtil.prototype.getDefaultProps(), w: 80, h: 80, dash: 'none',
+        color: 'blue', fill: 'pattern', richText: toRichText(text) }
+    const pose = { x: -415, y: 22, rotation: 0 }
+    const original = projectObject({ type: 'geo', id: shapeId, props, ...pose })
+    const shape = { shapeId, kind: 'geo' as const, props, ...pose, version: { ts: 1, actor: authorUuid },
+        coordinateSpace: 'page' as const, renderRevision: original.renderRevision }
+    applyOps(doc, overlay, [{ type: 'upsert-shape', parts: original.parts, shape }], { authorUuid })
+    return { ...fixture, shapeId, pose }
+}
+
+test('a borderless browser pattern near the page limit keeps its label and remains CLI editable', () => {
+    const { overlay, read, write, shapeId, pose } = browserPattern('I')
+    expect(read().shapes[0]!.editable).toBe(true)
+    const resize = (w: number, h: number) =>
+        write({ type: 'update_shape', shapeId, w: w / RM_SCALE, h: h / RM_SCALE }).shapes[0]!
+    const fitted = resize(833, 840)
+    expect(fitted.strokeIds.length).toBeGreaterThan(32_761)
+    expect(fitted.editable).toBe(true)
+    const saved = overlay.shapes[0]!
+    expect(saved.renderRevision).toBe(projectionRevision('geo', Mat.Translate(pose.x, pose.y),
+        saved.props as object, undefined, 'stripes'))
+    expect(read().shapes[0]!.fields?.text).toBe('I')
+    const smaller = resize(43.5, 88)
+    expect(smaller.editable).toBe(true)
+    expect(smaller.fields?.text).toBe('I')
+    expect(overlay.shapes[0]!.renderRevision).toBe(projectionRevision('geo', Mat.Translate(pose.x, pose.y),
+        overlay.shapes[0]!.props as object))
+}, 90_000)
+
+test('optional pattern ends respect CLI point and coordinate limits in either edit order', () => {
+    const { read, shapeId, doc } = browserPattern('')
+    const view = read()
+    const layer = view.layers[0]!.id
+    const resize = { type: 'update_shape', shapeId, w: 617 / RM_SCALE, h: 840 / RM_SCALE }
+    const labels = (n: number) => [100, 300, 500].map(y => ({ type: 'create_shape', kind: 'text', layer,
+        text: 'B'.repeat(n), font: 'sans', size: 'm', x: 10, y }))
+    const plan = (...items: unknown[]) => edits(view, Schema.decodeUnknownSync(ops)(items))
+    const before = doc.serialize()
+    for (const items of [[resize, ...labels(426)], [...labels(426), resize]]) {
+        const batch = plan(...items)
+        const marks = batch.flatMap(op => op.type === 'upsert-shape' ? op.parts.flatMap(p => p.strokes) : [])
+        expect(marks.reduce((n, s) => n + s.points.length, 0)).toBe(149_512)
+    }
+    expect(() => plan(resize, ...labels(430))).toThrow(/Too many projected samples/)
+    const [edge] = plan({ ...resize, x: 99032.78277777779 })
+    if (edge?.type !== 'upsert-shape') throw Error('Lost pattern')
+    expect(edge.parts.flatMap(p => p.strokes)).toHaveLength(24_256)
+    expect(() => plan({ ...resize, x: 99034 })).toThrow(/coordinate range/)
+    expect(doc.serialize()).toEqual(before)
+}, 90_000)

@@ -109,7 +109,10 @@ test('pattern stays clipped to a scaled, rotated shape and maintains the local t
         expect(base!.length).toBeGreaterThan(90)
         expect(lines.length).toBeGreaterThan(550)
         const rows = new Set<number>()
-        for (const line of lines) {
+        const full = lines.filter(line => line[0]!.width === Math.round(1.25 * scale * 4 / RM_SCALE))
+        expect(full).toHaveLength(scale === 1 ? 1400 : 634)
+        expect(lines.length - full.length).toBe(scale === 1 ? 25 : 0)
+        for (const line of full) {
             const local = line.map(p => Mat.applyToPoint(inverse, { x: p.x * RM_SCALE, y: p.y * RM_SCALE }))
             const offset = local[0]!.x + local[0]!.y
             const row = Math.round(offset / scale * 3 / 8)
@@ -121,6 +124,24 @@ test('pattern stays clipped to a scaled, rotated shape and maintains the local t
             expect(local[1]!.x - local[0]!.x).toBeLessThan(4 * scale / 3 + tolerance)
         }
         expect(rows.size).toBeGreaterThan(80)
+        // The bottom edge includes the tips of one more row of
+        // capsules at scale 1. They have a thinner nib and multiple passes.
+        const tips = lines.slice(full.length)
+        expect(lines.slice(0, full.length)).toEqual(full)
+        const tileColumns = new Set<number>()
+        for (const line of tips) {
+            expect(line).toHaveLength(6)
+            const radius = line[0]!.width * RM_SCALE / 8
+            const local = line.map(p => Mat.applyToPoint(inverse, { x: p.x * RM_SCALE, y: p.y * RM_SCALE }))
+            const column = Math.floor(local[0]!.x / 8)
+            tileColumns.add(column)
+            for (const p of local) {
+                expect(p.x - column * 8).toBeWithin(0, 8)
+                expect(p.y).toBeGreaterThan(148)
+                expect(p.y + radius).toBeLessThanOrEqual(150)
+            }
+        }
+        expect(tileColumns.size).toBe(tips.length)
     }
 })
 

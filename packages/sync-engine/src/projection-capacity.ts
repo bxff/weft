@@ -6,6 +6,7 @@ import { RefResolver } from './refs'
 /** A partial erase can expose the entire native stack as individually
  * addressable SDK records. createShapes rejects an oversized batch. */
 export const EDITOR_SHAPE_LIMIT = 32_768
+export class ProjectionCapacityError extends RangeError {}
 const nativeBytes = 32 << 20
 const nativeRecords = nativeBytes / 256 // device/revisions/src/ink/native.rs
 
@@ -116,7 +117,7 @@ export function checkProjectionCapacity(doc: RmDocument, overlay: OverlayDocumen
         if (b.type === 'sceneGlyphItem' && !b.deletedLength && b.glyph) shapes++
     }
     if (shapes > EDITOR_SHAPE_LIMIT)
-        throw RangeError('Too many native marks to edit this page. Reduce the shape size, simplify the fill or use another page.')
+        throw new ProjectionCapacityError('Too many native marks to edit this page. Reduce the shape size, simplify the fill or use another page.')
     if (records <= nativeRecords && bytes <= nativeBytes &&
         bytes + (doc.sourceByteLength ?? doc.serialize().byteLength) <= nativeBytes) return
     // Undo can leave a pending order writer, opacity and a full projection
@@ -132,11 +133,11 @@ export function checkProjectionCapacity(doc: RmDocument, overlay: OverlayDocumen
                 applyOps(trial, structuredClone(overlay), ops, { authorUuid })
                 if (trial.blocks.length === doc.blocks.length) return
             } catch (cause) {
-                throw new RangeError(message, { cause })
+                throw new ProjectionCapacityError(message, { cause })
             }
         }
     }
-    throw new RangeError(message)
+    throw new ProjectionCapacityError(message)
 }
 
 function restoredPlacement(overlay: OverlayDocument, ops: LocalOp[]) {

@@ -106,6 +106,7 @@ import { drawableRect, pdfHighlightRecord, type PdfHighlightShape } from './PdfH
 import { imageFrame, imageVertices, type ImageFrame } from './image-texture'
 import { CanvasHistory, guardHistory, isReplayingHistory, replayPlacement } from './canvas-history'
 import { canvasGroups, displayStack, layerOrder, validIndex } from './canvas-order'
+import { fitPatternCapacity, patternEdges } from './pattern-capacity'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments, react } from 'tldraw'
@@ -623,8 +624,10 @@ export class StudioController {
         if (!this.projectionReady(shape) && !await this.ensureShapeFonts(shape)) return
         if (source !== this.detachedSource(shapeId) || this.editor.getShape(shape.id) !== shape) return
         // The SDK masks a detached source with zero opacity. Project its saved style.
-        const proposal = this.projectShape({ ...shape, opacity: source.opacity ?? 1 })
-        if (!proposal || proposal === RETRY_TEXT_PROJECTION || proposal.type !== 'upsert-shape') return
+        const projected = this.projectShape({ ...shape, opacity: source.opacity ?? 1 })
+        if (!projected || projected === RETRY_TEXT_PROJECTION || projected.type !== 'upsert-shape') return
+        const proposal = patternEdges(projected.parts)
+            ? fitPatternCapacity(this.session.document, this.session.currentOverlay, [projected])[0]! : projected
         const before: DetachedPreview['before'] = []
         for (const part of source.rendered) for (const ref of part.items) {
             const key = itemRefKey(ref)
@@ -2206,8 +2209,8 @@ export class StudioController {
             }
         }
         const orderChanged = this.capturePaintOrder(ops, replacements, transforms, ordered)
-        if (ops.length) checkProjectionCapacity(this.session.document, this.session.currentOverlay, ops)
-        return { ops, deferred, overlay, replacements, transforms, projected, orderChanged, deleting, eraseAt, moving }
+        const accepted = ops.length ? fitPatternCapacity(this.session.document, this.session.currentOverlay, ops) : ops
+        return { ops: accepted, deferred, overlay, replacements, transforms, projected, orderChanged, deleting, eraseAt, moving }
     }
 
     private async flushBatch(mode: FlushMode): Promise<void> {
