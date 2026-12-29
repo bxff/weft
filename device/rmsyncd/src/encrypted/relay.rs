@@ -332,6 +332,10 @@ impl Signal {
 }
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
+// A successful watch already waited for a change. Limit the *start*
+// rate of immediate replies, without leaving a blind interval after
+// a normal long poll. Old relays still get the ordinary poll interval.
+const WATCH_INTERVAL: Duration = Duration::from_millis(50);
 
 // Resolve a reply against the same active writer and the same submitted
 // receipt. In particular, the tablet's own append can wake a wait before
@@ -415,7 +419,7 @@ pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
                 result = connection.watch_changes(&reports) => result,
                 _ = revised => {
                     refresh = true;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(WATCH_INTERVAL.saturating_sub(now.elapsed())).await;
                     continue;
                 }
             }
@@ -435,7 +439,7 @@ pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
                 );
                 crate::timing::book_check(|| checked);
                 if watching || refresh {
-                    delay = Duration::from_secs(1);
+                    delay = WATCH_INTERVAL.saturating_sub(now.elapsed());
                 }
             }
             Err(e) => {

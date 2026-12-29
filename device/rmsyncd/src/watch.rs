@@ -31,7 +31,24 @@ pub fn start(state: &AppState) -> notify::Result<notify::RecommendedWatcher> {
         for path in event.paths {
             if let Some(change) = changed(&watched, &path) {
                 if let Change::Book(doc) = &change {
-                    store.native_write(doc);
+                    // Always queue the inventory scan below. Only a proven
+                    // echo may skip extending the native writer quiet gate.
+                    // Inotify can report two writes in the same timestamp
+                    // tick. Publication uses a rename (or a new link), so
+                    // in-place writes must always extend the quiet period.
+                    let publish = !cfg!(target_os = "linux")
+                        || matches!(
+                            event.kind,
+                            EventKind::Create(_)
+                                | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                        );
+                    if !publish
+                        || !path
+                            .strip_prefix(&watched)
+                            .is_ok_and(|name| store.installed_page_event(name))
+                    {
+                        store.native_write(doc);
+                    }
                 }
                 if path.extension().is_some_and(|ext| ext == "metadata") {
                     let _ = tx.send(Change::Directory);

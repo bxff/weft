@@ -34,6 +34,9 @@ pub struct Store {
     // Native file events arrive before the coalesced capture wake. A relay
     // notification during a writing burst must never race a fresh install.
     recent: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    // A rename by this process also wakes the native watcher. Remember
+    // the exact target inode briefly, never just a path or a time interval.
+    published: Arc<std::sync::Mutex<HashMap<PathBuf, (FileStamp, Instant)>>>,
     extra_files: Arc<std::sync::Mutex<Option<ExtraFiles>>>,
     pub(crate) stock_owns_index: bool,
     // Only the stopped paired scan owns the strong reference. A cloned
@@ -170,12 +173,57 @@ impl Store {
             locks: Arc::new(Mutex::new(HashMap::new())),
             tree_lock: Arc::new(Mutex::new(())),
             recent: Arc::default(),
+            published: Arc::default(),
             extra_files: Arc::default(),
             stock_owns_index: false,
             stopped_downloads: std::sync::Weak::new(),
             #[cfg(target_os = "linux")]
             editor_page_locks: false,
         }
+    }
+
+    pub(crate) fn installed_page_event(&self, relative: &Path) -> bool {
+        if relative.extension().is_none_or(|ext| ext != "rm") {
+            return false;
+        }
+        let mut published = self.published.lock().unwrap();
+        let Some((stamp, until)) = published.get(relative) else {
+            return false;
+        };
+        if Instant::now() < *until
+            && self
+                .xochitl_dir
+                .join(relative)
+                .symlink_metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| FileStamp::from_metadata(&m))
+                .as_ref()
+                == Some(stamp)
+        {
+            return true;
+        }
+        published.remove(relative);
+        false
+    }
+
+    pub(crate) fn publish_page(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        create: bool,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let relative = path
+            .strip_prefix(&self.xochitl_dir)
+            .map_err(io::Error::other)?;
+        write_checked(
+            path,
+            bytes,
+            create.then_some(0o666),
+            check,
+            Some((self, relative)),
+        )
     }
 
     pub(crate) fn native_write(&self, doc: &str) {
@@ -824,20 +872,7 @@ pub(crate) fn install_new_file(
     mode: u32,
     check: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("missing parent"))?;
-    let mut staged = tempfile::Builder::new()
-        .prefix(DURABLE_TEMP_PREFIX)
-        .permissions(std::fs::Permissions::from_mode(mode))
-        .tempfile_in(directory)?;
-    staged.write_all(bytes)?;
-    staged.as_file().sync_all()?;
-    check()?;
-    staged
-        .persist_noclobber(path)
-        .map_err(|error| error.error)?;
-    sync_directory(directory)
+    write_checked(path, bytes, Some(mode), check, None)
 }
 
 pub(crate) const DURABLE_TEMP_PREFIX: &str = ".weft-durable-";
@@ -877,22 +912,87 @@ pub(crate) fn atomic_write_checked(
     bytes: &[u8],
     check: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    write_checked(path, bytes, None, check, None)
+}
+
+fn write_checked(
+    path: &Path,
+    bytes: &[u8],
+    create_mode: Option<u32>,
+    check: impl FnOnce() -> io::Result<()>,
+    page: Option<(&Store, &Path)>,
+) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("missing parent"))?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(DURABLE_TEMP_PREFIX)
-        .tempfile_in(dir)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(DURABLE_TEMP_PREFIX);
+    if let Some(mode) = create_mode {
+        builder.permissions(std::fs::Permissions::from_mode(mode));
+    }
+    let mut staged = builder.tempfile_in(dir)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    let before = page.and_then(|_| FileStamp::from_metadata(&staged.as_file().metadata().ok()?));
     check()?;
-    temp.persist(path).map_err(|error| error.error)?;
+    {
+        // Serialize just publication and the watcher's identity check.
+        // The returned descriptor still refers to our staged file even if
+        // the editor has already replaced its name. Rename changes ctime.
+        let mut guard = page.map(|(store, name)| (store.published.lock().unwrap(), name));
+        let file = if create_mode.is_some() {
+            staged.persist_noclobber(path)
+        } else {
+            staged.persist(path)
+        }
+        .map_err(|err| err.error)?;
+        if let (Some((published, name)), Some(mut staged)) = (&mut guard, before) {
+            let now = Instant::now();
+            published.retain(|_, (_, until)| *until > now);
+            if let Some(installed) = file
+                .metadata()
+                .ok()
+                .and_then(|m| FileStamp::from_metadata(&m))
+            {
+                staged.changed = installed.changed;
+                if staged == installed {
+                    published.insert(name.to_path_buf(), (installed, now + Store::QUIET));
+                }
+            }
+        }
+    }
     sync_directory(dir)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suppress_only_the_exact_installed_page_echo() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned());
+        let page = Path::new("one.rm");
+        let file = root.path().join(page);
+        store.publish_page(&file, b"first", true, || Ok(()))?;
+        assert!(store.installed_page_event(page));
+        assert!(store.installed_page_event(page));
+        // A simultaneous pen write to another page must keep its quiet gate.
+        assert!(!store.installed_page_event(Path::new("two.rm")));
+        store.native_write("doc");
+        store.publish_page(&file, b"second", false, || Ok(()))?;
+        assert!(store.installed_page_event(page));
+        assert!(store.quiet_in("doc").is_some());
+        std::fs::write(&file, b"physical pen")?;
+        assert!(!store.installed_page_event(page));
+        store.publish_page(&file, b"third", false, || Ok(()))?;
+        atomic_write_checked(&file, b"third", || Ok(()))?;
+        assert!(!store.installed_page_event(page));
+        store.publish_page(&file, b"fourth", false, || Ok(()))?;
+        std::fs::remove_file(file)?;
+        assert!(!store.installed_page_event(page));
+        Ok(())
+    }
 
     #[test]
     fn capture_requires_the_inventoried_file() {

@@ -797,7 +797,9 @@ impl Notebook {
                             .ok_or_else(invalid)?,
                     ),
                 };
-                if matches!(c.target_file, Target::Ink(_) | Target::PageData) && c.prior.is_none() {
+                if matches!(c.target_file, Target::Ink(_)) {
+                    store.publish_page(&c.path, &bytes, c.prior.is_none(), verify)?;
+                } else if matches!(c.target_file, Target::PageData) && c.prior.is_none() {
                     install_new_file(&c.path, &bytes, 0o666, verify)?;
                 } else if let Target::Asset(page, file) = c.target_file {
                     store.write_asset_if(doc, page, file, &bytes, verify)?;
