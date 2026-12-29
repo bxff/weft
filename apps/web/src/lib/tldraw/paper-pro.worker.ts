@@ -2,7 +2,7 @@ import { paperViewport, type InkPaper, type InkHighlight } from './pdf-ink'
 import { inkBitmapWriter, presentOnSheet } from './ink-bitmap'
 import { paintReturnedInk, returnSurface } from './return-ink'
 import { sameSnapshot, hasPaperProGrain, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
-import { PenColor, type Line } from '@weft/rm-format'
+import { Pen, PenColor, type Line } from '@weft/rm-format'
 import { PAPER_PRO_SCREEN_WIDTH } from '@weft/rm-ink/sheet'
 import { clearOutsideViewport, createGlyphRaster } from './native-glyph-raster.mjs'
 import type { InkBand } from './ink-band.worker'
@@ -16,7 +16,7 @@ type RasterRequest = Scene | { id: number; camera: NotesCamera; paperText?: Imag
 export type InkRequest = RasterRequest | { primeNotesRaster: NativeNotesRaster } | { paper: InkPaper }
 let paper: InkPaper | undefined
 let highlights: InkHighlight[] = []
-type Entry = { line: Line; left: number; right: number; top: number; bottom: number }
+type Entry = { line: Line; left: number; right: number; top: number; bottom: number; outline?: { width: number; pad: number } }
 let foreground: number | undefined
 let notes: NotesTextPaint | undefined
 let wasmUrl: string | undefined
@@ -34,7 +34,7 @@ let retainedInk: {revision: number; viewKey: string; paint: ReturnType<typeof re
 function unpack({ line, points: packed }: PackedStroke): Entry {
     const points = []
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
-    let pad = 32 + Math.abs(line.thicknessScale) * 20
+    let maxWidth = 0
     for (let i = 0; i < packed.length; i += 6) {
         const x = packed[i]!, y = packed[i + 1]!, width = packed[i + 4]!
         points.push({ x, y, speed: packed[i + 2]!, direction: packed[i + 3]!, width, pressure: packed[i + 5]! })
@@ -42,9 +42,14 @@ function unpack({ line, points: packed }: PackedStroke): Entry {
         right = Math.max(right, x)
         top = Math.min(top, y)
         bottom = Math.max(bottom, y)
-        pad = Math.max(pad, Math.abs(width) + 32)
+        maxWidth = Math.max(maxWidth, Math.abs(width))
     }
-    return { line: { ...line, points }, left: left - pad, right: right + pad, top: top - pad, bottom: bottom + pad }
+    const pad = 32 + Math.max(Math.abs(line.thicknessScale) * 20, maxWidth)
+    const outline = line.tool === Pen.ERASER_AREA || line.tool === Pen.ZOOM || line.tool === Pen.SELECTION
+    return {
+        line: { ...line, points }, left: left - pad, right: right + pad, top: top - pad, bottom: bottom + pad,
+        ...(outline && { outline: { width: maxWidth, pad } }),
+    }
 }
 
 function browserFace(directory: string, name: string): Promise<string> {
@@ -212,7 +217,22 @@ function postNotes(id: number, pixels: Uint8ClampedArray, hasGrain: boolean, sta
 
 // Bounds are in page coordinates. Changing the budget changes the extent we
 // prepaint, never the scale used to generate stroke edges or Pencil grain.
-let sceneBounds: NativeRasterRegion
+let pageBounds: NativeRasterRegion
+let hasOutlines = false
+
+// The three saved dashed outlines unscale the feathered nib. At low zoom
+// its radius in screen pixels can exceed the packed page-space padding.
+// Use the same extent for pan coverage, viewport culling and worker bands.
+function atViewScale(s: SceneStroke, scale: number): SceneStroke {
+    if (!s.outline) return s
+    // visitSolidTriangles adds a 0.75 px feather to the diameter before
+    // dividing out the scale. Leave one extra pixel for rounding.
+    const radius = (s.outline.width / 4 + 0.75 / scale) / 2
+    const extra = (radius + 1) / scale - s.outline.pad
+    if (extra <= 0) return s
+    return { ...s, left: s.left - extra, right: s.right + extra, top: s.top - extra, bottom: s.bottom + extra }
+}
+
 function boundsOf(strokes: Entry[]) {
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
     for (const s of strokes) {
@@ -281,7 +301,8 @@ async function paintInkBitmap(strokes: SceneStroke[], camera: NotesCamera) {
     return surface.transferToImageBitmap()
 }
 
-async function paintLiveInk(id: number, view: NotesCamera) {
+async function paintLiveInk(id: number, view: NotesCamera, scene: SceneStroke[]) {
+    const sceneBounds = hasOutlines ? boundsOf(scene) : pageBounds
     const {scale} = view
     let coverage = {
         left: -view.x, right: view.width - view.x,
@@ -330,7 +351,8 @@ async function onInkRequest(data: RasterRequest) {
             next.some((entry, i) => entry.line !== scene[i]?.line || entry.argb !== scene[i]?.argb || !sameSnapshot(entry, scene[i]!))) inkRevision++
         for (const band of bands) band?.ids.clear()
         scene = next
-        sceneBounds = boundsOf(next)
+        hasOutlines = next.some(s => s.outline)
+        pageBounds = boundsOf(next)
         lines = retained
         return
     }
@@ -345,13 +367,14 @@ async function onInkRequest(data: RasterRequest) {
                 workerAt: performance.timeOrigin + started }, { transfer: [pixels.buffer] })
             return
         }
+        const projected = hasOutlines ? scene.map(s => atViewScale(s, camera.scale)) : scene
         if (data.liveInk && !notes) {
             noteBase = undefined
             retainedInk = undefined
-            await paintLiveInk(id, camera)
+            await paintLiveInk(id, camera, projected)
             return
         }
-        const visible = scene.some(s => s.layerBounds) ? scene : scene.filter(s => s.right * camera.scale + camera.x >= -4 &&
+        const visible = projected.some(s => s.layerBounds) ? projected : projected.filter(s => s.right * camera.scale + camera.x >= -4 &&
             s.left * camera.scale + camera.x <= camera.width + 4 && s.bottom * camera.scale + camera.y >= -4 &&
             s.top * camera.scale + camera.y <= camera.height + 4)
         const started = performance.now()

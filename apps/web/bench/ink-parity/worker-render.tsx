@@ -2,6 +2,7 @@ import { checkPaperSurface } from "./pdf-surface";
 import { createRoot } from "react-dom/client";
 import { atom, EditorProvider, type Editor } from "tldraw";
 import { END_MARKER, PaperProPen, Pen, PenColor, RmDocument, type Line } from "@weft/rm-format";
+import { paperProRasterScale } from "@weft/rm-ink";
 import { rasterizePaperProInk, type NativeStroke } from "@weft/rm-ink/paper-pro";
 import { renderCover } from "../../src/lib/cover-render";
 import type { StudioController } from "../../src/lib/tldraw/controller";
@@ -36,7 +37,7 @@ window.checkInkWorker = async () => {
   host.style.cssText = "position:fixed;inset:0";
   const root = createRoot(host);
   const turned = atom("landscape", false);
-  const z = 226 / 144;
+  let z = 226 / 144;
   const x = () => turned.get() ? 1074 : 810;
   const listen = () => () => {};
   const editor = {
@@ -68,18 +69,20 @@ window.checkInkWorker = async () => {
       const canvas = host.querySelector<HTMLCanvasElement>("canvas[data-camera]");
       if (!canvas) continue;
       const camera = JSON.parse(canvas.dataset.camera!);
-      if (camera.landscape !== turned.get()) continue;
+      if (camera.landscape !== turned.get() || camera.scale !== paperProRasterScale(z)) continue;
       if (camera.height !== (turned.get() ? 1620 : 2154)) throw Error("Wrong paper height at " + step);
       const m = new DOMMatrix(canvas.style.transform);
-      const { width, height } = canvas;
-      const expected = rasterizePaperProInk(strokes, {
-        x: x() - m.e, y: -m.f, width, height, scale: 1, rasterScale: 1, landscape: turned.get(),
-      });
+      // Compare the whole viewport. Using the worker crop as our reference
+      // would hide any ink its culling or prepaint bounds discarded.
+      const { width, height } = camera;
+      const view = new OffscreenCanvas(width, height).getContext("2d")!;
+      view.drawImage(canvas, m.e, m.f);
+      const expected = rasterizePaperProInk(strokes, camera);
       // The worker makes white paper transparent before transferring its bitmap.
       const words = new Uint32Array(expected.buffer);
       for (let i = 0; i < words.length; i++) if (words[i] === 0xffffffff) words[i] = 0;
       if (!words.some(Boolean)) throw Error("No ink in " + step);
-      compare(step, canvas.getContext("2d")!.getImageData(0, 0, width, height), expected);
+      compare(step, view.getImageData(0, 0, width, height), expected);
       return;
     }
     throw Error("No published ink for " + step);
@@ -117,6 +120,16 @@ window.checkInkWorker = async () => {
     strokes = [...strokes.slice(0, 2), { line: erase, layer: "b", layerBounds }];
     controller.onPaperProInkImported!();
     await frame("erase in next group");
+    // The dashed nib can extend beyond the packed line bounds at low zoom.
+    z = 0.1;
+    for (const tool of [Pen.ERASER_AREA, Pen.ZOOM, Pen.SELECTION]) {
+      strokes = [{ line: {
+        ...marker, tool,
+        points: marker.points.map((p, i) => ({ ...p, x: 400 + i * 800, y: 620, width: 12 })),
+      } }];
+      controller.onPaperProInkImported!();
+      await frame("zoomed-out outline " + tool);
+    }
     await checkPaperSurface();
   } finally {
     root.unmount();
