@@ -46,6 +46,39 @@ test('a kerned pair loses its adjustment on a line break and at a change of mark
     expect(layoutText([split], 120).paras[0]!.lineWidthsInk).toEqual([20.765625 + glyphAdvanceInk('V', m, { bold: true })])
 })
 
+test('unseen body pairs use the nearer weight and never override a measured spacing or zero', () => {
+    const m = metricsFor(1)
+    const adjustment = (text: string, bold: boolean, italic: boolean) => {
+        const mark = { bold, italic }
+        return (penPositions(text, m, mark).xs[1]! - glyphAdvanceInk(text[0]!, m, mark)) * 64
+    }
+    // Inferred from the two upright grids. Cover tightening and widening.
+    expect(adjustment('AY', true, false)).toBe(-152)
+    expect(adjustment('AY', false, true)).toBe(-135)
+    expect(adjustment('FT', true, true)).toBe(10)
+    // Measured entries, including zeros, beat the estimate.
+    expect(adjustment('To', true, false)).toBe(-139)
+    expect(adjustment('eg', true, false)).toBe(0)
+    expect(adjustment('at', false, true)).toBe(0)
+    expect(adjustment('e.', true, true)).toBe(0)
+    expect(adjustment('ev', false, false)).toBe(0)
+    expect(adjustment('ev', true, false)).toBe(-10)
+    expect(adjustment('Ea', true, true)).toBe(0)
+})
+
+test('a marked line fits using inferred spacing, then drops that spacing when the pair wraps', () => {
+    const span = { text: 'AY', bold: true, italic: false }
+    const m = metricsFor(1)
+    const { end } = penPositions(span.text, m, span)
+    const widths = [...span.text].map(ch => glyphAdvanceInk(ch, m, span))
+    expect(end).toBe(widths[0]! + widths[1]! - 152 / 64)
+    const body = { style: 1, spans: [span] }
+    expect(layoutText([body], 8 + end).paras[0]!.lineStarts).toEqual([0])
+    const wrapped = layoutText([body], 8 + end - 1 / 64).paras[0]!
+    expect(wrapped.lineStarts).toEqual([0, 1])
+    expect(wrapped.lineWidthsInk).toEqual(widths)
+})
+
 test('the stock marker formula matches digit, letter and nested numeral controls', () => {
     const depths = [...Array<number>(12).fill(0), 1, 1, 1, 1, 2, 2, 2, 3]
     const source = paragraphsToRichText(depths.map((depth, i) => ({

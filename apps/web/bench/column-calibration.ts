@@ -166,6 +166,39 @@ calibrate(grid.pdf, grid.samples([...Array.from({ length: 16 }, (_, i) => i + 9)
 calibrate(pairs.pdf, pairs.samples(Array.from({ length: 23 }, (_, i) => i + 1)), false)
 assert.equal(Object.keys(bounds).length, 37)
 
+// The marked body samples cover fewer pairs than the two upright sans
+// grids. Only infer spacing if both upright measurements move the pen in
+// the same direction. Use the nearer weight (regular for italic, medium
+// for bold) and rescale medium's design units to the body em. Check how
+// well that predicts shared pairs without replacing them. A measured zero
+// is evidence too. It must take precedence before zeros are pruned.
+const regular = measured[32]![0]!.pairs, medium = measured[36]![0]!.pairs
+for (const mark of [1, 2, 3]) {
+    const target = measured[32]![mark]!.pairs
+    let shared = 0, added = 0, before = 0, after = 0, worse = 0, largest = 0
+    for (const [pair, upright] of Object.entries(regular)) {
+        const weight = medium[pair]
+        if (weight === undefined || upright * weight <= 0) continue
+        const units = Math.round(weight * 1000 / (36 * 64))
+        const estimate = mark & 1 ? Math.round(units * 32 * 64 / 1000) : upright
+        const observed = target[pair]
+        if (observed === undefined) {
+            target[pair] = estimate
+            added++
+            continue
+        }
+        const error = Math.abs(estimate - observed)
+        before += Math.abs(observed)
+        after += error
+        if (error > Math.abs(observed)) worse++
+        largest = Math.max(largest, error)
+        shared++
+    }
+    assert.deepEqual([shared, added], [253, 592])
+    assert(after < before && largest < 64)
+    console.log('Body pair estimates in 1/64 units', { mark, shared, added, before, after, worse, largest })
+}
+
 // Both regular serif sizes share the same design. Cross-check every
 // repeated pair before extending the larger size with any unmeasured pair.
 const small = measured[46]![0]!.pairs, large = measured[64]![0]!.pairs
