@@ -854,3 +854,92 @@ test(`a timed-out ${slow} inventory yields to a closed save after a fresh direct
     await expect(synced).toBeVisible()
     expect(accepted).toEqual([true])
 })
+
+test('manual Sync leaves the editor usable before the first byte and Close cancels the transfer', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Interactive')
+    await openNotebook(page, 'Interactive')
+    await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    await page.evaluate(id => {
+        window.fetch = new Proxy(window.fetch, { async apply(request, target, args: Parameters<typeof fetch>) {
+            if (String(args[0]).endsWith('/' + id + '/inventory') && !document.body.dataset.waiting) {
+                const signal = args[1]!.signal!
+                document.body.dataset.waiting = 'yes'
+                await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+                document.body.dataset.stopped = 'yes'
+                signal.throwIfAborted()
+            }
+            return Reflect.apply(request, target, args)
+        } })
+    }, directoryId(page))
+    await button(page, 'Sync').click()
+    await page.waitForFunction(() => document.body.dataset.waiting)
+    await expect(button(page, 'Close')).toBeEnabled({ timeout: 2000 })
+    expect(await canvas(page).evaluate(el => el.closest('[inert]') === null)).toBe(true)
+    await button(page, 'Close').click()
+    await page.waitForFunction(() => document.body.dataset.stopped, undefined, { timeout: 2000 })
+    await expect(button(page, 'Actions for Interactive')).toBeVisible()
+})
+
+for (const manual of [false, true])
+test('a slow directory download keeps its progress' + (manual ? ' during manual Sync' : ' while an edit waits to send'), async ({ page, browser, context }) => {
+    const code = await createLibrary(page)
+    const notebook = await createStream(page, 'Testing')
+    await openNotebook(page, 'Testing')
+    const directory = directoryId(page)
+    const synced = page.getByText('Synced with Weft.', { exact: true })
+    await expect(synced).toBeVisible()
+    await context.setOffline(true)
+    await offlineText(page, 'Hello after reconnect')
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await createItem(peer, 'New on another device')
+        await page.bringToFront()
+        // Force ordinary range paging, as for a prefix older than 16 saves.
+        await page.route('**/' + directory + '/inventory', route => {
+            const headers = route.request().headers()
+            delete headers['x-weft-have']
+            return route.continue({ headers })
+        })
+        // Slow only the body of the real signed directory response. The
+        // first bytes and the tail each arrive within the idle allowance,
+        // but the complete transfer takes longer than the old fixed limit.
+        await page.evaluate(id => {
+            const timeout = AbortSignal.timeout.bind(AbortSignal)
+            AbortSignal.timeout = ms => timeout(ms === 20_000 ? 1500 : ms)
+            window.fetch = new Proxy(window.fetch, { async apply(request, target, args: Parameters<typeof fetch>) {
+                const response: Response = await Reflect.apply(request, target, args)
+                if (!response.url.endsWith('/' + id + '/read') || !response.ok) return response
+                const bytes = new Uint8Array(await response.arrayBuffer())
+                const signal = args[1]?.signal
+                return new Response(new ReadableStream({
+                    async start(controller) {
+                        for (const part of [bytes.subarray(0, 128), bytes.subarray(128)]) {
+                            await new Promise(resolve => setTimeout(resolve, 900))
+                            signal?.throwIfAborted()
+                            controller.enqueue(part)
+                            document.body.dataset.receiving = 'yes'
+                        }
+                        controller.close()
+                    },
+                }), response)
+            } })
+        }, directory)
+        let downloads = 0
+        page.on('request', req => { if (req.url().endsWith('/' + directory + '/read')) downloads++ })
+        const confirmed = page.waitForResponse(r => r.url().endsWith('/' + notebook + '/append') && r.ok(), { timeout: 9000 })
+        await context.setOffline(false)
+        if (manual) {
+            await page.waitForFunction(() => document.body.dataset.receiving)
+            await button(page, 'Sync').click()
+            await expect(canvas(page)).toBeVisible()
+        }
+        await confirmed
+        await expect(synced).toBeVisible()
+        expect(downloads).toBe(1)
+        await openNotebook(peer, 'Testing')
+        await expect(peer.locator('.tl-shape[data-shape-type=text]')).toHaveText('Hello after reconnect')
+    } finally { await peer.close() }
+})

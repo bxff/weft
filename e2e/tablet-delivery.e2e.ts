@@ -14,7 +14,7 @@ import { type CrdtId, crdtId, Pen, PenColor, RmDocument, uuidToBytesLE, writeBlo
 import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
-import { notebookAppend } from './v3'
+import { directoryId, notebookAppend } from './v3'
 import { relayLink } from './relay-link'
 import { saveThroughReader } from './page-resave'
 
@@ -294,7 +294,7 @@ for (const sample of flowSeeds(4).map(fixture)) test(sample.title, async ({ page
         renameSync(join(root, 'new-pen'), file)
         writeFileSync(tree, index(edited))
         await expect.poll(async () => pens(await exported(page)), { timeout, intervals: [500, 1000] }).toEqual(expected)
-        const context = await browser.newContext({ baseURL, serviceWorkers: 'block' })
+        const context = await browser.newContext({ baseURL: baseURL!, serviceWorkers: 'block' })
         try {
             const fresh = await context.newPage()
             await login(fresh)
@@ -565,17 +565,21 @@ timed('live latency from pen up to native reload and from tablet save to browser
     })
 })
 
-timed('large paste and four real moves reach the native editor with every stroke intact', async ({ page, link }) => {
-    timed.setTimeout(120_000)
+async function preparePaste(page: Page) {
     const html = execFileSync(join(homedir(), '.bun/bin/bun'), ['--no-env-file', 'apps/web/bench/paste-selection.ts'],
         { encoding: 'utf8', maxBuffer: 2 << 20 })
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+    await page.bringToFront()
+    await page.evaluate(value => navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([value], { type: 'text/html' }),
+        'text/plain': new Blob(['Ink'], { type: 'text/plain' }),
+    })]), html)
+}
+
+timed('large paste and four real moves reach the native editor with every stroke intact', async ({ page, link }) => {
+    timed.setTimeout(120_000)
     await liveNotebook(page, link, async ({ file, health, canvas, refreshes, exited }) => {
-        await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
-        await page.bringToFront()
-        await page.evaluate(value => navigator.clipboard.write([new ClipboardItem({
-            'text/html': new Blob([value], { type: 'text/html' }),
-            'text/plain': new Blob(['Ink'], { type: 'text/plain' }),
-        })]), html)
+        await preparePaste(page)
         link.shape(Number(process.env.WEFT_TEST_RTT_MS ?? 0), Number(process.env.WEFT_TEST_KBPS ?? Infinity))
         let bytes = 0, snapshots = 0
         page.on('request', request => {
@@ -652,3 +656,62 @@ timed('large paste and four real moves reach the native editor with every stroke
             for (const ms of samples) expect(ms).toBeLessThan(500)
     })
 })
+
+timed('an offline edit reaches a second browser after a slow 748-shape download',
+    async ({ page, browser, link }) => {
+        timed.setTimeout(120_000)
+        const code = await createLibrary(page)
+        const name = 'Slow reconnect'
+        await createItem(page, name)
+        await openNotebook(page, name)
+        const directory = directoryId(page)
+        const peer = await browser.newPage({ baseURL: link.origin, serviceWorkers: 'block' })
+        try {
+            await page.context().setOffline(true)
+            await addText(page, 'Hello 24')
+            await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+            const local = pens(await exported(page))
+            expect(local.length).toBeGreaterThan(0)
+            await login(peer)
+            await unlock(peer, code)
+            await openNotebook(peer, name)
+            await preparePaste(peer)
+            const surface = (await peer.locator('.tl-canvas').boundingBox())!
+            await peer.mouse.move(surface.x + surface.width / 2, surface.y + surface.height / 2)
+            const saved = peer.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok())
+            await peer.keyboard.press('ControlOrMeta+v')
+            await saved
+            await expect(peer.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+            const remote = pens(await exported(peer))
+            expect(remote).toHaveLength(748)
+
+            // Shape actual TCP connections, with production sync timers. The
+            // browser has to pull the earlier save before it sends its own.
+            await page.bringToFront()
+            const kbps = Number(process.env.WEFT_RECONNECT_KBPS ?? 140)
+            const start = link.receivedBytes()
+            link.shape(80, kbps)
+            let accepted = 0
+            page.on('response', r => { if (notebookAppend(r.request(), directory) && r.ok()) accepted++ })
+            const at = performance.now()
+            const posted = page.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok(), { timeout: 90_000 })
+            await page.context().setOffline(false)
+            try { await posted }
+            finally {
+                console.log('Reconnect', kbps, 'kbps', Math.round(performance.now() - at), 'ms,',
+                    link.receivedBytes() - start, 'bytes,', accepted, 'appends')
+                link.shape(0, Infinity)
+            }
+            await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible({ timeout: 12_000 })
+            await peer.bringToFront()
+            await expect(peer.locator('.tl-shape[data-shape-type=text]')).toHaveText('Hello 24', { timeout: 12_000 })
+            const sort = (lines: ReturnType<typeof pens>) => lines.sort((a, b) =>
+                a.id.authorUuid.localeCompare(b.id.authorUuid) || a.id.clock - b.id.clock)
+            const expected = sort([...remote, ...local])
+            for (const tab of [peer, page]) {
+                await tab.bringToFront()
+                expect(sort(pens(await exported(tab)))).toEqual(expected)
+            }
+            expect(accepted).toBe(1)
+        } finally { await peer.close() }
+    })

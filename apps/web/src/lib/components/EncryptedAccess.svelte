@@ -18,6 +18,7 @@
     import NotebookHeader from './NotebookHeader.svelte'
     import BranchPanel from '../branches/BranchPanel.svelte'
     import type { Branches, BranchSummary } from '../../../../../device/revisions/branches'
+    import { SyncPass } from '../../../../../device/revisions/transfer'
     import { watchChanges } from '../../../../../device/revisions/watch'
     import TabletSync from './TabletSync.svelte'
     import LibrarySearch from './LibrarySearch.svelte'
@@ -328,7 +329,7 @@
     let typing = $state(false)
 
     let pdf = new NotebookPdf()
-    let background: { stop: AbortController; task: Promise<void> } | undefined
+    let background: { stop: AbortController; task: Promise<void>; pass: SyncPass | undefined } | undefined
     let pendingPage = false, nextPageProbe = 0
     let readDuringDrain: (() => void) | undefined
     let drainFirst = false
@@ -419,14 +420,13 @@
         library?.close()
     })
 
-    async function poll(stop: AbortSignal) {
+    async function poll(stop: AbortSignal, pass?: SyncPass) {
         let update = false, checked = false, probing = false
         let owner: Session | undefined
         // Firefox can recover connectivity after an offline reload without
         // dispatching an online event to the new document.
         connected = navigator.onLine
-        const deadline = connected ? AbortSignal.timeout(20_000) : undefined
-        const signal = deadline ? AbortSignal.any([stop, deadline]) : stop
+        const signal = pass?.signal ?? stop
         const open = library
         const current = () => !signal.aborted && access.current() && open === library
         if (!connected) {
@@ -544,7 +544,7 @@
             // A timed-out pass consumed its hint. A quiet live feed may
             // never send another one. Navigation aborts need no retry.
             if (!stop.aborted && access.current() && !access.localOnly && open === library) {
-                if (deadline?.aborted) {
+                if (pass?.expired) {
                     paused = true
                     // Even a successful foreground exchange may have
                     // consumed most of this pass before the drain expired.
@@ -611,7 +611,9 @@
             if (!drainFirst) pendingPage = false
             outgoing = false
             const stop = new AbortController()
-            const task = poll(stop.signal).finally(() => {
+            const pass = offline ? undefined : new SyncPass(stop.signal, 20_000)
+            const task = poll(stop.signal, pass).finally(() => {
+                pass?.close()
                 if (background?.stop !== stop) return
                 background = undefined
                 // A busy editor may have deferred the handoff. Allow one
@@ -623,7 +625,7 @@
                 outgoing ||= waiting || sending && (offline || paused)
                 schedule(pendingHint || changed ? editWake : interval())
             })
-            background = { stop, task }
+            background = { stop, task, pass }
         }, delay)
     }
 
@@ -1588,23 +1590,18 @@
     }
 
     function sync() {
+        // Preserve the editor's save barrier, then let its regular policy
+        // check run without locking the canvas or blocking navigation.
+        // A download already in progress can finish before that check.
+        if (watchedBook && background?.pass?.receiving) return requestCheck(0)
         return run(async () => {
-            const signal = AbortSignal.timeout(12_000)
             if (canvas) {
-                // Manual sync cancels the background pass. Check the
-                // directory again before uploading anything on its behalf.
-                const open = library
-                verification = 'checking'
-                if (open) {
-                    const changed = await open.refresh(signal)
-                    if (signal.aborted || !access.current() || library !== open) return
-                    if (changed) list()
-                }
-                if (watchedBook) await exchange(signal)
-            } else {
-                const held = await session!.book.syncEditor(undefined, signal)
-                if (access.current()) status = syncStatus(held)
+                if (watchedBook) requestCheck(0)
+                return
             }
+            const signal = AbortSignal.timeout(12_000)
+            const held = await session!.book.syncEditor(undefined, signal)
+            if (access.current()) status = syncStatus(held)
         }, 'Couldn’t finish syncing. Try again.', { resume: true })
     }
 

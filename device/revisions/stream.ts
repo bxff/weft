@@ -10,6 +10,7 @@ import { MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/s
 import { pause, temporarilyUnavailable } from './offline'
 import { disputedSlot, receiptError } from './stream-proof'
 import type { Guard } from './branches'
+import { syncPass } from './transfer'
 
 type Have = { writer: string; ranges: [number, number][] }
 type Agreement = { generation: number; tag: string; writer: string; sealed: string }
@@ -185,14 +186,27 @@ export function withBlobs<T>(objects: Units, use: (blobs: Blobs) => T) {
     } finally { blobs.free() }
 }
 
-function page(needed: Have[]) {
+function page(needed: Have[], limit?: number) {
     const result: Have[] = []
     let budget = 4096
     for (const { writer, ranges } of needed) {
         if (!budget || result.length === 1024) break
         const part = ranges.slice(0, budget)
-        result.push({ writer, ranges: part })
         budget -= part.length
+        if (limit !== undefined) {
+            // Only subdivide a range after a previous download timed out.
+            for (const [i, [start, end]] of part.entries()) {
+                if (end - start + 1 >= limit) {
+                    part[i] = [start, start + limit - 1]
+                    part.length = i + 1
+                    limit = 0
+                    break
+                }
+                limit -= end - start + 1
+            }
+        }
+        result.push({ writer, ranges: part })
+        if (limit === 0) break
     }
     return result
 }
@@ -224,9 +238,9 @@ export function post(data: unknown, signal?: AbortSignal): RequestInit {
 }
 // An import page can contain a single 32 MiB save in base64. Renew the
 // idle deadline while bytes arrive, with a bounded budget per response.
-function download(response: Response, transferred?: () => void) {
+function download(response: Response, transferred?: () => void, first = 1) {
     if (!transferred || !response.body) return response
-    let received = 0, next = 1
+    let received = 0, next = first
     return new Response(response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
             received += chunk.byteLength
@@ -259,6 +273,7 @@ export class Stream {
     private state: ClientLog
     private last?: Inventory
     private inlineReads = false
+    private readLimit: number | undefined
     private epoch: Uint8Array | null | undefined
     // A failed IDB transaction leaves the verified save in memory. Remember
     // only its position so a retry can fetch it again, without pinning a PDF.
@@ -377,7 +392,7 @@ export class Stream {
     }
 
     private prefix() {
-        if (!this.inlineReads || !this.last || this.connection.budget || this.connection.guest ||
+        if (!this.inlineReads || this.readLimit || !this.last || this.connection.budget || this.connection.guest ||
             this.needsRefill || this.mismatch || this.unsaved.size || this.log.held()) return
         const have = this.have
         if (!have.length || have.length > 32 || have.some(h => h.ranges.length !== 1 || h.ranges[0]![0] !== 1)) return
@@ -392,9 +407,14 @@ export class Stream {
         const response = await this.request(this.path + 'inventory', {
             signal: signal ?? null, ...(prefix && { headers: { 'x-weft-have': prefix } }),
         })
+        // A normal inventory alone cannot renew a sync pass. Count large
+        // inline responses, which can include complete signed saves.
+        type Reply = Inventory & { page?: { saves: Save[] } }
+        const pass = prefix ? syncPass(signal) : undefined
+        const view = pass
+            ? await pass.read(progress => json<Reply>(download(response, progress, 16 << 10)))
+            : await json<Reply>(response, prefix ? this.connection.replayProgress?.transferred : undefined)
         this.inlineReads = response.headers.get('x-weft-inline') === '1'
-        const view = await json<Inventory & { page?: { saves: Save[] } }>(response,
-            prefix ? this.connection.replayProgress?.transferred : undefined)
         if (!prefix) delete view.page
         if (Number.isSafeInteger(view.version) && view.version > 3) throw new UpdateRequired()
         if (view.version !== 3 || !Number.isSafeInteger(view.generation) || view.generation < 0 ||
@@ -442,7 +462,8 @@ export class Stream {
                 if (!allowNetwork) throw Error(this.connection.localOnly && !this.last ? 'Reconnect to open this document' : 'Incomplete local attachment')
                 const source = this.connection.lineage?.log.has_object(id) ? this.connection.lineage : this
                 const response = await source.request(source.path + 'objects/' + id, { signal: signal ?? null })
-                const body = await network(() => download(response, this.connection.replayProgress?.transferred).arrayBuffer(), signal)
+                const body = await this.receive(signal, progress =>
+                    network(() => download(response, progress).arrayBuffer(), signal))
                 if (await attachmentId(body) !== id) throw Error('Incorrect attachment')
                 this.signal.throwIfAborted()
                 signal?.throwIfAborted()
@@ -748,8 +769,8 @@ export class Stream {
         if (!found) return
         const { other, prior } = found
 
-        const want = [{ writer: other.writer, ranges: [[other.seq, other.seq]] }]
-        const { saves } = await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)), this.connection.replayProgress?.transferred)
+        const want: Have[] = [{ writer: other.writer, ranges: [[other.seq, other.seq]] }]
+        const saves = await this.readSaves(want, signal)
         const packet = saves[0]
         if (saves.length !== 1 || !packet || packet.writer !== other.writer || packet.seq !== other.seq ||
             packet.commitment !== other.commitment || packet.signature !== other.signature || packet.generation > view.generation) return
@@ -778,17 +799,37 @@ export class Stream {
         } finally { trial.free() }
     }
 
+    private receive<T>(signal: AbortSignal | undefined, load: (progress?: () => void) => Promise<T>) {
+        const pass = syncPass(signal)
+        return pass ? pass.read(load) : load(this.connection.replayProgress?.transferred)
+    }
+
+    private async readSaves(want: Have[], signal?: AbortSignal) {
+        const response = await this.request(this.path + 'read', post({ want }, signal))
+        return (await this.receive(signal, progress => json<{ saves: Save[] }>(response, progress))).saves
+    }
+
     private async fetchPages(view: Inventory, signal?: AbortSignal, repair?: Uint8Array, submitted?: Save, inline?: Save[]) {
         for (;;) {
             let durable = this.have
             for (const { writer, seq } of this.unsaved.values()) {
                 durable = missing(durable, [{ writer, ranges: [[seq, seq]] }])
             }
-            const want = page(missing(view.have, durable))
+            const want = page(missing(view.have, durable), this.readLimit)
             if (!want.length) break
-            const saves = submitted && includes(want, submitted) && this.matchesCommit(view, submitted)
-                ? [submitted]
-                : inline ?? (await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)), this.connection.replayProgress?.transferred)).saves
+            let saves: Save[]
+            if (submitted && includes(want, submitted) && this.matchesCommit(view, submitted)) saves = [submitted]
+            else if (inline) saves = inline
+            else {
+                try { saves = await this.readSaves(want, signal) }
+                catch (cause) {
+                    // A whole page can exceed even the absolute deadline.
+                    // Resume from a single signed save on the next pass,
+                    // without truncating a save or ignoring a range hole.
+                    if (syncPass(signal)?.expired) this.readLimit = 1
+                    throw cause
+                }
+            }
             inline = undefined
             submitted = undefined
             if (!saves.length || saves.length > 500) throw Error('Incomplete save batch')
@@ -819,7 +860,9 @@ export class Stream {
                 if (group) size += bytes
             }
             if (batch.length) await flush()
+            if (this.readLimit) this.readLimit = this.readLimit < 256 ? this.readLimit * 2 : undefined
         }
+        this.readLimit = undefined
         if (this.log.fingerprint(string(view.have)) !== view.tag) {
             try { await this.inspectMismatch(view, signal) }
             catch (cause) {
@@ -929,6 +972,7 @@ export class Stream {
             })
             await response.body?.cancel()
             this.connection.replayProgress?.transferred?.()
+            syncPass(signal)?.progress()
         })
     }
 
@@ -947,6 +991,7 @@ export class Stream {
             const request = await json<{ ok: true }>(await this.request(this.path + 'append', post({ saves }, signal)))
             if (request.ok !== true) throw Error('Missing upload receipt')
             this.connection.replayProgress?.transferred?.()
+            syncPass(signal)?.progress()
         }
     }
 
