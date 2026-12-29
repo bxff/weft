@@ -106,11 +106,11 @@ const { Pen } = await import("@weft/rm-format");
 const { canRetainStroke } = await import("../../src/lib/tldraw/retained-pens");
 const { explorer, shrink } = await import("./scenes");
 const { snapshotEntries } = await import("../../../../packages/rm-ink/src/paper-pro/eraser-stroke");
-const { beginPaperProLayer, paperProTileSize, rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProStroke } = await import("@weft/rm-ink/paper-pro");
+const { beginPaperProLayer, isSavedEditTool, paperProTileSize, rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProStroke } = await import("@weft/rm-ink/paper-pro");
 const { paintReturnedInk, returnSurface } = await import("../../src/lib/tldraw/return-ink");
 if (replay?.strokes.some(({ line, argb }) => !supportsPaperProStroke(line, argb)))
   throw Error("Unsupported replay stroke");
-const erasing = values.erasers || replay?.strokes.some(s => s.line.tool === Pen.ERASER);
+const erasing = values.erasers || replay?.strokes.some(s => isSavedEditTool(s.line.tool));
 if (erasing && (textMode || values.gpu || replay?.gpu)) throw Error("Saved erasers use the ink worker. Omit --text and --gpu.");
 const erasers = erasing ? await import("./eraser-scenes") : undefined;
 let restored = 0;

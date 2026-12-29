@@ -46,7 +46,9 @@ function pointBounds(line: Line) {
 export function paperProTileBounds(line: Line, extent = pointBounds(line)) {
   const { left, top, right, bottom } = extent;
   // Eraser applies the thickness setting twice. Radius for paint still follows each sample.
-  const nominal = line.tool === Pen.ERASER ? Math.fround(10 * line.thicknessScale) : widths[line.tool] ?? 3;
+  const nominal = line.tool === Pen.ERASER || line.tool === Pen.MASKED_ERASER
+    ? Math.fround(10 * line.thicknessScale)
+    : widths[line.tool] ?? 3;
   const margin = multiplyAdd(Math.fround(line.thicknessScale), nominal, 2) * 0.5;
   return {
     left: left - margin,

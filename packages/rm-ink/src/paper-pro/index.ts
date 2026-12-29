@@ -18,3 +18,4 @@ export {viewerInkColor} from './viewer-colors'
 export { strokeCos, strokeSin } from "./stroke-angle";
 export { paperProTileBounds, paperProTileSize, projectTileBounds as projectPaperProTileBounds } from "./stroke-bounds";
 export { walkPagePaint, sameSnapshot } from "./page-paint";
+export { isSavedEditTool } from "./edit-overlay";

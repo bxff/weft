@@ -1,5 +1,5 @@
 import { strokeCos, strokeSin } from "./stroke-angle";
-import type { Line, Point } from "@weft/rm-format";
+import { Pen, type Line, type Point } from "@weft/rm-format";
 import { multiplyAdd } from "./pencil-fill";
 import type { PencilCamera } from "./pencil-stroke";
 import { nominalStrokeBounds, paperProTileSize } from "./stroke-bounds";
@@ -50,6 +50,8 @@ export function visitSolidTriangles(
 ) {
   let activePoint: Point;
   const scale = f32(camera.scale);
+  // Area outlines unscale the feathered diameter, keeping their nib in display pixels.
+  const unscale = line.tool === Pen.ERASER_AREA ? f32(1 / scale) : 1;
   const map =
     camera.rasterScale === undefined
       ? (value: number, offset: number) => f32(value * camera.scale + offset)
@@ -154,10 +156,11 @@ export function visitSolidTriangles(
   let cumulativeLength = f32(f32(line.startingLength) * scale);
   for (const point of line.points) {
     activePoint = point;
+    const diameter = multiplyAdd(f32(point.width * 0.25), scale, hard ? 0 : feather);
     const sample = {
       x: map(point.x, camera.x),
       y: map(point.y, camera.y),
-      radius: f32(multiplyAdd(f32(point.width * 0.25), scale, hard ? 0 : feather) * 0.5),
+      radius: f32(f32(diameter * unscale) * 0.5),
       length: cumulativeLength,
     };
     if (!previous) {

@@ -227,6 +227,18 @@ test('a saved eraser follows text offsets and stays out of the editable shape bi
     expect(moved.strokes[1].layerBounds.right).toBeGreaterThan(270)
     expect(mask.layerBounds.right).toBeLessThan(100)
     expect(controller.inkShapes.size).toBe(1)
+    // An outline or checker overlay has no editable SDK shape either,
+    // but it does not take an erase snapshot or restore a lower layer.
+    for (const tool of [Pen.ERASER_AREA, Pen.MASKED_ERASER]) {
+        erase.line!.tool = tool
+        controller.session.document = RmDocument.parse(doc.serialize())
+        const overlay = controller.paperProInkScene(true)
+        expect(overlay.strokes).toHaveLength(2)
+        expect(overlay.strokes[1].line.tool).toBe(tool)
+        expect(overlay.strokes[1].line.points[0].y).toBe(82)
+        expect(overlay.strokes[1].layerBounds).toBeUndefined()
+        expect(controller.inkShapes.size).toBe(1)
+    }
     doc.tombstone(erase.itemId)
     controller.session.document = RmDocument.parse(doc.serialize())
     expect(controller.paperProInkScene().strokes).toHaveLength(1)

@@ -5,7 +5,7 @@
 
 import { needsTextPaint, sheetScaleOverText } from './ink-over-text'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
-import { walkPagePaint, placeNativeLine, readViewerInkArgb, paperProMaskColor, supportsPaperProStroke, type NativeStroke } from '@weft/rm-ink/paper-pro'
+import { isSavedEditTool, walkPagePaint, placeNativeLine, readViewerInkArgb, paperProMaskColor, supportsPaperProStroke, type NativeStroke } from '@weft/rm-ink/paper-pro'
 
 import {
     AssetRecordType,
@@ -1293,7 +1293,7 @@ export class StudioController {
             let hasEraser = false
             const resolver = new RefResolver(document)
             for (const b of document.blocks) {
-                if (b.type === 'sceneLineItem' && b.line?.tool === Pen.ERASER && !b.deletedLength) hasEraser = true
+                if (b.type === 'sceneLineItem' && b.line && isSavedEditTool(b.line.tool) && !b.deletedLength) hasEraser = true
                 if (b.type === 'sceneImageItem' && b.image) {
                     // Undo cannot recover unknown inner fields from a tombstone.
                     // Some older photos also have two unbound stamps. A new
@@ -1426,14 +1426,14 @@ export class StudioController {
             else strokes.push(stroke)
         }
         if (erasers && byKey) {
-            // Saved erasers have no editable SDK shape. Interleave them with
+            // Saved erasers and edit overlays have no editable SDK shape. Interleave them with
             // the live placements before the worker applies its viewport.
             const offsets = this.anchorOffsetByItem()
             let unsupported = false
             walkPagePaint(erasers.root, (_, id, item, snapshot) => {
                 if (item.kind !== 'line') return
                 const ref = erasers.resolver.toRef(id)
-                if (item.tool === Pen.ERASER) {
+                if (isSavedEditTool(item.tool)) {
                     if (!ref || !supportsPaperProStroke(item, colors.get(itemRefKey(ref)))) {
                         unsupported = true
                         return

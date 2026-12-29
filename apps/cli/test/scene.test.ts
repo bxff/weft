@@ -118,7 +118,13 @@ test('text, template, unsupported ink and opaque records do not silently become 
     block.extraValueData = new Uint8Array([1, 2, 3])
     expect(scene(page).strokes[0]!.editable).toBe(false)
     block.extraValueData = new Uint8Array()
-    block.line.tool = Pen.ERASER_AREA
+    for (const tool of [Pen.ERASER, Pen.ERASER_AREA, Pen.MASKED_ERASER]) {
+        block.line.tool = tool
+        const saved = scene(page)
+        expect(saved.strokes[0]!.editable).toBe(false)
+        expect(saved.omitted).toBe(0)
+    }
+    block.line.tool = Pen.SELECTION
     const view = scene(page)
     expect(view.strokes[0]!.editable).toBe(false)
     expect(view.omitted).toBe(1)

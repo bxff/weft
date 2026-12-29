@@ -262,7 +262,7 @@ test("replay checks the saved scene and rejects empty input or budgets", async (
     await Bun.write(file, JSON.stringify({ camera, strokes: [{ line }, { line: erase }] }));
     expect(run("--replay", file)).toMatchObject({ code: 0, out: "Replay matched" });
     const unsupported = structuredClone(scene);
-    unsupported.strokes[0]!.line.tool = Pen.ERASER_AREA;
+    unsupported.strokes[0]!.line.tool = Pen.SELECTION;
     await Bun.write(file, JSON.stringify(unsupported));
     expect(run("--replay", file).err).toContain("Unsupported replay stroke");
     scene.strokes[0]!.line.points[0]!.width = -1;
@@ -358,9 +358,9 @@ test("the guided explorer finds and reduces a discarded alpha plane", async () =
       Bun.plugin({
         name: "discard-alpha",
         setup(build) {
-          build.onLoad({ filter: /\\/rm-ink\\/src\\/paper-pro\\/index\\.ts$/ }, () => ({
+          build.onLoad({ filter: /\\/rm-ink\\/src\\/paper-pro\\/index\\.ts$/ }, async ({ path }) => ({
             loader: "ts",
-            contents: 'export * from "./rasterize"; export {paperProTileSize} from "./stroke-bounds";' +
+            contents: (await Bun.file(path).text()).replace('progressivePaperProInk,', '') +
               'import { progressivePaperProInk as paint } from "./rasterize";' +
               'export const progressivePaperProInk = (strokes, view, frame) => paint(strokes, view, frame);',
           }));

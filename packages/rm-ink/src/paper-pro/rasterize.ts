@@ -1,3 +1,4 @@
+import { isSavedOverlay, overlaySpans, supportsSavedOverlay } from "./edit-overlay";
 import { PAPER_PRO_PERMUTATION } from "./permutation";
 import { paperProTileSize } from "./stroke-bounds";
 import { PaperProPen, Pen, PenColor, type Line } from "@weft/rm-format";
@@ -85,6 +86,7 @@ export function supportsPaperProInk(tool: Pen, color: PenColor, argb?: number): 
 
 /** A single low-pressure sample can change a historical pen from solid to textured. */
 export function supportsPaperProStroke(line: Line, argb?: number): boolean {
+  if (isSavedOverlay(line.tool)) return supportsSavedOverlay(line, argb);
   if (line.tool === Pen.ERASER) return supportsSavedEraser(line, argb);
   if (line.tool === Pen.PAINTBRUSH_1) return supportsLegacyPaintbrush(line, paintbrushMasks);
   if (isLegacyPen(line.tool)) return supportsLegacyStroke(line, argb, legacyProfile);
@@ -96,7 +98,8 @@ type RasterLayer = {
   spans: RasterSpan[];
   color: Rgba;
 } | { kind: "snapshot"; stroke: NativeStroke; spans: [] }
-  | { kind: "restore"; spans: RasterSpan[] };
+  | { kind: "restore"; spans: RasterSpan[] }
+  | { kind: "overlay"; spans: RasterSpan[] };
 
 function* layers(
   strokes: readonly NativeStroke[],
@@ -114,6 +117,11 @@ function* layers(
     const stroke = strokes[i]!;
     if (entries?.has(i)) yield { kind: "snapshot", stroke, spans: [] };
     const { line, argb } = stroke;
+    if (isSavedOverlay(line.tool)) {
+      if (!supportsSavedOverlay(line, argb)) throw new Error("Unsupported saved edit overlay");
+      yield { kind: "overlay", spans: overlaySpans(line, camera) };
+      continue;
+    }
     if (line.tool === Pen.ERASER) {
       if (!supportsSavedEraser(line, argb)) throw new Error("Unsupported saved Eraser");
       yield { kind: "restore", spans: eraserStrokeSpans(line, camera) };
@@ -354,7 +362,10 @@ function* compositePasses(
           continue;
         }
         const pixel = i >> 2;
-        if (layer.kind === "copy") {
+        if (layer.kind === "overlay") {
+          data[i] = data[i + 1] = data[i + 2] = coverage === 1 ? 255 : 0;
+          if (storedAlpha) storedAlpha[pixel] = 255;
+        } else if (layer.kind === "copy") {
           data[i] = layer.color[0];
           data[i + 1] = layer.color[1];
           data[i + 2] = layer.color[2];

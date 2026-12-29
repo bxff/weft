@@ -1,3 +1,4 @@
+import { isSavedOverlay, supportsSavedOverlay } from './edit-overlay'
 import { paperProTileBounds, projectTileBounds } from './stroke-bounds'
 import { strokeCos, strokeSin } from './stroke-angle'
 import { PaperProPen, Pen, type Line } from '@weft/rm-format'
@@ -135,6 +136,11 @@ export function compiledInk(module: WebAssembly.Module) {
         let largest = 0
         let mixed = false
         for (const { line, argb } of strokes) {
+            if (isSavedOverlay(line.tool)) {
+                if (!supportsSavedOverlay(line, argb)) return
+                mixed = true
+                continue
+            }
             if (line.tool === Pen.ERASER) {
                 if (!supportsSavedEraser(line, argb)) return
                 mixed = true

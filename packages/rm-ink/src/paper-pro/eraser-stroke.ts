@@ -1,4 +1,5 @@
-import { Pen, PenColor, type Line } from "@weft/rm-format";
+import { validSavedEdit } from "./edit-overlay";
+import { Pen, type Line } from "@weft/rm-format";
 import { visitSolidTriangles } from "./fineliner-stroke";
 import { scanLegacyTriangle } from "./legacy-stroke";
 import type { PencilCamera } from "./pencil-stroke";
@@ -11,17 +12,7 @@ const f32 = Math.fround;
 /** Qualify only the saved freehand eraser. Area selection and masked erasing use different tools. */
 export function supportsSavedEraser(line: Line, argb?: number): boolean {
   // Saved erasure restores the pre-group pixel regardless of the colour slot or optional ARGB.
-  if (line.tool !== Pen.ERASER || !Number.isInteger(line.color) ||
-      line.color < PenColor.BLACK || line.color >= PenColor.LAST_COLOR) return false;
-  if (argb !== undefined && (!Number.isInteger(argb) || argb < 0 || argb > 0xffffffff)) return false;
-  if (!Number.isFinite(line.thicknessScale) || line.thicknessScale <= 0 ||
-      !Number.isFinite(line.startingLength) || line.startingLength < 0) return false;
-  return line.points.length > 0 && line.points.every(p =>
-    Number.isFinite(p.x) && Number.isFinite(p.y) &&
-    Number.isInteger(p.width) && p.width >= 0 && p.width <= 65535 &&
-    Number.isInteger(p.speed) && p.speed >= 0 && p.speed <= 65535 &&
-    Number.isInteger(p.pressure) && p.pressure >= 0 && p.pressure <= 255 &&
-    Number.isInteger(p.direction) && p.direction >= 0 && p.direction <= 255);
+  return line.tool === Pen.ERASER && validSavedEdit(line, argb);
 }
 
 /** Saved Eraser (6) uses solid round joins, unfeathered radii and hard copy pixels. */

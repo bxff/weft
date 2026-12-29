@@ -123,6 +123,8 @@ export function rasterizeTriangle(
   height: number,
   visit: (x: number, y: number, varyings: readonly number[]) => void,
   roundRight = Math.floor,
+  // On a revisited area-outline pixel, the dash phase stays in place.
+  accept?: (x: number, y: number) => boolean,
 ) {
   let [top, middle, bottom] = triangle;
   if (middle[1] < top[1]) [top, middle] = [middle, top];
@@ -192,6 +194,7 @@ export function rasterizeTriangle(
           varyings[i] = multiplyAdd(offset, across[i]!, leftValues[i + 1]!);
         }
         for (let x = firstX; x <= lastX; x++) {
+          if (accept && !accept(x, y)) continue;
           visit(x, y, varyings);
           for (let i = 0; i < varyingCount; i++) {
             varyings[i] = f32(varyings[i]! + across[i]!);
