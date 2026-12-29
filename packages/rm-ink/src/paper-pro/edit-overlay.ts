@@ -1,5 +1,5 @@
 import { Pen, PenColor, type Line } from "@weft/rm-format";
-import { visitSolidTriangles } from "./fineliner-stroke";
+import { isOutlineTool, visitSolidTriangles } from "./fineliner-stroke";
 import { scanLegacyTriangle } from "./legacy-stroke";
 import type { PencilCamera } from "./pencil-stroke";
 import { nominalStrokeBounds, paperProTileSize } from "./stroke-bounds";
@@ -8,7 +8,7 @@ import { clipTileTriangle, rasterizeTriangle, type RasterSpan } from "./stroke-s
 const f32 = Math.fround;
 
 export function isSavedOverlay(tool: Pen) {
-  return tool === Pen.ERASER_AREA || tool === Pen.MASKED_ERASER;
+  return isOutlineTool(tool) || tool === Pen.MASKED_ERASER;
 }
 
 export function isSavedEditTool(tool: Pen) {
@@ -25,7 +25,7 @@ export function validSavedEdit(line: Line, argb?: number) {
   if (argb !== undefined && (!Number.isInteger(argb) || argb < 0 || argb > 0xffffffff)) return false;
   if (!Number.isFinite(line.thicknessScale) || line.thicknessScale <= 0 ||
       !Number.isFinite(line.startingLength) || line.startingLength < 0) return false;
-  if (!line.points.length || (line.tool === Pen.ERASER_AREA && !line.points[0]!.width)) return false;
+  if (!line.points.length || (isOutlineTool(line.tool) && !line.points[0]!.width)) return false;
   return line.points.every(p =>
     Number.isFinite(p.x) && Number.isFinite(p.y) &&
     Number.isInteger(p.width) && p.width >= 0 && p.width <= 65535 &&
@@ -37,7 +37,7 @@ export function validSavedEdit(line: Line, argb?: number) {
 /** Saved editing marks on a 32-bit tile. Zero keeps the destination, one paints white, two paints black. */
 export function overlaySpans(line: Line, camera: PencilCamera): RasterSpan[] {
   if (line.points.length < 2) return [];
-  const area = line.tool === Pen.ERASER_AREA;
+  const area = isOutlineTool(line.tool);
   // The first recorded width sets the dash length for the whole line.
   const frequency = area ? f32(4 / line.points[0]!.width) : undefined;
   const { width, height } = paperProTileSize(camera);

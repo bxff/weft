@@ -41,6 +41,11 @@ export function finelinerTriangles(
   return triangles;
 }
 
+/** These saved tools use the same dashed outline on a display tile. */
+export function isOutlineTool(tool: Pen) {
+  return tool === Pen.ERASER_AREA || tool === Pen.ZOOM || tool === Pen.SELECTION;
+}
+
 export function visitSolidTriangles(
   line: Line,
   camera: PencilCamera,
@@ -51,7 +56,7 @@ export function visitSolidTriangles(
   let activePoint: Point;
   const scale = f32(camera.scale);
   // Area outlines unscale the feathered diameter, keeping their nib in display pixels.
-  const unscale = line.tool === Pen.ERASER_AREA ? f32(1 / scale) : 1;
+  const unscale = isOutlineTool(line.tool) ? f32(1 / scale) : 1;
   const map =
     camera.rasterScale === undefined
       ? (value: number, offset: number) => f32(value * camera.scale + offset)

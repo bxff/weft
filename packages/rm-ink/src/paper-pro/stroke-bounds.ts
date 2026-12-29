@@ -28,6 +28,8 @@ const widths: Partial<Record<Pen, number>> = {
   [Pen.HIGHLIGHTER_2]: 30,
   [Pen.PAINTBRUSH_2]: 15,
   [Pen.CALLIGRAPHY]: 6,
+  // Zoom and Selection share a dashed nib, but Zoom enters more tiles.
+  [Pen.ZOOM]: 10,
   [Pen.SHADER]: 10,
 };
 

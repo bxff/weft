@@ -71,3 +71,27 @@ test("saved editing marks replace alpha before later ink", () => {
     check([{ line: marker, argb: 0xa5237793 }, { line }, { line: red }], expected);
   }
 });
+
+test("saved selection and zoom share the area outline's first-width phase", () => {
+  for (const tool of [Pen.ERASER_AREA, Pen.ZOOM, Pen.SELECTION]) {
+    const line = stroke(tool, PenColor.BLACK, [[25, 20, 9], [50, 70, 22], [75, 20, 41]]);
+    expect(supportsPaperProInk(tool, line.color)).toBe(false);
+    expect(supportsPaperProStroke(line)).toBe(true);
+    check([ink, { line }], "31b1e93f22c2a40c28c0df73768d558617192c39dcc6355e003a7263e203e3f1");
+    expect(supportsPaperProStroke(stroke(tool, PenColor.BLACK, [[25, 20, 0], [50, 70, 22]]))).toBe(false);
+  }
+  expect(supportsPaperProStroke(stroke(Pen.CLEAR_PAGE, PenColor.BLACK, [[25, 20, 9]]))).toBe(false);
+});
+
+test("zoom enters a neighbouring tile that selection skips", () => {
+  const base = stroke(Pen.MARKER_2, PenColor.HIGHLIGHT, [[1, 5, 80], [1, 70, 80]]);
+  for (const [tool, expected] of [
+    [Pen.ZOOM, "ae94cb6012c00c0af80222add56726f5f46ef6e26427787785d106e1bd22181a"],
+    [Pen.SELECTION, "741263cdd1759e6742061f115c0888b443922985e4e263431087f8d2fc42c046"],
+  ] as const) {
+    const line = stroke(tool, PenColor.BLACK, [[-3, 20, 112], [-3, 74, 112]]);
+    check([{ line: base, argb: 0x83237793 }, ink, {
+      line: { ...line, thicknessScale: 1, startingLength: 17.0625 },
+    }], expected);
+  }
+});
