@@ -236,13 +236,18 @@ fn pen_tail(
 pub(in crate::ink) fn added_pens(before: &[u8], after: &[u8]) -> Option<HashSet<Portable>> {
     let names = authors(after)?;
     let scene = Page::read(after, &Slots::new(&names, &names)?)?;
-    let start = line_tail((before, &authors(before)?), (&scene, after, &names))?;
+    let previous = authors(before)?;
+    let start = line_tail((before, &previous), (&scene, after, &names))?;
     let fresh: Vec<_> = scene.items.keys().skip(start).copied().collect();
     scene.distinct(ranges(&scene.items)?)?;
     scene.verify(&fresh, HashSet::new())?;
+    // Undo can also leave an exact prefix. An old, unbased Mac draft
+    // can only vouch for its own new writer, never another writer's ink.
+    let writer = fresh.first()?.0;
+    require(writer != 0 && !previous.contains_key(&writer))?;
     let mut added = HashSet::new();
     for id in fresh {
-        require(id.0 != 0 && !scene.unbound.contains_key(&id))?;
+        require(id.0 == writer && !scene.unbound.contains_key(&id))?;
         let item = scene.items[&id];
         match item.value {
             Value::Empty if item.links.deleted > 0 => continue,

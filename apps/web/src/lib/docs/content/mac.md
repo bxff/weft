@@ -29,9 +29,9 @@ You need an internet connection to install or update `try-weft`. The download in
 
 ## Send a page back to your tablet
 
-Draw a line in the margin and wait for **Draft on this Mac**. You can stop here. The original page still looks the same in the reMarkable desktop app.
+When you see **Draft on this Mac**, only Weft has your edits. **Check sync** in reMarkable can’t see that draft. Choose **Send page** in Weft first.
 
-**Send page** updates the drawing on the same page on your Mac. The underlying PDF stays unchanged. The desktop app can then sync the page to your tablet through reMarkable Cloud using your existing reMarkable account.
+Weft updates the drawing on the same page in your desktop library. If you drew on a PDF, the PDF itself stays unchanged.
 
 1. Quit the reMarkable desktop app with **⌘Q**. If you just close the window, the app can still save over your edit.
 2. In Weft, choose **Send page**. Check the notebook name and page number, then confirm. Weft keeps the original drawing on your Mac.
@@ -63,11 +63,13 @@ Before you [connect your tablet](/docs#connect-your-tablet), send any drafts you
 
 **Two copies.** Your unsent draft opens first. On a long page, Weft brings the last edited shape into view so you can find it without scrolling. Switch between **View desktop copy** and **View Mac draft** to compare them. Both views are read-only during review. Weft leaves out any photo or background it can’t verify.
 
-Some older drafts have no saved original. If the draft contains the entire desktop drawing plus new strokes, check the background in **View desktop copy**. Choose **Copy draft strokes** if offered, then **Create local draft**. Weft keeps the old draft and brings the added strokes and their shapes onto the page you reviewed. You can edit the result before sending it.
+Older versions of Try Weft didn’t save the page you started from. Choose **View desktop copy** to check the page and its background. If Weft can identify your added strokes, choose **Copy draft strokes** → **Create local draft**. This keeps the current desktop edits, adds your drawing and keeps a backup of the old draft. Review the result, then choose **Send page**.
 
 To continue with the desktop page alone, choose **Keep desktop copy**, then **Archive draft**. The earlier draft stays in the [page folder](#where-your-edits-live).
 
 **Not saved.** Keep the tab open. Choose **Download recovery file** before reloading or quitting. This keeps the native drawing, editable shapes and the versions they came from together in a JSON file. **Download unsaved drawing** exports the drawing alone. If another tab saved first, **Reload saved page** replaces the edits in this tab with the saved copy.
+
+**Updating in reMarkable.** The desktop app is finishing an update to the page. Weft checks again automatically. If the message stays on screen after sync finishes, choose **Refresh page**.
 
 **Review handoff.** The page changed while Weft was sending it. Leave reMarkable closed. Download the draft and [back up the page files](#where-your-edits-live) before changing anything else.
 

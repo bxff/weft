@@ -10,7 +10,7 @@ type Props = { doc: Item; profile: string; readOnly: boolean; close(): void }
 const confirmations = { copy: 'copy-strokes', send: 'send-page', archive: 'archive-draft' }
 const labels = {
     detached: 'Draft only', original: 'On this Mac', draft: 'Draft on this Mac', received: 'Seen by reMarkable',
-    waiting: 'Waiting for reMarkable', conflict: 'Two copies', review: 'Review handoff',
+    waiting: 'Waiting for reMarkable', indexing: 'Updating in reMarkable', conflict: 'Two copies', review: 'Review handoff',
 }
 
 export function Reader({ doc, profile, readOnly, close }: Props) {
@@ -37,6 +37,8 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
     const conflict = data?.state === 'conflict'
     const review = data?.state === 'review'
     const comparison = data?.comparison
+    const count = comparison?.local
+    const additions = count === undefined ? 'the extra strokes' : count === 1 ? '1 stroke' : count + ' strokes'
     const canResolve = !readOnly && conflict && !local && !loading && !error &&
         comparison?.desktopReady && editor.current?.previewComplete
 
@@ -122,7 +124,7 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
                     setError('Editor disconnected. Refresh the page to reopen your draft.')
                 },
                 pdf, pdfHash: paper.pdfHash,
-                readOnly: readOnly || detached || paper.missingAssets || ['conflict', 'review'].includes(paper.state), signal,
+                readOnly: readOnly || detached || paper.missingAssets || ['conflict', 'review', 'indexing'].includes(paper.state), signal,
                 asset: (name, active) => detached ? Promise.resolve(undefined) :
                     call<Uint8Array>('asset', { ...address, base: paper.base!, name, pdfHash: paper.pdfHash || '' }, active || signal),
                 async save(ink, overlay) {
@@ -157,6 +159,26 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
         void show()
         return () => { dispose(); pdf.close() }
     }, [])
+
+    // Wait for the desktop to finish indexing its returned page. Do not
+    // remount the canvas on each check or poll an editable page.
+    useEffect(() => {
+        if (data?.state !== 'indexing' || loading || leaving || error) return
+        const controller = new AbortController()
+        const { signal } = controller
+        let retries = 0
+        let timer = window.setTimeout(check, 1500)
+        async function check() {
+            try {
+                const next = await call<Paper>('page', { profile, doc: doc.id, page }, signal)
+                if (!signal.aborted && next.state !== 'indexing') return void show(page)
+            } catch {
+                // A temporary read failure during a file swap can clear on the next check.
+            }
+            if (!signal.aborted && retries++ < 6) timer = window.setTimeout(check, Math.min(20000, 1500 * 2 ** retries))
+        }
+        return () => { controller.abort(); window.clearTimeout(timer) }
+    }, [data, page, profile, doc.id, loading, leaving, error])
 
     useEffect(() => {
         if (!saving && !unsaved) return
@@ -243,7 +265,10 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
         </div>}
         {comparison && <div className="mac-notice">
             <strong>{local ? data?.unsent ? 'Unsent Mac draft' : 'Saved Mac draft' : 'Desktop copy'}</strong>
-            {' · Read only. '}{comparison.reason}{' '}
+            {' · Read only. '}
+            {comparison.canCopy && !readOnly && conflict
+                ? local ? 'View the desktop copy to combine the drawings. ' : 'You can copy ' + additions + ' onto this page in a new draft. '
+                : comparison.reason + ' '}
             {local && !comparison.bound && 'Unverified photos and page backgrounds are hidden. '}
             {comparison.local !== undefined && comparison.desktop !== undefined &&
                 <span>{comparison.local} {comparison.local === 1 ? 'stroke' : 'strokes'} only in the draft, {comparison.desktop} only on desktop. </span>}
@@ -265,8 +290,11 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
         {!local && data?.missingAssets &&
             <p className="mac-notice">Read only. A photo could not be verified. Run Check sync in reMarkable and refresh.</p>}
         {!local && data?.ambiguousTemplate && <p className="mac-notice">The page background is still updating. Run Check sync in reMarkable and refresh.</p>}
-        {!readOnly && data && !data.missingAssets && !data.ambiguousTemplate && !data.indexed && !conflict && !review && data.state !== 'waiting' && doc.kind !== 'epub' &&
+        {!readOnly && data && !data.missingAssets && !data.ambiguousTemplate && !data.indexed && !conflict && !review && data.state !== 'waiting' && data.state !== 'indexing' && doc.kind !== 'epub' &&
             <p className="mac-notice">Sending is unavailable. Run Check sync in reMarkable and refresh to check again.</p>}
+        {data?.state === 'indexing' && <p className="mac-notice">
+            reMarkable is updating this page. You can read it now. If it stays read-only, choose <b>Refresh page</b>.
+        </p>}
         {data?.state === 'waiting' && <p className="mac-notice">
             Open reMarkable and choose <b>Settings → Cloud → Check sync</b>. Refresh this page to check local pickup.
         </p>}
@@ -278,7 +306,7 @@ export function Reader({ doc, profile, readOnly, close }: Props) {
             {mode === 'reload' ? <p>This will discard unsaved changes in this tab. Files you downloaded stay on your Mac. Only the recovery file keeps the editable shapes.</p> : mode === 'send' ? <>
                 <p>Quit the reMarkable desktop app with <b>⌘Q</b>. Weft will combine your edits with the latest drawing in <b>{doc.name}</b> and keep the original on this Mac.</p>
                 <p>Reopen reMarkable and choose <b>Settings → Cloud → Check sync</b>. The app handles delivery to the tablet.</p>
-            </> : mode === 'copy' ? <p>Weft will add the draft’s {comparison?.local === 1 ? 'extra stroke' : String(comparison?.local) + ' extra strokes'} to a new draft on this page.
+            </> : mode === 'copy' ? <p>Weft will copy {additions} onto this page in a new draft. Check the result before sending it.
                 The earlier draft stays on your Mac. The page in reMarkable stays unchanged until you choose <b>Send page</b>.</p> :
                 <p>{!data?.ink && 'The desktop page has no native drawing. '}
                 Weft will archive your earlier draft locally. The page in reMarkable stays as it is.</p>}

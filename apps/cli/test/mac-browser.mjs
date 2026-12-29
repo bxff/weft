@@ -397,6 +397,7 @@ async function recoverPhotoDraft(page, _url, restart) {
     await expect(page.getByText('Unsent Mac draft')).toBeVisible()
     await visibleEdit()
     await expect(page.getByText(/16 strokes only in the draft/)).toBeVisible()
+    await expect(page.getByText(/View the desktop copy to combine the drawings/)).toBeVisible()
     await expect(button(page, 'Copy draft strokes')).toHaveCount(0)
     await button(page, 'View desktop copy').click()
     await expect(label(page)).toHaveCount(0)
@@ -409,6 +410,7 @@ async function recoverPhotoDraft(page, _url, restart) {
     await visibleEdit()
     await button(page, 'View desktop copy').click()
     await button(page, 'Copy draft strokes').click()
+    await expect(page.getByRole('dialog')).toContainText('copy 16 strokes')
     await button(page, 'Cancel').click()
     assert.deepEqual(await readFile(path), legacy)
     await button(page, 'Copy draft strokes').click()
@@ -422,6 +424,33 @@ async function recoverPhotoDraft(page, _url, restart) {
     assert.equal(await download(page, 'Download draft'), scene.revised.next)
     assert.deepEqual(await readFile(join(library, photo, sheet + '.rm')), Buffer.from(scene.base, 'base64'))
     assert([...(await snapshot(dir)).values()].some(data => data.equals(legacy)))
+
+    const desktop = Buffer.from(scene.base, 'base64')
+    const revived = Buffer.from(scene.revised.next, 'base64')
+    // Model the files left by a successful Send page, without allowing a
+    // browser test to call the real desktop. Darwin tests cover the swap.
+    const archive = randomUUID(), name = join(photo, sheet + '.rm')
+    await mkdir(join(dir, archive))
+    await rename(join(library, name), join(dir, archive, 'exchange.rm'))
+    await writeFile(join(library, name), revived)
+    const hash = data => createHash('sha256').update(data).digest('hex')
+    await writeFile(join(dir, 'handoff.json'), JSON.stringify({
+        version: hash(await readFile(path)), previous: hash(desktop), outcome: 'installed', archive,
+    }))
+    const tree = await index(library, files)
+    tree.writeUInt32BE(2, tree.indexOf(name) + name.length + 44)
+    await writeFile(join(library, '.tree'), tree)
+    await button(page, 'Refresh page').click()
+    await expect(page.getByText('Updating in reMarkable', { exact: true })).toBeVisible()
+    await expect(button(page, 'Send page')).toHaveCount(0)
+    await expect(page.getByText('Two copies')).toHaveCount(0)
+    await index(library, files)
+    await expect(page.getByText('Seen by reMarkable', { exact: true })).toBeVisible()
+    await expect(label(page)).toHaveText('Hello')
+    await expect(editor(page).getByTestId('tools.draw')).toBeVisible()
+    assert.deepEqual(await readFile(join(library, name)), revived)
+    await rename(join(dir, archive, 'exchange.rm'), join(library, name))
+    await index(library, files)
 }
 
 // The first page this browser opens has native ink and a photo plus a
@@ -790,16 +819,19 @@ async function recoverPages(page, url) {
     await expect(page.getByRole('alert')).toContainText(/download/i)
     await expect(label(page)).toHaveText('Sample label')
     await expect(picker(page)).toHaveValue(note)
+    await checkPatternFills(page)
     await button(page, 'Next page').click()
     await printed(page, print, [0, 1, 0])
     await button(page, 'Previous page').click()
     await expect(page.getByRole('alert')).toContainText(/download/i)
     await expect(label(page)).toHaveText('Sample label')
     await expect(picker(page)).toHaveValue(note)
+    await checkPatternFills(page)
     await index(library, files)
     await button(page, 'Refresh page').click()
     await expect(canvas(page)).toBeVisible()
     await expect(picker(page)).toHaveValue(note)
+    await checkPatternFills(page)
     await expect(label(page)).toHaveText('Sample label')
     await button(page, 'Back to library').click()
 
@@ -807,6 +839,7 @@ async function recoverPages(page, url) {
     // application must cancel it before the test resumes the transfer.
     await button(page, /Sketchbook/).click()
     await expect(canvas(page)).toBeVisible()
+    await checkPatternFills(page)
     const asset = new URL('/api/asset', url).href
     const gate = Promise.withResolvers()
     await page.route(asset, async route => { await gate.promise; await route.continue() }, { times: 1 })

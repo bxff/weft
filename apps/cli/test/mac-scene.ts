@@ -52,9 +52,8 @@ export function scene(lines = 2, extra = 1, photo = true) {
 
 // Replacing a label in one unsent draft leaves its first set of
 // placements in the file. The final glyphs can still point back to them.
-export function redrawnLabel(base: Buffer) {
+export function redrawnLabel(base: Buffer, writer = randomUUID()) {
     const local = RmDocument.parse(base)
-    const writer = randomUUID()
     const shapes = { shapes: [] }
     function write(text: string, sizes: number[], revision: number) {
         let n = 0

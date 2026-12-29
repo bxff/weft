@@ -19,6 +19,7 @@ export type MacPaper = {
     native?: { address: string; scope: string; hash: string; photos: Map<string, string> }
     context?: string
     indexed: boolean
+    indexing?: true
     hasPdf: boolean
     template?: string
     ambiguousTemplate?: true
@@ -284,7 +285,7 @@ type Receipt = [name: string, stat: BigIntStats | undefined, hash: string | unde
 // The desktop has a variable preamble before a one-byte root entry.
 // Locate that entry by framing, never by a fixed account-specific offset.
 // The compact capture format instead has a count followed directly by files.
-function verified(tree: Buffer, files: Receipt[]) {
+function verifyIndex(tree: Buffer, files: Receipt[], ink: string) {
     if (tree.length < 32) return false
     let pos = tree.length
     for (const tag of rootTags) {
@@ -307,7 +308,7 @@ function verified(tree: Buffer, files: Receipt[]) {
     const wanted = new Map(files.map(file => [file[0].toLowerCase(), file]))
     const lengths = new Set(files.map(([name]) => name.length))
     const seen = new Set<string>()
-    let rows = 0
+    let rows = 0, indexing = false
     while (pos < tree.length) {
         if (tree.length - pos < 73 || ![3, 4].includes(tree.readUInt32BE(pos))) return false
         const size = tree.readUInt32BE(pos + 4)
@@ -321,16 +322,23 @@ function verified(tree: Buffer, files: Receipt[]) {
                 // The Mac filesystem can fold case. Accept one exact spelling.
                 if (expected !== name || seen.has(name) || !stat ||
                     tree.toString('hex', end + 4, end + 36) !== hash ||
-                    !tree.subarray(end + 36, end + 48).every(b => b === 0) ||
+                    tree.readBigUInt64BE(end + 36) !== 0n ||
                     tree.readBigUInt64BE(end + 48) !== stat.size ||
                     tree.readBigUInt64BE(end + 56) !== stat.mtimeNs / 1_000_000n) return false
+                // On a cloud return the desktop can rewrite author slots,
+                // mark the .rm row with 2, then clear it. Never count the
+                // intermediate row as a receipt or use it to authorize a send.
+                const status = tree.readUInt32BE(end + 44)
+                if (status === 2 && name === ink) indexing = true
+                else if (status !== 0) return false
                 seen.add(name)
             }
         }
         rows++
         pos = end + 64
     }
-    return (!compact || tree.readUInt32BE(20) === rows) && files.every(([name, stat]) => !stat || seen.has(name))
+    if ((compact && tree.readUInt32BE(20) !== rows) || files.some(([name, stat]) => stat && !seen.has(name))) return false
+    return indexing ? 'indexing' : 'indexed'
 }
 
 // Page turns share the same PDF. Cache only a digest of a stable file,
@@ -489,8 +497,8 @@ export async function readPaper(root: string, doc: string, page?: string): Promi
             if (error instanceof LibraryError && error.message === changed) throw error
             return undefined
         })
-        const indexed = template !== null && !!valid && !!assets && (kind === 'pdf' ? hasPdf : notebook) &&
-            verified(tree, [
+        const receipt = template !== null && !!valid && !!assets && (kind === 'pdf' ? hasPdf : notebook) &&
+            verifyIndex(tree, [
                 [pdf, paper, hash],
                 [epub, undefined, undefined],
                 [epub + '.remote', undefined, undefined],
@@ -499,7 +507,7 @@ export async function readPaper(root: string, doc: string, page?: string): Promi
                 [sidecar, s.stat(sidecar), sidecarHash],
                 [key, s.stat(key), inkHash],
                 ...assets.receipts,
-            ])
+            ], key)
         const revision = digest(JSON.stringify([...inputs, sidecarHash, inkHash, hash]))
         // Keep the original hashes for legacy draft and handoff receipts.
         const bindings = assets && assets.hashes.size ? [[...assets.hashes]] : []
@@ -518,7 +526,8 @@ export async function readPaper(root: string, doc: string, page?: string): Promi
             hash: inkHash ?? digest(''), photos: assets.hashes,
         }
         return {
-            content, ink: ink ?? Buffer.alloc(0), revision, ...(native && { native }), indexed, context,
+            content, ink: ink ?? Buffer.alloc(0), revision, ...(native && { native }), indexed: receipt === 'indexed', context,
+            ...(receipt === 'indexing' && { indexing: true as const }),
             hasPdf, ...(hash && { pdfHash: hash }), ...(template && { template }),
             ...(template === null && { ambiguousTemplate: true as const }),
         }
