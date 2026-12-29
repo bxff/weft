@@ -90,7 +90,7 @@ function markerBounds(font) {
 // Older bundles contain only single ASCII advances and pairs. Read the
 // additional metrics from the actual face, including the result of GSUB.
 // A single letter, a joined glyph and its neighbours can all kern differently.
-function extendLatin(font, widths) {
+function extendLatin(font, widths, sizes) {
     const glyphs = new Map()
     for (let code = 32; code <= 0x17f; code++) {
         const ch = String.fromCharCode(code)
@@ -102,7 +102,19 @@ function extendLatin(font, widths) {
         const sequence = sub.map(id => String.fromCharCode(font.glyphs.get(id).unicode)).join('')
         if (/^[A-Za-z]{2,3}$/.test(sequence)) glyphs.set(sequence, font.glyphs.get(by))
     }
-    for (const [key, glyph] of glyphs) widths[key] ??= glyph.advanceWidth / font.unitsPerEm
+    // The last glyph's integral ink extent can exceed its rounded
+    // advance. Only the positive excess is needed when testing a wrap.
+    const overhang = {}
+    for (const [key, glyph] of glyphs) {
+        widths[key] ??= glyph.advanceWidth / font.unitsPerEm
+        glyph.getBoundingBox() // Load the TrueType header, including xMax.
+        if (!Number.isFinite(glyph.xMax)) continue
+        for (const size of sizes) {
+            const fixed = n => Math.round(n * size * 64 / font.unitsPerEm) / 64
+            const excess = Math.ceil(fixed(glyph.xMax)) - Math.round(fixed(glyph.advanceWidth))
+            if (excess > 0) (overhang[size] ??= {})[key] = excess
+        }
+    }
 
     // Two glyphs share a class only when every possible neighbour gives
     // the same adjustment. This avoids duplicating whole rows for accents.
@@ -124,7 +136,7 @@ function extendLatin(font, widths) {
     }
     const a = group(matrix)
     const b = group(entries.map((_, i) => matrix.map(row => row[i])))
-    return { unitsPerEm: font.unitsPerEm, left: a.index, right: b.index, values: a.keep.map(i => b.keep.map(j => matrix[i][j])) }
+    return { unitsPerEm: font.unitsPerEm, overhang, left: a.index, right: b.index, values: a.keep.map(i => b.keep.map(j => matrix[i][j])) }
 }
 
 const { advances, staticAdvances, kerning } = profile
@@ -135,7 +147,10 @@ for (const [i, [, data]] of fonts.entries()) {
     const font = parse(Uint8Array.from(data).buffer)
     if (i === 0) numberedMarkerBounds = markerBounds(font)
     const key = keys[i]
-    if (staticAdvances[key]) latinKerning[key] = extendLatin(font, staticAdvances[key])
+    if (staticAdvances[key]) {
+        const sizes = key.startsWith('serif') ? [46, 64] : [32, 36]
+        latinKerning[key] = extendLatin(font, staticAdvances[key], sizes)
+    }
 }
 const root = overrideRoot ? resolve(overrideRoot) : dirname(dirname(fileURLToPath(import.meta.url)))
 const manifest = join(root, 'apps/web/src/lib/tldraw/native-font-profile.generated.json')

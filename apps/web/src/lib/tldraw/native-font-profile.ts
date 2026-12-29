@@ -30,6 +30,8 @@ type NativeFontProfile = {
         left: Record<string, number>
         right: Record<string, number>
         values: number[][]
+        /** Positive right overhang in whole ink units by em size and glyph. */
+        overhang?: Record<number, Record<string, number>>
     }>
 }
 

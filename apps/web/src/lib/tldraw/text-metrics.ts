@@ -618,18 +618,25 @@ export function caretXs(runs: readonly GlyphRun[], penEnd: number, width: number
     return xs.reverse()
 }
 
-/** A tab consumes a stop relative to its row. A discretionary dash instead
- * contributes width only at a break. Resolve those widths while fitting the
- * row, then retry a row which still needs more room at its natural width. */
-function wrapControls(
+/** The last glyph can need more room than its advance. Fit the ink
+ * edge, tabs and discretionary hyphens before retrying an oversized row
+ * at its natural width. Only advances move the pen. */
+function wrapShaped(
     spans: readonly TextSpan[], m: StyleMetrics, column: number,
     breaks: Set<number>, measure?: MeasureFn,
 ): Pick<ParagraphLayout, 'lineStarts' | 'lineWidthsInk' | 'wordsOnlyFrom'> {
-    const units: { char: string; to: number; width: number; dash: number; boundary: boolean }[] = []
-    let to = 0
+    const units: {
+        char: string; to: number; width: number; dash: number
+        overhang: number; run: number; boundary: boolean
+    }[] = []
+    let to = 0, run = 0
+    let face: string | undefined
     for (const span of graphemePaintSpans(spans)) {
         const kern = nativeFontProfile ? spanFontKey(m, span) : undefined
-        const latin = kern && nativeFontProfile?.latinKerning?.[kern]
+        if (kern !== face) run = units.length
+        face = kern
+        const latin = kern ? nativeFontProfile?.latinKerning?.[kern] : undefined
+        const edges = latin?.overhang?.[m.emInk]
         const shaped = paintUnits(span.text, m, span)
         for (let i = 0; i < shaped.length; i++) {
             const char = shaped[i]!
@@ -638,7 +645,8 @@ function wrapControls(
             const width = char === '\t' ? 0 : glyphAdvanceInk(char, m, span, measure)
             const pair = pairKernInk(kern, char, latin && next === '\u00ad' ? shaped[i + 2] ?? '' : next, m.emInk)
             const dash = char === '\u00ad' ? glyphAdvanceInk('-', m, span, measure) : 0
-            units.push({ char, to, width: width + pair, dash, boundary: !next })
+            const overhang = edges?.[metricKey(char)] ?? 0
+            units.push({ char, to, width: width + pair, dash, overhang, run, boundary: !next })
         }
     }
     const lineStarts = [0]
@@ -695,7 +703,11 @@ function wrapControls(
             const last = units[at - 1]!
             const charge = last.dash && (last.boundary || units[at]?.char === '\t' || opportunity(at - 1))
                 ? last.dash : 0
-            if (accepted && next + (advance ? charge : 0) > max) break
+            // Right overhang affects whether this glyph fits, never the pen advance.
+            if (next + (advance ? charge : 0) + last.overhang > max) {
+                if (accepted) break
+                if (!anywhere && wordsOnlyFrom === undefined) return
+            }
             if (next !== advance || charge) dash = charge
             accepted = true
             advance = next
@@ -709,7 +721,18 @@ function wrapControls(
         if (end < units.length || advance + pending > max)
             while (painted > start && units[painted - 1]!.char === ' ') painted--
         const shown = painted > start ? units[painted - 1]!.dash : 0
-        return { end, natural: advance + dash, ink: ink + shown }
+        // At a style boundary before spaces, Qt can use the same glyph
+        // offset in the next run to choose the width of its retry.
+        let edge = painted > start ? units[painted - 1] : undefined
+        if (edge && painted < end) {
+            if (end === units.length) edge = undefined
+            else if (edge.char !== '\t' && units[painted]!.run === painted) {
+                const offset = painted - 1 - edge.run
+                const other = units[painted + offset]
+                if (other?.run === painted) edge = other
+            }
+        }
+        return { end, natural: advance + dash + (edge?.overhang ?? 0), ink: ink + shown }
     }
     for (let start = 0; start < units.length;) {
         let row = fit(start, limit, false)
@@ -745,8 +768,10 @@ function wrapParagraph(
         ? new Set(Array.from(new LineBreaker(text), b => b.position)) : undefined
     // Use one wrap policy across tab stops and discretionary hyphens.
     // Otherwise removing a completed tab row can reflow the next word.
-    if (breaks && /[\t\u00ad]/.test(text)) {
-        return wrapControls(spans, m, columnInk, breaks, measure)
+    const faces = nativeFontProfile?.latinKerning
+    const hasEdges = faces && spans.some(s => faces[spanFontKey(m, s)]?.overhang)
+    if ((canWrap && text && hasEdges) || (breaks && /[\t\u00ad]/.test(text))) {
+        return wrapShaped(spans, m, columnInk, breaks ?? new Set(), measure)
     }
     const lineStarts = [0]
     const lineWidthsInk: number[] = []
