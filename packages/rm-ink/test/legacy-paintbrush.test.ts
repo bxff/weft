@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { paintReferenceStroke } from "../src/paper-pro/rasterize";
+import { paintReferenceStroke, rasterizePaperProInk } from "../src/paper-pro/rasterize";
+import { compiledInk } from "../src/paper-pro/compiled-ink";
 import { END_MARKER, Pen, PenColor, type Line } from "@weft/rm-format";
 import {
   legacyPaintbrushSpans,
@@ -78,12 +79,40 @@ test("Paintbrush 1 starts at the third sample and takes its integer width", () =
   expect(rows({ ...line, color: PenColor.WHITE })).toEqual(ink);
 });
 
+test("saved gray Paintbrush 1 uses the solid nib and keeps its own tile margin", async () => {
+  const bytes = await Bun.file(new URL("../native/ink.wasm", import.meta.url)).arrayBuffer();
+  const paint = compiledInk(new WebAssembly.Module(bytes));
+  // Independent 16 x 12 crops of a saved two-point stroke. The second
+  // centerline is outside the narrower Fineliner margin but still paints.
+  for (const [x, width, expected] of [
+    [4, 16, "2801df8a021950bfabce0a2399829976640829e1a2578295192e386e2f70715f"],
+    [-8, 96, "020c3b937edb52b39be5e259cda937dbbd095f0c74d15351cd2f9fbf60b6e96a"],
+  ] as const) {
+    const line: Line = {
+      ...stroke(),
+      color: PenColor.GRAY,
+      points: [2, 10].map(y => ({ x, y, width, speed: 400, pressure: 150, direction: 0 })),
+    };
+    const strokes = [{ line }];
+    expect(supportsLegacyPaintbrush(line)).toBe(true);
+    expect(Bun.SHA256.hash(rasterizePaperProInk(strokes, camera), "hex")).toBe(expected);
+    expect(Bun.SHA256.hash(paint(strokes, camera)!, "hex")).toBe(expected);
+    const data = new Uint8ClampedArray(camera.width * camera.height * 4).fill(255);
+    const alpha = new Uint8Array(camera.width * camera.height).fill(165);
+    paintReferenceStroke({ line }, camera, data, alpha);
+    const index = 4 * camera.width + Math.max(0, x);
+    expect(Array.from(data.subarray(4 * index, 4 * index + 3))).toEqual([144, 144, 144]);
+    expect(alpha[index]).toBe(255);
+  }
+});
+
 test("a fast final sample needs a complete brush set, except for gray or white", () => {
   const line = stroke(81);
   expect(supportsLegacyPaintbrush(line)).toBe(false);
   expect(supportsLegacyPaintbrush(line, stripes.subarray(1))).toBe(false);
   expect(() => legacyPaintbrushSpans(line, camera)).toThrow();
   expect(supportsLegacyPaintbrush(line, stripes)).toBe(true);
+  // The saved selector handles gray before the QPen path.
   expect(
     legacyPaintbrushSpans({ ...line, color: PenColor.GRAY }, camera),
   ).toEqual([]);

@@ -101,9 +101,11 @@ function* layers(
   };
   for (const { line, argb } of strokes) {
     const brush = brushForTool[line.tool];
-    if (line.tool === Pen.PAINTBRUSH_1) {
-      // The original paintbrush draws QPen segments. Grey is skipped,
-      // white sets the pen colour and other saved slots use black.
+    // The saved selector routes gray Paintbrush 1 through the solid nib
+    // before QPen dispatch. Keep its original tool for tile selection.
+    const grayBrush = line.tool === Pen.PAINTBRUSH_1 && line.color === PenColor.GRAY;
+    if (line.tool === Pen.PAINTBRUSH_1 && !grayBrush) {
+      // The QPen path uses white for the white slot and black otherwise.
       yield {
         kind: "paintbrush",
         spans: legacyPaintbrushSpans(line, camera, paintbrushMasks),
@@ -124,7 +126,7 @@ function* layers(
         spans: pencilStrokeSpans(line, camera, table),
         color: premultiplied,
       };
-    } else if (brush === "fineliner") {
+    } else if (brush === "fineliner" || grayBrush) {
       yield {
         kind: "source-over",
         spans: finelinerStrokeSpans(line, camera),
