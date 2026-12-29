@@ -320,6 +320,15 @@ The [nine-page fixture](../fixtures/tldraw-compact/words.json) contains three sn
 
 The stock comparison uses minimum channel below 171, consistent with the other compact PDF controls. All three revised renders had zero missing or extra foreground pixels beyond a two-pixel neighborhood. The original Firefox page had 54 extras. Shifting the new images by 24 × 18 pixels dropped overlap below 3.6% in all three browsers. Exact edges and weights still differ at this camera. The edited pages have path checks only. Run `bun --no-env-file apps/web/bench/tablet-compact.ts` with qpdf, Poppler and ImageMagick installed to replay the comparison.
 
+### Editing the three stock archives in Weft
+
+The [archive sweep](../e2e/shape-ink-return.spec.ts) imports the same three disposable notebooks used for the physical tests. Each browser checks all 37 downloads against the stock import hashes in page order. On each of the 35 ink pages the test moves one stroke, checks every translated sample and verifies the remaining marks and their order. On both keyboard text pages it appends a suffix and compares all seven rows, including their styles. The editor syncs through an isolated relay. A fresh browser profile downloads every edited page again for byte comparison. This exercises the saved archives locally and needs no tablet.
+
+```sh
+bun run --cwd apps/web build
+WEFT_TEST_COMPACT_RETURN=1 node node_modules/@playwright/test/cli.js test e2e/shape-ink-return.spec.ts --browser=all --grep 'stock archive'
+```
+
 ### Checking text
 
 Run the [layout comparison](../apps/web/bench/label-layout.ts) after the production web build. It mounts the installed SDK and the production stylesheet in separate contexts. It compares positions and dimensions for each character with the visible SDK DOM. Missing shapes or changed character counts fail the run. [Browser tests](../e2e/shape-typography.spec.ts) separately create a library and notebook, use the File menu, check native marks, edit in another browser profile and reload again.
