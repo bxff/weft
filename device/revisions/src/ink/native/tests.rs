@@ -3015,3 +3015,6 @@ fn cutting_the_second_piece_of_a_shaft_keeps_its_original_offset() {
     let elsewhere = page.write(&table, &table, 0).unwrap();
     assert!(line_changes(EDITED, &elsewhere).unwrap().split.is_empty());
 }
+
+#[cfg(unix)]
+mod rewrite;
