@@ -418,26 +418,46 @@ test('a tablet append waking its own change check does not restart the exchange'
         const book = peer(), page = crypto.randomUUID()
         const document = tablet.document([[page, blank(page)]])
         const file = join(tablet.live, document, page + '.rm')
+        // The relay can already serve a save before its author receives
+        // the reply. Force that crash boundary instead of racing the reply.
+        const firstReply = Promise.withResolvers<void>()
+        let accepted = false
+        intercept(async req => {
+            const reply = await cloud.fetch(req)
+            if (req.url.endsWith('/append') && reply.ok) {
+                accepted = true
+                await firstReply.promise
+            }
+            return reply
+        })
         tablet.start({ encrypted: [{ ...book.key, document }], sync })
-        await tablet.until('initial signed page', async () => (await book.pull()).length === 1)
-        await tablet.stop()
+        try {
+            await tablet.until('initial signed page', async () => accepted && (await book.pull()).length === 1)
+        } finally {
+            await tablet.stop()
+            firstReply.resolve()
+        }
         const release = Promise.withResolvers<void>()
         const original = book.log.tag()
         const lock = join(tablet.live, document + '.lock')
-        let ready = false, echo = false, polls = 0, inventories = 0, holding = false, updated = false
+        let atOriginal = false, ready = false, echo = false, polls = 0, inventories = 0, holding = false, updated = false
         const transaction = cloud.store.transaction.bind(cloud.store)
         cloud.store.transaction = async (auth, write, work) => {
             const result = await transaction(auth, write, work)
-            if (!write && auth.via === 'device' && Array.isArray(result) && !result.length) ready = true
+            if (atOriginal && !write && auth.via === 'device' && Array.isArray(result) && !result.length) ready = true
             return result
         }
         intercept(async req => {
             if (req.url.endsWith('/changes')) {
                 const batch = await req.clone().json() as [string, string | null][]
-                updated ||= batch.some(([id, tag]) => id === book.key.library && tag !== original && tag !== null)
+                // The first change query can legitimately report the
+                // missing receipt. Count only checks for this pen edit.
+                const tag = batch.find(([id]) => id === book.key.library)?.[1]
+                if (tag === original) atOriginal = true
+                if (ready && tag && tag !== original) updated = true
             }
             const reply = await cloud.fetch(req)
-            if (req.url.endsWith('/changes')) {
+            if (ready && req.url.endsWith('/changes')) {
                 polls++
                 if ((await reply.clone().json() as string[]).includes(book.key.library)) echo = true
             }
