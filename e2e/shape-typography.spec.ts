@@ -419,8 +419,16 @@ test('empty and directional markers follow mounted list layout including a narro
         } })
     })
     await expect(page.locator('.tl-text-content ol')).toHaveCount(3)
-    const listStyles = await page.locator('.tl-text-content ol > li:first-child').evaluateAll(items =>
-        items.map(item => ({ type: getComputedStyle(item).listStyleType, dir: getComputedStyle(item).direction })))
+    // A late font can remount the list between resolving Playwright's
+    // element handles and reading their styles. WebKit then returns empty
+    // strings for the detached nodes. Query and measure in the same turn.
+    const listStyles = await page.evaluate(async () => {
+        await document.fonts.ready
+        return Array.from(document.querySelectorAll('.tl-text-content ol > li:first-child'), item => {
+            const style = getComputedStyle(item)
+            return { type: style.listStyleType, dir: style.direction }
+        })
+    })
     await test.info().attach('Mounted list styles', { body: JSON.stringify(listStyles), contentType: 'application/json' })
     const strokes = await download(page)
     expect(listStyles.map(s => s.dir).sort()).toEqual(['ltr', 'ltr', 'rtl'])
