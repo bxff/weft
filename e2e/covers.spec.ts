@@ -51,13 +51,27 @@ test('prioritize nearby typed pages, draw distant cards before scrolling, warm e
             document.head.append(style)
         })
     })
-    await page.goto('/library')
+    // Idle prefetch can finish between Playwright polls. Hold later batches
+    // so the first batch has to paint the nearest card on its own.
+    let continuePrefetch!: () => void, firstBatch: string[] | undefined
+    const waitingForPaint = new Promise<void>(resolve => { continuePrefetch = resolve })
+    await page.route('**/sizes', async route => {
+        if (route.request().headers().accept?.includes('covers')) {
+            if (firstBatch) await waitingForPaint
+            else firstBatch = route.request().postDataJSON()
+        }
+        await route.continue()
+    })
     const images = page.locator('.wf-library-cover img')
-    await expect(images).toHaveCount(4)
-    await expect.poll(async () => (await pixels(images.first()))?.marks ?? 0).toBeGreaterThan(20)
-    expect((await images.last().locator('..').boundingBox())!.y).toBeGreaterThan(1600)
-    expect(await images.last().getAttribute('src')).toBeNull()
-    expect(scopes.filter(scope => journals.some(path => path.includes('/' + scope + '/'))).length).toBeLessThan(4)
+    try {
+        await page.goto('/library')
+        await expect(images).toHaveCount(4)
+        await expect.poll(async () => (await pixels(images.first()))?.marks ?? 0).toBeGreaterThan(20)
+        expect(firstBatch?.length).toBeLessThan(4)
+        expect((await images.last().locator('..').boundingBox())!.y).toBeGreaterThan(1600)
+        expect(await images.last().getAttribute('src')).toBeNull()
+        expect(scopes.filter(scope => journals.some(path => path.includes('/' + scope + '/'))).length).toBeLessThan(4)
+    } finally { continuePrefetch() }
     const first = await images.first().getAttribute('src')
     // No intersection, pointer movement or scroll is needed for a small
     // cold notebook. Check the actual pixels, not just a network request.
