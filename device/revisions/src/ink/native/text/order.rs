@@ -116,20 +116,16 @@ impl TextOrder {
                 break (start, bytes.len() - rest.len(), frame);
             }
         };
-        let table = authors(bytes)?;
+        let mut table = authors(bytes)?;
         let slots = Slots::new(&table, &table)?;
+        table.insert(0, [0; 16]);
         let mut remaining = MAX_RECORDS;
         let mut text = Text::read(root.header, root.payload, &slots, &mut remaining)?;
         require(!text.has_extra() && text.runs.0.keys().all(|(slot, _)| table.contains_key(slot)))?;
         require(text.runs.stored(&table))?;
         // No marker is removed. Even a command used as an anchor must
         // retain its exact clock, payload and links.
-        require(text.runs.0.values().any(|r| {
-            let Links {
-                id, left, right, ..
-            } = r.links;
-            matches!(r.format, Some(1..=4)) && (left.1 >= id.1 || right.1 >= id.1)
-        }))?;
+        require(text.future_marks().next().is_some())?;
         let mut writer = Writer::default();
         text.write(&mut writer);
         require(writer.data == bytes[start..end])?;

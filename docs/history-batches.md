@@ -71,6 +71,8 @@ Weft keeps the order recorded by the writer when a new range depends on a future
 
 The [browser tests](../device/revisions/scene.test.ts) compare 272 synthetic columns against characters and font styles recorded from Paper Pro exports. They also add independent strokes, exchange signed edits both ways and reopen the checkpoint. The [upgrade tests](../device/revisions/src/journal/recovery/installed.rs) cover an interrupted installation, a stale index, and a later save containing an unknown record.
 
+To reproduce the ambiguous case, start with [just the letter](../fixtures/format-origin-letter.rm) and apply the [235-byte edit recorded by 0.3.21](../fixtures/format-origin-sparse-v21.postcard). The older writer produced identical edits for both orders. The [regression test](../device/revisions/src/ink/native/changes/reference.rs) checks the original checkpoint digest and leaves that file alone. New saves include the complete text column when they add this kind of command. A summary keeps the evidence for those pages so a restart can reach the same decision.
+
 ## Print one history
 
 From the repository root, print the same tree as the fuzzing article.

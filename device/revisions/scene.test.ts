@@ -430,6 +430,34 @@ test('later literals cannot activate ignored styles after two independent pen sa
     }
 })
 
+test('a system letter and other pending commands keep their origins after a pen save', () => {
+    const original = readFileSync(new URL('../../fixtures/format-origin-chronological.rm', import.meta.url))
+    for (const extra of ['system', 'unpaired', 'two future links']) {
+        const d = RmDocument.parse(original)
+        const items = d.rootTextBlock!.textItems
+        if (extra === 'system') {
+            items.unshift({ itemId: crdtId(0, 900), leftId: crdtId(0, 0), rightId: crdtId(0, 0), deletedLength: 0, value: 'W' })
+        } else {
+            items.push({ itemId: crdtId(1, 1200), leftId: crdtId(1, extra === 'unpaired' ? 1000 : 1300),
+                rightId: crdtId(1, 1400), value: 4, deletedLength: 0 })
+        }
+        const { base, local, head } = branches(d)
+        local.appendLine(line(20), { authorUuid: tablet })
+        head.appendLine(line(40), { authorUuid: relay })
+        const { pending, checkpoint } = replay(base, [local, head], undefined, true)
+        expect(pending).toEqual([])
+        const page = RmDocument.parse(checkpoint!)
+        const origins = (doc: RmDocument) => {
+            const authors = doc.authorTable()
+            const id = ({ part1, part2 }: ReturnType<typeof crdtId>) => [part1 === 0 ? 'system' : authors.get(part1), part2]
+            return doc.rootTextBlock!.textItems.map(t => [id(t.itemId), id(t.leftId), id(t.rightId), t.value, t.deletedLength])
+        }
+        expect(origins(page)).toEqual(origins(d))
+        expect(linearizeRootText(page.rootTextBlock!.text)[0]!.spans)
+            .toEqual([{ text: extra === 'system' ? 'WA' : 'A', bold: false, italic: false }])
+    }
+})
+
 test('a stroke erase or competing moves retain chronological text and the surviving ink', () => {
     const original = readFileSync(new URL('../../fixtures/format-origin-chronological.rm', import.meta.url))
     for (const mode of ['erase', 'move', 'both move']) {
