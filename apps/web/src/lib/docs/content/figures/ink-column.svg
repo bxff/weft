@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="239" viewBox="0 0 480 239"
+     role="img" aria-labelledby="ink-column-title" aria-describedby="ink-column-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15"
+     fill="currentColor" stroke-width="1.2">
+  <title id="ink-column-title">The stroke beside Z</title>
+  <desc id="ink-column-desc">On the left the g wraps to a new line and pushes Z below the stroke. On the right Testing fits, so the stroke and Z share a baseline. The stroke has the same coordinates on both sides.</desc>
+  <defs>
+    <g id="ink-column-page">
+      <path d="M0 0v164M118.4375 0v164" stroke="var(--gray-5, #98a3ac)" stroke-dasharray="3 5"/>
+      <path d="M-24 103.140625h166" stroke="var(--gray-5, #98a3ac)"/>
+      <path d="M30 103.140625H80" stroke="var(--blue, #2759dc)" stroke-width="3" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <g text-anchor="middle">
+    <text x="120" y="22">Before</text><text x="360" y="22">After</text>
+  </g>
+  <g font-family="RM Noto Sans, sans-serif" font-size="32">
+    <g transform="translate(52 42) scale(1.15)">
+      <use href="#ink-column-page"/>
+      <text x="4 21.796875 39.84375 55.171875 66.71875 74.96875" y="33.59375">Testin</text>
+      <text x="4" y="79.140625">g</text>
+      <text x="4" y="148.6875">Z</text>
+    </g>
+    <g transform="translate(292 42) scale(1.15)">
+      <use href="#ink-column-page"/>
+      <text x="4 21.796875 39.84375 55.171875 66.71875 74.96875 94.75" y="33.59375">Testing</text>
+      <text x="4" y="103.140625">Z</text>
+    </g>
+  </g>
+</svg>
