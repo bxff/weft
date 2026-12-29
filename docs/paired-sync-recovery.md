@@ -35,6 +35,10 @@ A checkpoint is a shortcut to a verified set of saves. Restoring an older versio
 3. Replace only the derived checkpoint, conditional on the same remote head and checkpoint. If either changed, re-read the new state. An incomplete or unauthenticated replay cannot publish a replacement.
 4. If the tablet already installed the earlier rendering, prove it from the old receipt and history before replacing it. A genuine new pen stroke counts as a new save. A change in rendering rules alone does not.
 
+Two tablets can rebuild the same old checkpoint at the same time. The first replacement wins. The other tablet gets a 412 because the checkpoint changed, even though the signed saves are identical. After a restart that tablet can have all the saves and receive no change notification. In that case, a page that needs the newer representation gets an idle inventory check. A verified checkpoint or an explicitly empty inventory ends the check. The tablet never needs a new pen stroke to trigger it.
+
+The [restart test](../device/revisions/src/relay/checkpoint.rs) reopens an acknowledged journal without any network exchange. The [two-writer test](../device/revisions/companion.test.ts) makes the other writer publish first, restarts the tablet, checks that it reads the winning manifest, then sends a new stroke and verifies the page on disk. The signed saves must remain intact throughout.
+
 The [release fixtures](../fixtures/checkpoint-legacy/README.md) include the original packages so both paths are reproducible. A peer that no longer has the required originals must obtain them before rebuilding. Changing a digest to accept the page would hide this failure.
 
 The same signed inputs once produced 637 bytes on one release and 604 on another. The comparison now carries a rules version. A peer using older rules cannot start or clear a disagreement under the new rules. An existing hold survives a restart until a compatible comparison verifies the result. A malformed report can't be cancelled by a matching report. The signed save format did not change.

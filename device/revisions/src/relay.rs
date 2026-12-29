@@ -1054,7 +1054,7 @@ impl Relay {
 
     fn observed(&mut self, (inventory, flags): (Inventory, ResponseFlags)) {
         self.window_enabled = flags.window;
-        self.checkpoint.advertised = inventory.checkpoints.into_iter().next();
+        self.checkpoint.observe(inventory.checkpoints.first());
     }
 
     pub async fn exchange(&mut self, disk: &Mutex<Journal>) -> io::Result<Vec<String>> {
