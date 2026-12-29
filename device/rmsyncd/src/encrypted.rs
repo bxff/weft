@@ -1565,6 +1565,7 @@ fn start(
     state: &crate::server::AppState,
     registry: &Registry,
     paused: bool,
+    initial: relay::Priority,
 ) -> tokio::task::JoinHandle<()> {
     let signal = relay::Signal::watch(&book.journal.lock().unwrap(), registry.recheck.clone());
     signal.pause(paused);
@@ -1596,7 +1597,13 @@ fn start(
     }
     if state.store.stock_owns_index {
         // Only the stopped stock generation can access its physical files.
-        return tokio::spawn(relay::run(book.relay.unwrap(), book.journal, signal, root));
+        return tokio::spawn(relay::run(
+            book.relay.unwrap(),
+            book.journal,
+            signal,
+            root,
+            initial,
+        ));
     }
     let state = state.clone();
     let writer = book.relay.as_ref().map(|r| r.writer.clone());
@@ -1614,7 +1621,7 @@ fn start(
         let log = book.journal.clone();
         let exchange = async {
             if let Some(relay) = connection {
-                relay::run(relay, log, signal.clone(), root.clone()).await;
+                relay::run(relay, log, signal.clone(), root.clone(), initial).await;
             }
         };
         let local = worker::run(&mut book, copy, pin, &signal, root.as_deref());
@@ -1664,7 +1671,7 @@ pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState, watching:
         ..state
     };
     for book in enrolled.books {
-        start(book, &state, &registry, false);
+        start(book, &state, &registry, false, relay::Priority::Live);
     }
     if let Some(connection) = enrolled.sync {
         let connection = Arc::new(connection);

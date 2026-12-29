@@ -156,6 +156,7 @@ struct Openings<T> {
     seen: Option<std::time::Instant>,
     listing: Option<(String, BTreeSet<String>)>,
     protected: Option<String>,
+    fresh: BTreeSet<String>,
     requested: BTreeSet<String>,
     waiting: std::collections::VecDeque<String>,
     jobs: BTreeMap<String, Option<Opening<T>>>,
@@ -208,6 +209,7 @@ impl<T: Send + 'static> Openings<T> {
             seen: None,
             listing: None,
             protected: None,
+            fresh: BTreeSet::new(),
             requested: BTreeSet::new(),
             waiting: Default::default(),
             jobs: BTreeMap::new(),
@@ -222,14 +224,29 @@ impl<T: Send + 'static> Openings<T> {
         if self.listing.as_ref().is_some_and(|(old, _)| old == head) {
             return;
         }
-        let ids = entries
+        let ids: BTreeSet<_> = entries
             .iter()
             .filter(|e| e.book.is_some())
             .map(|e| e.document.clone())
             .collect();
+        // The journal queue can drain before a transfer starts. Track
+        // every arrival across intervening heads, including when an
+        // earlier sibling is hidden. Only enroll() can consume its turn.
+        self.fresh.retain(|doc| ids.contains(doc));
         let Some((_, previous)) = self.listing.replace((head.to_owned(), ids)) else {
             return;
         };
+        let mut promote = None;
+        for entry in entries {
+            if entry.book.is_some()
+                && !previous.contains(&entry.document)
+                && !self.jobs.contains_key(&entry.document)
+            {
+                self.fresh.insert(entry.document.clone());
+                promote.get_or_insert(entry);
+            }
+        }
+        let Some(entry) = promote else { return };
         let Some(first) = self.waiting.front() else {
             return;
         };
@@ -240,18 +257,21 @@ impl<T: Send + 'static> Openings<T> {
         {
             return;
         }
-        let Some(entry) = entries.iter().find(|e| {
-            e.book.is_some()
-                && !previous.contains(&e.document)
-                && !self.jobs.contains_key(&e.document)
-        }) else {
-            return;
-        };
         // Reserve a queue position only. follow still checks eligibility,
         // begin promotes the active editor first, and finish drops unclaimed slots.
         self.protected = Some(first.clone());
         self.waiting.push_front(entry.document.clone());
         self.jobs.insert(entry.document.clone(), None);
+    }
+
+    fn priority(&mut self, doc: &str) -> relay::Priority {
+        if self.fresh.remove(doc) {
+            return relay::Priority::Live;
+        }
+        if self.active.as_ref().is_some_and(|a| a.document == doc) {
+            return relay::Priority::Live;
+        }
+        relay::Priority::Backfill
     }
 
     fn begin(&mut self, active: Option<Activity>) {
@@ -1971,6 +1991,7 @@ impl Directory {
                 state,
                 registry,
                 deferred || self.window.may_defer(),
+                self.opening.priority(doc),
             ));
             return Ok(Some(open));
         }
@@ -2736,6 +2757,51 @@ async fn cold_open_does_not_block_other_books_or_admit_stale_results() -> io::Re
     assert_eq!(value, 2);
     assert!(reads.jobs.is_empty());
     Ok(())
+}
+
+#[test]
+fn fresh_transfer_does_not_depend_on_waiters_in_the_local_replay_queue() {
+    use relay::Priority::{Backfill, Live};
+    let mut reads = Openings::<u8>::new();
+    let mut entry = Entry {
+        document: "original".into(),
+        metadata: String::new(),
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        indexed: None,
+        book: Some(Book {
+            library: "a".repeat(32),
+            key: "b".repeat(64),
+            revision: "c".repeat(64),
+            kind: "notebook".into(),
+        }),
+    };
+    reads.listed("startup", &[entry.clone()]);
+    assert_eq!(reads.priority("original"), Backfill);
+    let original = entry.clone();
+    entry.document = "fresh".into();
+    reads.listed("added", &[original.clone(), entry.clone()]);
+    assert_eq!(reads.priority("original"), Backfill);
+    let mut hidden = entry.clone();
+    hidden.document = "hidden".into();
+    hidden.excluded = true;
+    let mut sibling = entry.clone();
+    sibling.document = "sibling".into();
+    reads.listed("more", &[hidden, sibling, entry.clone(), original.clone()]);
+    assert_eq!(reads.priority("sibling"), Live);
+    assert_eq!(reads.priority("sibling"), Backfill);
+    reads.listed("renamed", &[entry.clone(), original.clone()]);
+    assert_eq!(reads.priority("hidden"), Backfill);
+    assert_eq!(reads.priority("fresh"), Live);
+    assert_eq!(reads.priority("fresh"), Backfill);
+    reads.listed("again", &[entry, original]);
+    assert_eq!(reads.priority("fresh"), Backfill);
+    reads.begin(Some(Activity {
+        document: "original".into(),
+        key: "original".into(),
+        until: std::time::Instant::now() + Duration::from_secs(2),
+    }));
+    assert_eq!(reads.priority("original"), Live);
 }
 
 #[tokio::test]
