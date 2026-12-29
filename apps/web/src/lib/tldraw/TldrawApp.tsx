@@ -445,7 +445,7 @@ function TabletWidthGuides({ geo }: { geo: PageGeometry }) {
     )
 }
 
-function PageChrome({ geo, visiblePdf, template }: { geo: PageGeometry; visiblePdf?: string | undefined; template?: string | undefined }) {
+function PageChrome({ geo, visiblePdf, template }: { geo: PageGeometry; visiblePdf?: NotebookPage['paper']; template?: string | undefined }) {
     const [failed, setFailed] = useState(false)
     return (
         <>
@@ -466,7 +466,7 @@ function PageChrome({ geo, visiblePdf, template }: { geo: PageGeometry; visibleP
                     maxWidth: 'none', opacity: 0.9, pointerEvents: 'none' }} />}
             {visiblePdf && (
                 <img
-                    src={visiblePdf}
+                    src={visiblePdf.data}
                     alt=""
                     data-testid="pdf-underlay"
                     draggable={false}
@@ -476,6 +476,7 @@ function PageChrome({ geo, visiblePdf, template }: { geo: PageGeometry; visibleP
                         left: geo.x,
                         top: geo.y,
                         width: geo.w,
+                        height: geo.w * visiblePdf.h / visiblePdf.w,
                         maxWidth: 'none',
                         pointerEvents: 'none',
                     }}
@@ -741,7 +742,7 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
     )
 
     const { image, panel } = useTemplates(notebook.templates, canvasPage)
-    const underlay = useMemo(() => canvasPage && { geo: canvasPage, visiblePdf: notebook.paper?.data, template: image },
+    const underlay = useMemo(() => canvasPage && { geo: canvasPage, visiblePdf: notebook.paper, template: image },
         [canvasPage, notebook, image])
     const textNotice = (hiddenText || unresolved) && (
         <div role="status" className="wf-panel">

@@ -19,9 +19,12 @@ async function drawPage<T>(page: PDFPageProxy, signal: AbortSignal, preview: boo
     const viewport = page.getViewport({ scale: preview ? Math.min(768 / w, 1024 / h) : scale })
     if (viewport.width < 1 || viewport.height < 1) throw Error('Invalid PDF dimensions')
     const canvas = document.createElement('canvas')
-    canvas.width = viewport.width
-    canvas.height = viewport.height
-    const paint = page.render({ viewport, canvas })
+    // A rotated crop can end on fractional pixels. Map the entire viewport
+    // into the integer bitmap before fitting it back to the PDF page.
+    canvas.width = Math.floor(viewport.width)
+    canvas.height = Math.floor(viewport.height)
+    const transform = [canvas.width / viewport.width, 0, 0, canvas.height / viewport.height, 0, 0]
+    const paint = page.render({ viewport, canvas, transform })
     const cancel = () => paint.cancel()
     signal.addEventListener('abort', cancel, { once: true })
     try {
