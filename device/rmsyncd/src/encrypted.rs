@@ -1542,7 +1542,19 @@ impl Notebook {
 
 // Document UUID -> opaque scope and the two local wakeups. The root
 // directory has no document UUID. Only scopes and tips leave the tablet.
-type Registry = Arc<Mutex<BTreeMap<String, (String, Arc<relay::Signal>)>>>;
+type Registered = BTreeMap<String, (String, Arc<relay::Signal>)>;
+
+#[derive(Clone, Default)]
+struct Registry {
+    writers: Arc<Mutex<Registered>>,
+    recheck: Arc<tokio::sync::Notify>,
+}
+
+impl Registry {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Registered>> {
+        self.writers.lock()
+    }
+}
 
 fn start(
     mut book: Notebook,
@@ -1550,12 +1562,15 @@ fn start(
     registry: &Registry,
     paused: bool,
 ) -> tokio::task::JoinHandle<()> {
-    let signal = relay::Signal::new(&book.journal.lock().unwrap());
+    let signal = relay::Signal::watch(&book.journal.lock().unwrap(), registry.recheck.clone());
     signal.pause(paused);
     registry.lock().unwrap().insert(
         book.document.clone(),
         (book.library.clone(), signal.clone()),
     );
+    if !paused {
+        registry.recheck.notify_waiters();
+    }
     let root = registry.lock().unwrap().get("").map(|(_, s)| s.clone());
     if book.kind.is_some() {
         let directory = root.clone();

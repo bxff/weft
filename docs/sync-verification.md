@@ -77,6 +77,12 @@ Two checks came from reviewing the tests themselves. A checkpoint taken **before
 
 The text generator keeps a list of characters independent of Weft. One prior test erased a character in a single run. It missed the case where a deletion splits a run that was itself inserted between two existing characters. Only the final piece keeps the right neighbor. Weft now checks the order of the whole sequence after a split, including erased characters. The test prints the seed and the length of the first failing prefix.
 
+## Check how long a stroke waits
+
+Start two notebooks with confirmed receipts. Restart the companion, let the first remote save commit and refuse that notebook’s inventory reads. Edit the healthy notebook while the first is still behind. The [companion test](../device/revisions/companion.test.ts) checks that the healthy page reaches disk through a waiting request. Restore the first connection and add another stroke to the recovered notebook while its neighbour is quiet. A separate client must see the original and both edits in the recovered notebook, and the original and one edit in the healthy notebook.
+
+The [relay tests](../apps/cloud/test/change-wait.test.ts) also commit during the initial read, revoke a device during the wait, fill the listener budget and check the number of database reads while idle. The wake-up cannot stand in for a verified receipt. Record the time of the original file write, the end of the relay append, the first changed file on the receiving device and equality of the two verified pages separately. A sender can still be writing its normalized page when the receiving page first appears.
+
 ## A retry can pass for the wrong reason
 
 The [pen workload](../device/rmsyncd/tests/pen_workload.rs) waits for six separate saves, then writes the same page 40 times in quick succession. In one run the final page matched perfectly, yet the daemon had marked the notebook pending. A later write could wake it up and hide the delay.

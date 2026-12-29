@@ -903,7 +903,7 @@ impl Directory {
             self.offline.0.lock().unwrap().stock_pending = true;
         }
         self.status.start(&self.library, sync.clone());
-        let signal = relay::Signal::new(&self.journal.lock().unwrap());
+        let signal = relay::Signal::watch(&self.journal.lock().unwrap(), registry.recheck.clone());
         registry
             .lock()
             .unwrap()
@@ -920,6 +920,7 @@ impl Directory {
             let mut retry_at = tokio::time::Instant::now();
             loop {
                 if pull && tokio::time::Instant::now() >= retry_at {
+                    let transfer = signal.mark_transfer().await;
                     let result = if upgrading.is_some()
                         || self.opening.jobs.is_empty()
                         || self.journal.lock().unwrap().awaiting_key()
@@ -952,6 +953,7 @@ impl Directory {
                         }
                     }
                     signal.report(&self.journal.lock().unwrap());
+                    signal.finish_transfer(transfer, !pull);
                 }
                 if upgrading.is_some() {
                     self.status.checking();
@@ -962,6 +964,7 @@ impl Directory {
                 // Start offline writers before checking for an interrupted
                 // publication. A lost reply must be settled before retrying.
                 pull |= poll && (self.local.waiting() || !self.window.known());
+                let transfer = signal.mark_transfer().await;
                 let result = self
                     .refresh(&pin, &sync, &state, &registry, batch, pull)
                     .await;
@@ -995,6 +998,11 @@ impl Directory {
                             eprintln!("Encrypted directory pending: {}", e.kind());
                         }
                     }
+                }
+                if !published && !pull {
+                    signal.finish_local_scan(transfer);
+                } else {
+                    signal.finish_transfer(transfer, published);
                 }
                 if poll {
                     tokio::spawn(relay::poll(sync.clone(), registry.clone()));
@@ -2117,8 +2125,10 @@ impl Directory {
                 started: false,
                 transfer: Box::pin(async move {
                     let _slot = relay::TRANSFERS.acquire().await.unwrap();
-                    let _mark = signal.mark_transfer().await;
-                    upload.await
+                    let mark = signal.mark_transfer().await;
+                    let result = upload.await;
+                    signal.finish_transfer(mark, result.is_ok());
+                    result
                 }),
             });
         }
