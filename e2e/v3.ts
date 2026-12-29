@@ -21,6 +21,7 @@ export function notebookAppend(request: Request, directory: string) {
 
 type Action = 'covers' | 'nested-covers' | 'photo' | 'blank-paper' | 'status' | 'search' | 'untag'
     | 'edit-pasted-diagram' | 'erase-photo-arrow' | 'photo-arrow-target'
+    | 'erase-page' | 'erase-page-native-only'
     | 'cover-scope' | 'prior-raster' | 'old-browser-raster' | 'later-photo' | 'replace-paper' | 'large-text-history' | 'eraser-strokes' | 'redirect-cover' | 'note-cover'
 export type LabelErase = ['pierce-label'] | ['erase-glyphs', number, ...number[]]
 

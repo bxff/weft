@@ -100,6 +100,10 @@ impl<'a> Page<'a> {
     }
 
     pub(in crate::ink::native) fn display_order(&self, table: &Table) -> Option<Vec<Key>> {
+        self.ordered_items(table, &[])
+    }
+
+    fn ordered_items(&self, table: &Table, generated: &[Id]) -> Option<Vec<Key>> {
         let mut groups = BTreeMap::<Key, Vec<&Item>>::new();
         let mut opaque = 0;
         for item in self.items.values() {
@@ -117,7 +121,18 @@ impl<'a> Page<'a> {
                 .iter()
                 .map(|item| sequence_item(item.links, u64::from(item.links.deleted.max(1)), table))
                 .collect::<Vec<_>>();
-            for i in order::sequence(&sequence_items, true).ok()? {
+            let ordered = order::native_scene_order(&sequence_items, |i| {
+                let row = group[i];
+                self.pen_slot(row)
+                    && row.links.deleted > 0
+                    && row.value == Value::Empty
+                    && !self.extensions.contains_key(&Record::Item(row.links.id))
+                    && generated
+                        .binary_search(&resolved(row.links.id, table))
+                        .is_err()
+            })
+            .ok()?;
+            for i in ordered {
                 out.push(group[i].links.id);
             }
         }
@@ -253,7 +268,13 @@ impl<'a> Context<'a> {
         (authors.data, migration.data)
     }
 
-    fn emit(self, mut page: Page<'a>, table: &Table, usage: RangeUse) -> Option<Vec<u8>> {
+    fn emit(
+        self,
+        mut page: Page<'a>,
+        table: &Table,
+        usage: RangeUse,
+        generated: &[Id],
+    ) -> Option<Vec<u8>> {
         let (authors, migration) = self.prefix(table);
         let mut order = vec![Record::Raw(&authors)];
         if !migration.is_empty() {
@@ -272,7 +293,7 @@ impl<'a> Context<'a> {
         if page.text.is_some() {
             order.push(Record::Text)
         }
-        let items = page.display_order(table)?;
+        let items = page.ordered_items(table, generated)?;
         let image = items
             .iter()
             .position(|id| page.items[id].header[3] == 15)
@@ -518,7 +539,7 @@ fn compose(
             t.future_marks().next().is_some()
                 && t.future_marks().all(|id| witnessed_marks.contains(&id))
         });
-    let bytes = context.emit(result, &table, usage)?;
+    let bytes = context.emit(result, &table, usage, &evidence.generated)?;
     Some((
         Records { bytes, evidence },
         hidden,

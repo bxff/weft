@@ -562,6 +562,71 @@ for (const restore of [true, false]) test('review pasted diagrams from a physica
     expect(await records()).toEqual({ ...connected, tall: 2 })
 })
 
+for (const receipt of ['erase-page', 'erase-page-native-only'] as const) test('a compact tablet erase clears ' +
+    'a web label and pen strokes while History keeps both, ' + receipt, async ({ page, baseURL, browser }) => {
+    const { open, close, text, tablet, snapshot, recovery } = await labelEditor(page, baseURL!, 'Erase')
+    const authorUuid = crypto.randomUUID()
+    const doc = RmDocument.empty(authorUuid)
+    const old = doc.appendLine({
+        kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK,
+        timestamp: { part1: 0, part2: 0 }, moveId: null, thicknessScale: 1, startingLength: 0,
+        points: [{ x: 0, y: 0, speed: 0, direction: 0, width: 20, pressure: 128 }],
+    }, { authorUuid })
+    doc.tombstone(old.itemId)
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Erase.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await open()
+    await addText(page, 'Hello')
+    await expect(text).toHaveText('Hello')
+    await page.keyboard.press('d')
+    for (const y of [410, 450, 490]) {
+        await page.mouse.move(550, y)
+        await page.mouse.down()
+        await page.mouse.move(740, y + 10, { steps: 9 })
+        await page.mouse.up()
+    }
+    await page.keyboard.press('Escape')
+    await close()
+    await open()
+    const before = await snapshot()
+    expect(before.layers[0]!.lines.length).toBeGreaterThan(3)
+    await close()
+    await tablet(receipt)
+    // A cold reader must reconstruct the erased page from signed saves;
+    // a warm reader must update its existing page to exactly that state.
+    const fresh = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    try {
+        await login(fresh)
+        await unlock(fresh, recovery)
+        await openNotebook(fresh, 'Erase')
+        const label = fresh.locator('.tl-shape[data-shape-type=text]:visible')
+        const erased = await snapshot(fresh)
+        expect(erased.layers[0]!.lines).toEqual([])
+        await expect(label).toHaveCount(0)
+        await open()
+        await expect(text).toHaveCount(0)
+        expect(await snapshot()).toEqual(erased)
+
+        // History itself is read-only. Open the prior version in its own
+        // branch and compare every native byte and the editable label.
+        await button(fresh, 'History').click()
+        await fresh.getByLabel('Page version', { exact: true }).selectOption({ index: 1 })
+        await expect(label).toHaveText('Hello')
+        await button(fresh, 'Create branch from this version').click()
+        await fresh.getByLabel('Branch name').fill('Before erase')
+        await button(fresh, 'Create branch').click()
+        await expect(button(fresh, 'Text — T')).toBeVisible()
+        await expect(label).toHaveText('Hello')
+        expect(await snapshot(fresh)).toEqual(before)
+    } finally { await fresh.close() }
+    await addText(page, 'After erase')
+    await close()
+    await page.reload()
+    await open()
+    await expect(text).toHaveText('After erase')
+})
+
 test('shorten a suffix, review a hole, re-attach once and then keep a later erase', async ({ page, baseURL }) => {
     const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, 'Label', { generated: true })
     await createItem(page, 'Label')

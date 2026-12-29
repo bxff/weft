@@ -722,6 +722,99 @@ fn wide_author_slots_use_canonical_varints_and_keep_references() {
     assert_eq!(checkpoint(&maximum.data).max_clock(), LIMIT - 1);
 }
 
+// The native eraser can leave a singleton whose left origin is the last
+// implicit ID in a compact deletion and whose right origin is a previous
+// deletion. Neither origin can be dropped from subsequent saves.
+fn compact_erase() -> (Writer, Writer) {
+    let mut before = page(2);
+    stroke(&mut before, (1, 14), END, 0, true);
+    stroke(&mut before, (2, 15), (1, 14), 1, false);
+    stroke(&mut before, (2, 16), (2, 15), 2, false);
+    let mut after = page(2);
+    stroke(&mut after, (1, 14), END, 0, true);
+    let erase = |id, left, right, deleted| Item {
+        header: [0, 0, 2, 5],
+        parent: (0, 11),
+        links: Links {
+            id,
+            left,
+            right,
+            deleted,
+        },
+        value: Value::Empty,
+    };
+    erase((2, 15), (1, 14), END, 2).write(&mut after);
+    erase((1, 17), (2, 16), (1, 14), 1).write(&mut after);
+    (before, after)
+}
+
+#[test]
+fn compact_erase_after_web_ink_keeps_the_new_native_tombstone() {
+    let (before, after) = compact_erase();
+    let start = checkpoint(&before.data);
+    let edit = native_changes(Some(&before.data), &after.data).unwrap();
+    let applied = native_apply(Some(&start), &[edit.clone()]).expect("explicit compact erase");
+    let view = read(applied.page());
+    assert_eq!(view.items.len(), 5);
+    for id in [(1, 14), (2, 15), (2, 16), (1, 17)] {
+        assert_eq!(view.items[&id].links.deleted, 1);
+    }
+    assert_eq!(view.items[&(1, 17)].links.left, (2, 16));
+    assert_eq!(view.items[&(1, 17)].links.right, (1, 14));
+    assert_eq!(
+        native_apply(None, &[edit.clone(), initial(&before.data)]),
+        Some(applied.clone())
+    );
+    assert_eq!(
+        native_merge(&checkpoint(&after.data), &start),
+        Some(applied.clone())
+    );
+    let mut latest = round_trip(&applied);
+    for _ in 0..3 {
+        let repeat = native_changes(Some(latest.page()), &after.data).unwrap();
+        latest = native_apply(Some(&latest), &[repeat, edit.clone()]).unwrap();
+        assert_eq!(latest, applied);
+        assert_eq!(checkpoint(latest.page()).page(), latest.page());
+    }
+    // Another writer added a stroke at the same boundary while offline.
+    // It must survive both deliveries with every native sample unchanged.
+    let mut offline = page(2);
+    stroke(&mut offline, (2, 17), (2, 16), 3, false);
+    let extra = checkpoint(&offline.data);
+    let merged = native_merge(&extra, &latest).unwrap();
+    assert_eq!(
+        live_lines(merged.page()).unwrap(),
+        live_lines(&offline.data).unwrap()
+    );
+    let local = native_merge(&start, &extra).unwrap();
+    assert_eq!(native_apply(Some(&local), &[edit]), Some(merged.clone()));
+    assert_eq!(native_merge(&round_trip(&merged), &start), Some(merged));
+}
+
+#[test]
+fn compact_erase_does_not_hide_cycles_through_live_or_untyped_rows() {
+    let (_, after) = compact_erase();
+    let names = authors(&after.data).unwrap();
+    for id in [(1, 14), (2, 15), (1, 17)] {
+        let mut scene = read(&after.data);
+        let mut pen = page(2);
+        stroke(&mut pen, id, END, 0, false);
+        let other = read(&pen.data);
+        let item = scene.items.get_mut(&id).unwrap();
+        item.links.deleted = 0;
+        item.value = other.items[&id].value;
+        if id == (2, 15) {
+            scene.items.get_mut(&(1, 17)).unwrap().links.left = id;
+        }
+        let bytes = scene.write(&names, &names, 0).unwrap();
+        assert!(native_apply(None, &[initial(&bytes)]).is_none());
+    }
+    let mut scene = read(&after.data);
+    scene.items.get_mut(&(1, 17)).unwrap().header = [0, 1, 1, 8];
+    let bytes = scene.write(&names, &names, 0).unwrap();
+    assert!(native_apply(None, &[initial(&bytes)]).is_none());
+}
+
 #[test]
 fn compact_tombstones_preserve_late_insertions_outside_their_range() {
     let mut original = page(0);

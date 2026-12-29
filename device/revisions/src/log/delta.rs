@@ -453,7 +453,7 @@ fn fold_selected(
                 let page = view.bytes(log, |_| Err(UNREADABLE))?.ok_or(UNREADABLE)?;
                 if let Err(error) = projection.check(&page, original) {
                     projection.bytes = projection
-                        .archived_erases(log, path, &ink, have, &page)
+                        .witnessed_erases(log, path, &ink, have, &page)
                         .ok_or(error)?;
                 }
             }
