@@ -65,6 +65,21 @@ try {
   const crop = { width: 64, height: 50, x: 50, y: 0, scale: 1 / 256 };
   await zoom("Coincident projected samples", projected.serialize(), [crop, { ...crop, landscape: true }, crop]);
 
+  // The saved pen is wider than the bounds used to pick a tile. At the
+  // seam an adjacent zoom can admit the nib or leave this tile blank.
+  for (const [x, offset, scale] of [[-677, 810, 1.2], [673, -810, 1.2], [898, -810, 0.9]] as const) {
+    const seam = RmDocument.empty(authorUuid);
+    seam.appendLine({
+      kind: "line", tool: PaperProPen.BALLPOINT_2, color: PenColor.BLACK, thicknessScale: 1,
+      startingLength: 0, moveId: null, timestamp: END_MARKER,
+      points: [90, 114].map(y => ({ x, y, width: 100, pressure: 151, speed: 32, direction: 31 })),
+    }, { authorUuid });
+    const view = { width: 120, height: 180, scale, x: offset, y: 0 };
+    await zoom("Fractional tile entry", seam.serialize(), [
+      view, { ...view, scale: Math.fround(scale) }, { ...view, x: offset + 1 }, view,
+    ]);
+  }
+
   const focus: Record<string, [number, number]> = {
     "boundaries-1": [610, 200],
     "boundaries-2": [76, 845],

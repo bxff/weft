@@ -264,7 +264,7 @@ export function shaderStrokeSpans(
 ): RasterSpan[] {
   // The viewer culls against the nominal tool bounds before rasterization.
   // The encoded mesh can extend farther than those bounds for a wide probe.
-  const { left, top, right, bottom } = nominalStrokeBounds(line, camera);
+  const { left, top, right, bottom } = nominalStrokeBounds(line, camera, grid);
 
   const spans: RasterSpan[] = [];
   const firstX = tileStart(Math.max(0, left), grid.x, grid.width);

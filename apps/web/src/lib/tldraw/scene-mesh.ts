@@ -1,4 +1,4 @@
-import { paperProTileBounds, paperProTileSize, strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
+import { paperProTileBounds, paperProTileSize, projectPaperProTileBounds, strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
 import { orderedOps, grainMeshSpacing, exactDivision } from './ordered-ops'
 import { Pen } from '@weft/rm-format'
 import { type NativeStroke, type NativeCamera } from '@weft/rm-ink/paper-pro'
@@ -584,6 +584,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             const { width, height } = paperProTileSize(v)
             gl.uniform1i(tileHeight, height)
             // A turn can keep the same tile origin and change the strokes it contains.
+            const grid = { x: 0, y: 0, scale: v.scale, landscape: v.landscape }
             const projection = v.scale + ',' + width + ',' + height + ','
             for (let ty = Math.floor(-v.y / height) * height; ty < v.height - v.y; ty += height)
                 for (let tx = Math.floor(-v.x / width) * width; tx < v.width - v.x; tx += width) {
@@ -625,14 +626,14 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                             const f = Math.fround
                             for (let si = 0; si < c.lines.length; si++) {
                                 const { line } = c.lines[si]!,
-                                    e = c.bounds[si]!
+                                    e = projectPaperProTileBounds(c.bounds[si]!, grid)
                                 // The projection covers the complete tile even on a cropped viewport.
                                 const include =
                                     plan.mesh[c.ids[si]!] === 1 &&
-                                    tx + width > e.left * v.scale &&
-                                    ty + height > e.top * v.scale &&
-                                    tx < e.right * v.scale &&
-                                    ty < e.bottom * v.scale
+                                    tx + width > e.left &&
+                                    ty + height > e.top &&
+                                    tx < e.right &&
+                                    ty < e.bottom
 
                                 if (!include) {
                                     for (let end = i + line.points.length * 12; i < end; i += 12)

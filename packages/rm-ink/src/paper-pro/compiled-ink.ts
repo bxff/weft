@@ -1,4 +1,4 @@
-import { paperProTileBounds } from './stroke-bounds'
+import { paperProTileBounds, projectTileBounds } from './stroke-bounds'
 import { strokeCos, strokeSin } from './stroke-angle'
 import { PaperProPen, Pen, type Line } from '@weft/rm-format'
 import { PAPER_PRO_PERMUTATION } from './permutation'
@@ -164,7 +164,7 @@ export function compiledInk(module: WebAssembly.Module) {
                 continue
             }
             const entry = packed.get(line)!
-            const { left, right, top, bottom, points } = entry
+            const { points } = entry
             const e = entry.extent
             if (
                 (e.right + e.pad) * scale + x < -2 ||
@@ -173,6 +173,7 @@ export function compiledInk(module: WebAssembly.Module) {
                 (e.top - e.pad) * scale + y > height + 2
             )
                 continue
+            const { left, top, right, bottom } = projectTileBounds(entry, camera)
             scratch.set(points)
             const [red, green, blue, opacity] = viewerInkColor(line.tool, line.color, argb)
             const multiply = brush === 1 || brush === 3 ? 255 : opacity
@@ -192,10 +193,10 @@ export function compiledInk(module: WebAssembly.Module) {
                 line.startingLength,
                 r | (g << 8) | (b << 16) | 0xff000000,
                 Number(camera.rasterScale !== undefined),
-                Math.floor(left * scale) + x,
-                Math.floor(top * scale) + y,
-                Math.ceil(right * scale) + x,
-                Math.ceil(bottom * scale) + y,
+                left,
+                top,
+                right,
+                bottom,
                 Number(transparent),
                 alpha ? alphaStart : 0,
                 opacity,

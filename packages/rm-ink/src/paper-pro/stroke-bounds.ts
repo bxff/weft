@@ -54,19 +54,52 @@ export function paperProTileBounds(line: Line, extent = pointBounds(line)) {
   };
 }
 
-export function nominalStrokeBounds(
-  line: Line,
-  camera: { scale: number; x: number; y: number },
+// Qt maps the origin of a QRectF with one fused double multiply-add,
+// then adds its scaled size. Recover the product and sum residuals before
+// rounding, since even a fraction of one ulp can bring in a whole tile.
+function mapOrigin(value: number, scale: number, offset: number) {
+  const product = value * scale;
+  if (offset === 0 || scale === 1) return product + offset;
+  const a = value * 134217729, b = scale * 134217729; // Dekker split at 2^27 + 1
+  const ah = a - (a - value), bh = b - (b - scale);
+  const al = value - ah, bl = scale - bh;
+  const productError = ((ah * bh - product) + ah * bl + al * bh) + al * bl;
+  const sum = product + offset, d = sum - product;
+  const sumError = product - (sum - d) + (offset - d);
+  return sum + (sumError + productError);
+}
+
+type TileCamera = { scale: number; x: number; y: number; landscape?: boolean | undefined };
+type TileGrid = { x: number; y: number; width: number; height: number };
+
+// Only an edge next to a tile seam can change the selected tiles. Test
+// the start in the previous tile and the end in the next tile. Keep the
+// viewport translation out of both tests so nested crops agree.
+function alignedEdge(start: number, end: number, scale: number, phase: number, size: number, far: boolean) {
+  const value = (far ? end : start) * scale + phase;
+  const seam = Math.round(value / size) * size;
+  if (Math.abs(value - seam) >= 1) return far ? Math.ceil(value) : Math.floor(value);
+  return far
+    ? seam + Math.ceil(mapOrigin(start, scale, phase - seam) + (end - start) * scale)
+    : seam - size + Math.floor(mapOrigin(start, scale, phase - (seam - size)));
+}
+
+export function projectTileBounds(
+  box: ReturnType<typeof paperProTileBounds>,
+  camera: TileCamera,
+  grid?: TileGrid,
 ) {
-  const box = paperProTileBounds(line);
-  // A worker strip changes the integer origin. Adding it before rounding
-  // can hide a fraction at a tile edge and drop an entire span of ink.
-  const x = Math.round(camera.x), y = Math.round(camera.y);
-  const dx = camera.x - x, dy = camera.y - y;
+  const { width, height } = grid ?? paperProTileSize(camera);
+  const x = grid?.x ?? Math.round(camera.x), y = grid?.y ?? Math.round(camera.y);
+  const dx = camera.x - x, dy = camera.y - y, scale = camera.scale;
   return {
-    left: Math.floor(box.left * camera.scale + dx) + x,
-    top: Math.floor(box.top * camera.scale + dy) + y,
-    right: Math.ceil(box.right * camera.scale + dx) + x,
-    bottom: Math.ceil(box.bottom * camera.scale + dy) + y,
+    left: alignedEdge(box.left, box.right, scale, dx, width, false) + x,
+    top: alignedEdge(box.top, box.bottom, scale, dy, height, false) + y,
+    right: alignedEdge(box.left, box.right, scale, dx, width, true) + x,
+    bottom: alignedEdge(box.top, box.bottom, scale, dy, height, true) + y,
   };
+}
+
+export function nominalStrokeBounds(line: Line, camera: TileCamera, grid?: TileGrid) {
+  return projectTileBounds(paperProTileBounds(line), camera, grid);
 }
