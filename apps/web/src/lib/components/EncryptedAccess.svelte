@@ -780,6 +780,9 @@
 
     // A shallow history traversal does not run SvelteKit's navigation hooks.
     // Use the same save barrier as a click, serializing rapid Back/Forward.
+    // A directory refresh can finish after the URL changes but before
+    // hashchange runs. Only rewrite a hash we have followed or set ourselves.
+    let handledHash = ''
     let pendingLink = $state(false)
     let following = $state(false)
     $effect(() => {
@@ -829,11 +832,12 @@
     }
 
     function address(push = false) {
-        if (!library || settings || pendingLink || following || !access.current()) return
+        if (!library || settings || pendingLink || following || location.hash !== handledHash || !access.current()) return
         const target = canvas && session && pages[index] ? 'app/' + session.document + '/' + branchPath + pages[index]
             : folder ? 'folder/' + folder : ''
         const hash = target ? '#' + library.id + '/' + target : ''
         if (location.hash !== hash) (push ? pushState : replaceState)('/library' + hash, {})
+        handledHash = hash
     }
 
     function enter(id: string) {
@@ -845,6 +849,7 @@
     }
 
     async function follow() {
+        handledHash = location.hash
         pendingLink = false
         following = true
         try {
