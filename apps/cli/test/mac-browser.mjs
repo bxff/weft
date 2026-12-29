@@ -661,6 +661,18 @@ async function checkRecoveredLabel(page, url, profile, recovered) {
     }
 }
 
+// A label or status can paint before the editor finishes generating
+// its hatch fills. Decode the local Blob images before replacing the
+// frame so a real image failure still fails the test.
+async function checkPatternFills(page) {
+    const count = await editor(page).getByTestId('ready-pattern-fill-defs').evaluate(async group => {
+        const tiles = Array.from(group.querySelectorAll('pattern image'))
+        await Promise.all(tiles.map(image => image.decode()))
+        return tiles.length
+    })
+    assert(count > 0, 'The editor should render its pattern tiles')
+}
+
 // A desktop preview can mount without its photo or PDF. It can also
 // become stale while the user considers the confirmation dialog.
 async function reviewDesktop(page, asset, warning) {
@@ -687,6 +699,7 @@ async function reviewDesktop(page, asset, warning) {
         await expect(keep).toBeDisabled()
         await button(page, 'View Mac draft').click()
         await expect(label(page)).toBeVisible()
+        await checkPatternFills(page)
     } finally { await rename(parked, asset) }
 }
 
@@ -979,6 +992,7 @@ async function incompletePages(page, url) {
                 await page.route(origin + '/api/archive', route => route.continue(), { times: 1 })
                 await button(page, 'Archive draft').click()
                 await expect(page.getByRole('status')).toHaveText('On this Mac')
+                await checkPatternFills(page)
                 const saved = await snapshot(dirname(path))
                 assert(!saved.has(path))
                 assert([...saved.values()].some(bytes => bytes.equals(Buffer.from(legacy))))
