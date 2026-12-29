@@ -130,11 +130,16 @@ async function visit(browser, readOnly, run, expected = []) {
         context.on('response', response => {
             if (response.status() >= 400) failures.push([response.status(), new URL(response.url()).pathname])
         })
+        const loaded = new Set()
+        context.on('requestfinished', request => {
+            if (request.method() === 'GET' && request.url().startsWith(web + '/')) loaded.add(request.url())
+        })
         context.on('requestfailed', request => {
             const target = new URL(request.url())
-            // Reloading the embedded document deliberately detaches that
-            // exact frame, cancelling its new navigation, script and stylesheet loads.
-            if (cancelledByReload.has(request) && /abort|cancel/i.test(request.failure()?.errorText ?? '')) return
+            // The parent detaches the reloaded frame while it fetches the
+            // same files again. A first load must always succeed.
+            if (cancelledByReload.has(request) && loaded.has(request.url()) &&
+                /abort|cancel/i.test(request.failure()?.errorText ?? '')) return
             failures.push(['failed', target.pathname, ...(target.origin === web ? [request.failure()?.errorText] : [])])
         })
         context.setDefaultTimeout(15_000)
@@ -223,7 +228,8 @@ async function reloadEditor(page) {
     // process swap Chromium can report a new Frame for the same element.
     function track(request) {
         const url = new URL(request.url())
-        if (url.origin === web && (url.pathname === '/mac-editor' || ['script', 'stylesheet'].includes(request.resourceType())))
+        if (url.origin !== web || url.protocol !== 'http:' || request.method() !== 'GET') return
+        if (url.pathname === '/mac-editor' || ['script', 'stylesheet', 'font', 'image'].includes(request.resourceType()))
             cancelledByReload.add(request)
     }
     page.on('request', track)
@@ -232,6 +238,7 @@ async function reloadEditor(page) {
             element.src = element.src
         })
         await expect(page.getByText('Editor disconnected.', { exact: false })).toBeVisible({ timeout: 4_000 })
+        await expect(page.locator('iframe[title="Weft page editor"]')).toHaveCount(0)
     } finally {
         page.off('request', track)
     }
@@ -255,6 +262,7 @@ async function printed(page, id, color) {
     await expect(canvas(page)).toBeVisible()
     const underlay = editor(page).getByTestId('pdf-underlay')
     await expect(underlay).toBeVisible()
+    await checkPatternFills(page)
     const rgb = await underlay.evaluate(async image => {
         await image.decode()
         const ctx = new OffscreenCanvas(1, 1).getContext('2d')
@@ -270,6 +278,7 @@ async function edit(page) {
     await expect(picker(page)).toHaveValue(note)
     await expect(picker(page).locator('option')).toHaveText(['1 of 3', '2 of 3', '3 of 3'])
     await expect(editor(page).getByTestId('pdf-underlay')).toHaveCount(0)
+    await checkPatternFills(page)
     await editor(page).getByTestId('tools.draw').click()
     await stroke(page)
     await editor(page).getByTestId('tools.text').click()
@@ -291,6 +300,7 @@ async function edit(page) {
     await button(page, 'Refresh page').click({ trial: true })
     await button(page, 'Send page').click()
     await expect(page.getByRole('dialog')).toContainText('Check sync')
+    await checkPatternFills(page)
     await button(page, 'Cancel').click()
     await button(page, 'Back to library').click()
     await button(page, 'Back to parent folder').click()
@@ -314,6 +324,7 @@ async function reopen(page) {
     await canvas(page).click({ position: { x: 500, y: 250 } })
     await page.keyboard.press('d')
     await stroke(page)
+    await checkPatternFills(page)
     await button(page, 'Back to library').click()
     await expect(button(page, /Sketchbook/)).toBeVisible()
 }
@@ -377,6 +388,7 @@ async function recoverPhotoDraft(page, _url, restart) {
     async function visibleEdit() {
         const text = label(page)
         await expect(text).toHaveText('Hello')
+        await checkPatternFills(page)
         // A culled shape has a DOM node too. The actual glyphs must be on
         // screen and outside the floating toolbars without a pan or zoom.
         await expect.poll(() => text.evaluate(shape => {
@@ -406,11 +418,13 @@ async function recoverPhotoDraft(page, _url, restart) {
     await canvas(page).click({ position: { x: 250, y: 160 } })
     await page.keyboard.press('Shift+1')
     await expect(editor(page).locator('[data-shape-type="image"] img').first()).toBeVisible()
+    await checkPatternFills(page)
     await button(page, 'View Mac draft').click()
     await visibleEdit()
     await button(page, 'View desktop copy').click()
     await button(page, 'Copy draft strokes').click()
     await expect(page.getByRole('dialog')).toContainText('copy 16 strokes')
+    await checkPatternFills(page)
     await button(page, 'Cancel').click()
     assert.deepEqual(await readFile(path), legacy)
     await button(page, 'Copy draft strokes').click()
@@ -444,6 +458,22 @@ async function recoverPhotoDraft(page, _url, restart) {
     await expect(page.getByText('Updating in reMarkable', { exact: true })).toBeVisible()
     await expect(button(page, 'Send page')).toHaveCount(0)
     await expect(page.getByText('Two copies')).toHaveCount(0)
+
+    // Let the first index check hit a real desktop lock. The draft must
+    // stay visible and the next check must pick up the unlocked page.
+    await expect(button(page, 'Refresh page')).toBeEnabled()
+    await checkPatternFills(page)
+    const lock = join(library, photo + '.lock')
+    const busy = page.waitForResponse(response => response.url().endsWith('/api/page') && response.status() === 409)
+    await writeFile(lock, '', { flag: 'wx' })
+    try {
+        const response = await busy
+        assert.match((await response.json()).error, /busy/)
+        await expect(page.getByText('Updating in reMarkable', { exact: true })).toBeVisible()
+        await expect(label(page)).toHaveText('Hello')
+        await expect(editor(page).getByTestId('tools.draw')).toHaveCount(0)
+        await expect(button(page, 'Send page')).toHaveCount(0)
+    } finally { await unlink(lock) }
     await index(library, files)
     await expect(page.getByText('Seen by reMarkable', { exact: true })).toBeVisible()
     await expect(label(page)).toHaveText('Hello')
@@ -504,9 +534,11 @@ async function offline(page, _url, restart) {
     await openBook(page)
     await expect(label(page)).toHaveText('Sample label')
     assert.equal(await canvas(page).evaluate(() => !!navigator.serviceWorker?.controller), false)
+    await checkPatternFills(page)
     await restart()
     await openBook(page)
     await expect(label(page)).toHaveText('Sample label')
+    await checkPatternFills(page)
     await editor(page).getByTestId('tools.draw').click()
     const [saved] = await Promise.all([page.waitForResponse('**/api/save'), stroke(page, 525)])
     assert.equal(saved.status(), 200)
@@ -524,6 +556,7 @@ async function offline(page, _url, restart) {
     assert.equal(await download(page, 'Download draft'), bytes)
     // Reloading only the embedded document destroys its private port.
     // The parent must disable handoff, then reopen the local draft.
+    await checkPatternFills(page)
     await reloadEditor(page)
     await expect(button(page, 'Send page')).toBeDisabled()
     // A broken local installation can serve HTML without ever starting
@@ -547,6 +580,7 @@ async function interrupted(page) {
     await openBook(page)
     await expect(label(page)).toHaveText('Sample label')
     for (const reject of [false, true]) {
+        await checkPatternFills(page)
         const hold = Promise.withResolvers()
         await page.route('**/api/save', async route => {
             await hold.promise
@@ -711,10 +745,13 @@ async function reviewDesktop(page, asset, warning) {
     await expect(page.getByRole('alert')).toContainText(warning)
     await expect(button(page, 'Refresh page')).toBeEnabled()
     await expect(keep).toBeDisabled()
+    await checkPatternFills(page)
     await button(page, 'View Mac draft').click()
     await expect(label(page)).toBeVisible()
+    await checkPatternFills(page)
     await button(page, 'View desktop copy').click()
     await expect(keep).toBeEnabled()
+    await checkPatternFills(page)
     await keep.click()
     if (asset.endsWith('.pdf')) await expect(page.getByRole('dialog')).toContainText('no native drawing')
     const parked = join(home, randomUUID())
@@ -763,6 +800,7 @@ async function reviewLegacyDraft(page, _url, restart) {
             await expect(editor(page).getByTestId('tools.draw')).toHaveCount(0)
             await expect(button(page, 'Send page')).toHaveCount(0)
             await expect(button(page, 'Keep desktop copy')).toHaveCount(0)
+            await checkPatternFills(page)
         }
         await openBook(page)
         await local()
@@ -790,6 +828,7 @@ async function reviewLegacyDraft(page, _url, restart) {
         await expect(button(page, 'Send page')).toHaveCount(0)
         await expect(editor(page).getByTestId('tools.draw')).toHaveCount(0)
         assert.equal(await download(page, 'Download draft'), ink)
+        await checkPatternFills(page)
         await index(library, files)
         await button(page, 'Refresh page').click()
         await local()
@@ -856,6 +895,7 @@ async function recoverPages(page, url) {
     page.on('request', req => { if (req.url() === asset && req.postDataJSON().name === 'pdf') reads++ })
     await button(page, /Sketchbook/).click()
     await expect(canvas(page)).toBeVisible()
+    await checkPatternFills(page)
     await button(page, 'Next page').click()
     await printed(page, print, [0, 1, 0])
     await button(page, 'Next page').click()
@@ -949,6 +989,7 @@ async function incompletePages(page, url) {
         if (pdf) {
             await expect(label(page)).toHaveText('I')
             await expect(editor(page).getByTestId('tools.draw')).toHaveCount(0)
+            await checkPatternFills(page)
         } else await expect(page.locator('.mac-canvas iframe')).toHaveCount(0)
         assert.equal(await download(page, 'Download draft'), view.ink)
         if (mode !== 'capacity') {
@@ -956,6 +997,7 @@ async function incompletePages(page, url) {
             await expect(label(page)).toHaveText('I')
             await expect(button(page, 'Send page')).toBeEnabled()
             await expect(editor(page).getByTestId('tools.draw')).toBeVisible()
+            await checkPatternFills(page)
         }
         await button(page, 'Back to library').click()
         await expect(button(page, name)).toBeVisible()
@@ -995,6 +1037,7 @@ async function incompletePages(page, url) {
                 await expect(label(page)).toHaveText('I')
                 await expect(editor(page).getByTestId('tools.draw')).toHaveCount(0)
                 await expect(page.getByRole('alert')).toHaveCount(0)
+                await checkPatternFills(page)
             }
             page.off('request', track)
             assert.equal(loads.length, 0)
@@ -1022,6 +1065,7 @@ async function incompletePages(page, url) {
                     assert.equal(await readFile(path, 'utf8'), legacy)
                 }
                 await button(page, 'Keep desktop copy').click()
+                await checkPatternFills(page)
                 await page.route(origin + '/api/archive', route => route.continue(), { times: 1 })
                 await button(page, 'Archive draft').click()
                 await expect(page.getByRole('status')).toHaveText('On this Mac')
@@ -1086,7 +1130,7 @@ try {
     assert.deepEqual(await snapshot(home), saved, 'Read-only navigation must not change drafts or desktop files')
     await browser.close()
     browser = await launch()
-    await visit(browser, false, recoverPhotoDraft)
+    await visit(browser, false, recoverPhotoDraft, [[409, '/api/page']])
     // The two scenarios share a read-only source but start with different
     // edits. Leave the entire recovery folder intact outside the next run.
     await rename(recoveredPage, join(home, 'recovered'))
