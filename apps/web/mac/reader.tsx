@@ -172,7 +172,7 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
     useEffect(() => {
         if (!data || loading || leaving || saving || unsaved || error || pickupChanged) return
         const indexing = data.state === 'indexing'
-        if (!indexing && data.state !== 'waiting' && !(data.state === 'draft' && !data.indexed)) return
+        if (!indexing && data.state !== 'waiting' && !(data.state === 'draft' && !data.canSend)) return
         const { signal } = current.current!
         const controller = new AbortController()
         const address = { profile, doc: doc.id, page }
@@ -183,15 +183,16 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
             window.clearTimeout(timer)
             checking = true
             try {
-                const next = await call<Pick<Paper, 'version' | 'base' | 'indexed' | 'state'>>(
+                const next = await call<Required<Pick<Paper, 'version' | 'base' | 'indexed' | 'canSend' | 'state'>>>(
                     indexing ? 'page' : 'pickup', address, controller.signal)
                 if (signal.aborted || controller.signal.aborted) return
                 if (indexing && next.state !== 'indexing') return void show(page)
-                if (!indexing && next.indexed && data) {
+                if (!indexing && (next.indexed || next.canSend && next.state === 'draft') && data) {
                     if (next.version !== version.current || next.base !== data.base ||
                         !(next.state === 'received' || next.state === 'draft')) return setPickupChanged(true)
                     const state = next.state
-                    setData(prev => prev !== data || prev.state === 'detached' ? prev : { ...prev, state, indexed: true })
+                    setData(prev => prev !== data ? prev :
+                        { ...prev, state, indexed: next.indexed, canSend: next.canSend })
                     return
                 }
             } catch {
@@ -274,7 +275,7 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
                     disabled={leaving || saving || loading} onClick={() => {
                         if (drawing.current) downloadBytes(drawing.current, page + '.rm')
                     }}><Download size={17} /></button>}
-            {!readOnly && !unsaved && data?.state === 'draft' && <button className="mac-primary" disabled={saving || leaving || loading || !data.indexed || !editor.current?.editable}
+            {!readOnly && !unsaved && data?.state === 'draft' && <button className="mac-primary" disabled={saving || leaving || loading || !data.canSend || !editor.current?.editable}
                 onClick={() => ask('send')}>Send page</button>}
         </header>
         {update && <p className="mac-notice">This tab is running an older version. Let your draft save, then open it in the new Try Weft tab.</p>}
@@ -324,8 +325,9 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
         {!local && data?.missingAssets &&
             <p className="mac-notice">Read only. A photo could not be verified. Run Check sync in reMarkable and refresh.</p>}
         {!local && data?.ambiguousTemplate && <p className="mac-notice">The page background is still updating. Run Check sync in reMarkable and refresh.</p>}
-        {!readOnly && data && !data.missingAssets && !data.ambiguousTemplate && !data.indexed && !conflict && !review && data.state !== 'waiting' && data.state !== 'indexing' && doc.kind !== 'epub' &&
-            <p className="mac-notice">Sending is unavailable. Run Check sync in reMarkable and refresh to check again.</p>}
+        {!readOnly && data && !data.missingAssets && !data.ambiguousTemplate && !data.canSend &&
+            (data.state === 'original' || data.state === 'draft') && doc.kind !== 'epub' &&
+            <p className="mac-notice">Weft can’t verify this page against reMarkable’s index yet. Close the notebook in reMarkable, run <b>Check sync</b>, then choose <b>Refresh page</b> here.</p>}
         {data?.state === 'indexing' && <p className="mac-notice">
             reMarkable is updating this page. You can read it now. If it stays read-only, choose <b>Refresh page</b>.
         </p>}

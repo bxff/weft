@@ -1,7 +1,7 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { onePagePdf } from '../../../e2e/pdf-fixture'
@@ -478,8 +478,85 @@ async function photos(sheet: Sheet, ink: string, source = scene()) {
     return { ...source, asset, sync }
 }
 
+// A desktop can keep an older pair of catalogue rows long after opening a
+// notebook. Give the indexed rows distinct, deterministic millisecond times.
+async function olderDescriptions(sheet: Sheet) {
+    const old = new Date(Date.now() - 87 * 86400000)
+    for (const ext of ['.metadata', '.content']) await utimes(join(sheet.root, sheet.doc + ext), old, old)
+}
+
+test('the first edit can be sent when only the notebook details are newer than the index', () =>
+    desktop(async ({ sheet, ink, sync }) => {
+        await olderDescriptions(sheet)
+        await sync()
+        const metadata = join(sheet.root, sheet.doc + '.metadata')
+        await writeFile(metadata, JSON.stringify({ type: 'DocumentType', parent: '', visibleName: 'Renamed' }))
+        const page = await openSheet(sheet)
+        expect(page).toMatchObject({ state: 'original', indexed: false, canSend: true })
+        const local = draw(original)
+        const { version } = await save(sheet, local)
+        expect(await openSheet(sheet)).toMatchObject({ state: 'draft', indexed: false, canSend: true })
+        await sendSheet(sheet, version, exchange, page.base)
+        expect(await readFile(ink)).toEqual(local)
+        expect((await openSheet(sheet)).state).toBe('waiting')
+        await sync()
+        expect((await openSheet(sheet)).state).toBe('received')
+    }))
+
+test('newer notebook details cannot authorize a missing or changed page, image, ancestor or generation', async () => {
+    for (const change of ['blank', 'pen', 'photo', 'ancestor', 'template', 'indexed pen']) await desktop(async ({ sheet, ink, sync }) => {
+        const { root, doc, page } = sheet
+        await olderDescriptions(sheet)
+        const blank = change === 'blank'
+        const data = blank ? undefined : await photos(sheet, ink, scene(3, 2))
+        if (blank) await sync(false)
+        const { version } = await save(sheet, data?.next, data?.overlay)
+        const content = join(root, doc + '.content')
+        const layout = JSON.parse(await readFile(content, 'utf8'))
+        layout.lastOpenedPage = 0
+        if (change === 'template') layout.cPages.pages[0].template = { value: 'Lines' }
+        if (change === 'pen' || change === 'indexed pen') await writeFile(ink, data!.remote.serialize())
+        if (change === 'indexed pen') await data!.sync()
+        if (change === 'photo') await writeFile(data!.asset, otherPng)
+        if (change === 'ancestor') await unlink(join(store(sheet), hash(data!.base) + '.rm'))
+        await writeFile(content, JSON.stringify(layout))
+        const before = blank ? undefined : await readFile(ink)
+        const view = await openSheet(sheet)
+        expect([change, view.canSend, view.indexed, view.merged]).toEqual([change, false, false, false])
+        await expect(sendSheet(sheet, version, exchange, view.base)).rejects.toThrow()
+        if (blank) await expect(readFile(ink)).rejects.toMatchObject({ code: 'ENOENT' })
+        else expect(await readFile(ink)).toEqual(before!)
+    }, change === 'blank')
+})
+
+test('a change to the original sheet while quitting cancels the guided send', () => desktop(async ({ sheet, ink, sync }) => {
+    await olderDescriptions(sheet)
+    await sync()
+    const file = join(sheet.root, sheet.doc + '.content')
+    const layout = JSON.parse(await readFile(file, 'utf8'))
+    await writeFile(file, JSON.stringify({ ...layout, lastOpenedPage: 0 }))
+    const { version } = await save(sheet)
+    const view = await openSheet(sheet)
+    expect(view.canSend).toBeTrue()
+    const actions: string[] = []
+    const app = {
+        async quit() {
+            actions.push('quit')
+            layout.cPages.pages[0].template = { value: 'Grid' }
+            await writeFile(file, JSON.stringify(layout))
+            return true
+        },
+        async open() { actions.push('open') },
+    }
+    await expect(sendFromMac(sheet, version, view.base, app, exchange)).rejects.toThrow()
+    expect(actions).toEqual(['quit', 'open'])
+    expect(await readFile(ink)).toEqual(original)
+    expect((await openSheet(sheet)).state).toBe('conflict')
+}))
+
 test('2,461 lines, one existing PNG, a projected shape and 37 new lines survive stock reading updates',
     () => desktop(async ({ sheet, ink }) => {
+        await olderDescriptions(sheet)
         const { base, next, overlay, asset, sync } = await photos(sheet, ink, scene(2461, 37))
         expect(lines(base).size).toBe(2461)
         expect(lines(next).size).toBe(2498)
@@ -495,17 +572,28 @@ test('2,461 lines, one existing PNG, a projected shape and 37 new lines survive 
         await writeFile(content, JSON.stringify(edited, null, 2))
         await writeFile(metadata, JSON.stringify({ type: 'DocumentType', visibleName: 'Renamed', parent: '',
             version: 7, lastModified: '7', lastOpened: '8', lastOpenedPage: 0 }))
-        await expect(sendSheet(sheet, version, exchange)).rejects.toThrow('Check sync')
-        await sync()
         const draft = await openSheet(sheet)
         expect(draft.base).toBe(prior.base)
-        expect(draft).toMatchObject({ state: 'draft', indexed: true, merged: false, version, overlay })
+        expect(draft).toMatchObject({ state: 'draft', indexed: false, merged: false, version, overlay })
         expect(draft.ink).toBe(next.toString('base64'))
         expect(await readFile(join(dir, 'draft.json'))).toEqual(raw)
-        await sendSheet(sheet, version, exchange)
+        const tree = await readFile(join(sheet.root, '.tree'))
+        const app = { async quit() { return true }, async open() {} }
+        await sendFromMac(sheet, version, draft.base, app, exchange)
+        expect(draft.canSend).toBeTrue()
         expect(await readFile(ink)).toEqual(next)
         expect(await readFile(asset)).toEqual(png)
-        expect((await openSheet(sheet)).state).toBe('waiting')
+        expect(await readFile(join(sheet.root, '.tree'))).toEqual(tree)
+        expect(await openSheet(sheet)).toMatchObject({ state: 'waiting', indexed: false, canSend: false })
+        // Even an up-to-date ink row does not certify desktop pickup when
+        // the two catalogue entries still describe the previous reading state.
+        const fresh = await sync()
+        const key = join(sheet.doc, sheet.page + '.rm')
+        const offset = tree.indexOf(key) + key.length
+        fresh.copy(tree, offset, offset, offset + 64)
+        await writeFile(join(sheet.root, '.tree'), tree)
+        expect(await openSheet(sheet)).toMatchObject({ state: 'waiting', indexed: false, canSend: false })
+        await expect(sendSheet(sheet, version, exchange)).rejects.toThrow()
         await sync()
         expect(await openSheet(sheet)).toMatchObject({ state: 'received', overlay })
         const tablet = draw(next)

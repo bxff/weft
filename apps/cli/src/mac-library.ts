@@ -20,6 +20,7 @@ export type MacPaper = {
     context?: string
     indexed: boolean
     indexing?: true
+    newerDetails?: true
     hasPdf: boolean
     template?: string
     ambiguousTemplate?: true
@@ -280,7 +281,7 @@ async function selected<T>(root: string, doc: string, page: string | undefined,
 
 const v8 = Buffer.from('\0\0\0\x0crM sync tree\0\0\0\x08')
 const rootTags = [4, 3].map(tag => Buffer.from([0, 0, 0, tag, 0, 0, 0, 1]))
-type Receipt = [name: string, stat: BigIntStats | undefined, hash: string | undefined]
+type Receipt = [name: string, stat: BigIntStats | undefined, hash: string | undefined, kind?: 'details']
 
 // The desktop has a variable preamble before a one-byte root entry.
 // Locate that entry by framing, never by a fixed account-specific offset.
@@ -308,7 +309,7 @@ function verifyIndex(tree: Buffer, files: Receipt[], ink: string) {
     const wanted = new Map(files.map(file => [file[0].toLowerCase(), file]))
     const lengths = new Set(files.map(([name]) => name.length))
     const seen = new Set<string>()
-    let rows = 0, indexing = false
+    let rows = 0, indexing = false, newerDetails = false
     while (pos < tree.length) {
         if (tree.length - pos < 73 || ![3, 4].includes(tree.readUInt32BE(pos))) return false
         const size = tree.readUInt32BE(pos + 4)
@@ -318,13 +319,21 @@ function verifyIndex(tree: Buffer, files: Receipt[], ink: string) {
             const name = tree.toString('latin1', pos + 8, end)
             const file = wanted.get(name.toLowerCase())
             if (file) {
-                const [expected, stat, hash] = file
+                const [expected, stat, hash, kind] = file
                 // The Mac filesystem can fold case. Accept one exact spelling.
                 if (expected !== name || seen.has(name) || !stat ||
-                    tree.toString('hex', end + 4, end + 36) !== hash ||
-                    tree.readBigUInt64BE(end + 36) !== 0n ||
-                    tree.readBigUInt64BE(end + 48) !== stat.size ||
-                    tree.readBigUInt64BE(end + 56) !== stat.mtimeNs / 1_000_000n) return false
+                    tree.readBigUInt64BE(end + 36) !== 0n) return false
+                const size = tree.readBigUInt64BE(end + 48)
+                const modified = tree.readBigUInt64BE(end + 56)
+                const digest = tree.toString('hex', end + 4, end + 36)
+                if (digest !== hash || size !== stat.size || modified !== stat.mtimeNs / 1_000_000n) {
+                    // Opening a notebook can advance .content and .metadata
+                    // without advancing their index rows. Never infer a blank
+                    // page, a changed drawing or a delivery from these rows.
+                    if (kind !== 'details' || !size || !modified || /^0+$/.test(digest) ||
+                        modified >= stat.mtimeNs / 1_000_000n) return false
+                    newerDetails = true
+                }
                 // On a cloud return the desktop can rewrite author slots,
                 // mark the .rm row with 2, then clear it. Never count the
                 // intermediate row as a receipt or use it to authorize a send.
@@ -338,6 +347,7 @@ function verifyIndex(tree: Buffer, files: Receipt[], ink: string) {
         pos = end + 64
     }
     if ((compact && tree.readUInt32BE(20) !== rows) || files.some(([name, stat]) => stat && !seen.has(name))) return false
+    if (newerDetails) return seen.has(ink) && !indexing && 'newerDetails'
     return indexing ? 'indexing' : 'indexed'
 }
 
@@ -418,8 +428,8 @@ function bindAuthors(group: ReturnType<typeof object>, row: PageRow) {
     return true
 }
 
-// Bind only the selected sheet. The index still authenticates all raw inputs,
-// including filing and view state that cannot affect this drawing.
+// Bind only the selected sheet. A full pickup receipt still requires every
+// raw input, including filing and view state that cannot affect this drawing.
 function scope(address: string, metadata: Buffer, layout: ReturnType<typeof object>, row: PageRow,
     template: string | undefined | { ambiguous: string }, pdf: string | undefined) {
     const meta = object(metadata)
@@ -502,8 +512,8 @@ export async function readPaper(root: string, doc: string, page?: string): Promi
                 [pdf, paper, hash],
                 [epub, undefined, undefined],
                 [epub + '.remote', undefined, undefined],
-                [doc + '.metadata', s.stat(doc + '.metadata'), metadataHash],
-                [doc + '.content', s.stat(doc + '.content'), contentHash],
+                [doc + '.metadata', s.stat(doc + '.metadata'), metadataHash, 'details'],
+                [doc + '.content', s.stat(doc + '.content'), contentHash, 'details'],
                 [sidecar, s.stat(sidecar), sidecarHash],
                 [key, s.stat(key), inkHash],
                 ...assets.receipts,
@@ -528,6 +538,7 @@ export async function readPaper(root: string, doc: string, page?: string): Promi
         return {
             content, ink: ink ?? Buffer.alloc(0), revision, ...(native && { native }), indexed: receipt === 'indexed', context,
             ...(receipt === 'indexing' && { indexing: true as const }),
+            ...(receipt === 'newerDetails' && { newerDetails: true as const }),
             hasPdf, ...(hash && { pdfHash: hash }), ...(template && { template }),
             ...(template === null && { ambiguousTemplate: true as const }),
         }

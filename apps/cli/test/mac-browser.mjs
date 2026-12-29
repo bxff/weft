@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { chromium, webkit, expect as playwrightExpect } from '@playwright/test'
@@ -348,10 +348,12 @@ async function desktopPickup(page, _url, restart) {
     const path = join(library, photo, sheet + '.rm')
     const content = join(library, photo + '.content'), meta = join(library, photo + '.metadata')
     const layout = JSON.parse(await readFile(content, 'utf8'))
+    const old = new Date(Date.now() - 87 * 86400000)
+    for (const file of [content, meta]) await utimes(file, old, old)
+    await index(library, files)
     layout.extraMetadata = { LastPen: 'Ballpointv2' }
     layout.tags = [{ name: 'Demo', timestamp: 100 }]
     const bytes = Buffer.from(scene.remote, 'base64')
-    await writeFile(path, bytes)
     await writeFile(meta, JSON.stringify({ ...JSON.parse(await readFile(meta, 'utf8')), parent: folder }))
     await writeFile(content, JSON.stringify(layout))
     // Returning from reMarkable should refresh the active library without
@@ -368,7 +370,16 @@ async function desktopPickup(page, _url, restart) {
         await expect(page.getByText('Two copies')).toHaveCount(0)
     }
     await open()
+    // The drawing and its photo are still exactly the original. Filing
+    // and tool changes alone must not block a send or imply delivery.
+    await expect(button(page, 'Send page')).toBeEnabled()
+    await expect(page.getByText('Draft on this Mac', { exact: true })).toBeVisible()
+    await expect(page.getByText(/Weft can’t verify this page/)).toHaveCount(0)
+    await writeFile(path, bytes)
+    await button(page, 'Refresh page').click()
+    await expect(label(page)).toHaveText('I')
     await expect(button(page, 'Send page')).toBeDisabled()
+    await expect(page.getByText(/Weft can’t verify this page/)).toBeVisible()
     await editor(page).getByTestId('tools.draw').click()
     const [saved] = await Promise.all([page.waitForResponse('**/api/save'), stroke(page, 540)])
     assert.equal(saved.status(), 200)

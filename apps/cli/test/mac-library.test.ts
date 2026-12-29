@@ -219,6 +219,29 @@ test('refuse locks, pending changes and oversized input without opening them', (
     await expect(readPaper(root, doc, page)).rejects.toThrow(/size limit/)
 }))
 
+test('a newer catalogue entry cannot hide an incomplete, busy or corrupt index', () => fixture(async root => {
+    const stamp = new Date(1700000000000)
+    await utimes(join(root, meta), stamp, stamp)
+    const tree = await index(root)
+    await writeFile(join(root, meta), describe('Renamed'))
+    expect(await readPaper(root, doc, page)).toMatchObject({ indexed: false, newerDetails: true })
+    for (const [name, field] of [
+        [meta, 36], [meta, 47], [content, 4], [pdf, 4], [data, 4], [ink, 4], [ink, 55], [ink, 63],
+    ] as const) {
+        const bad = Buffer.from(tree)
+        const pos = bad.indexOf(name) + name.length + field
+        bad[pos] = bad[pos]! ^ 1
+        await writeFile(join(root, '.tree'), bad)
+        expect((await readPaper(root, doc, page)).newerDetails).toBeUndefined()
+    }
+    const pending = Buffer.from(tree)
+    pending.writeUInt32BE(2, pending.indexOf(ink) + ink.length + 44)
+    await writeFile(join(root, '.tree'), pending)
+    expect((await readPaper(root, doc, page)).newerDetails).toBeUndefined()
+    await index(root, [content, pdf, data, ink])
+    expect((await readPaper(root, doc, page)).newerDetails).toBeUndefined()
+}))
+
 test('mtime alone invalidates the receipt, while the book inputs identify a draft', () => fixture(async root => {
     await index(root)
     const first = await readPaper(root, doc, page)
