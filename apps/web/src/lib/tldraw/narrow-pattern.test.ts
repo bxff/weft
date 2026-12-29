@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test'
 import { DEFAULT_THEME, GeoShapeGeoStyle, GeoShapeUtil, Mat } from 'tldraw'
-import { RmDocument } from '@weft/rm-format'
+import { RmDocument, createRootText, crdtId } from '@weft/rm-format'
+import { checkProjectionCapacity, type LocalOp } from '@weft/sync-engine'
+import { fitPatternCapacity } from './pattern-capacity'
 import { projectedLine, RM_SCALE, type Xy } from '@weft/rm-ink'
 import { hashStrokes } from '../../../../../packages/sync-engine/src/apply-ops'
 import { createHeadlessProjector } from './headless-projection'
@@ -92,9 +94,14 @@ test('narrow patterns verify earlier paper strokes and preserve ordinary pattern
         expect(current.parts.at(-1)!.strokes.every(s => s.argb === ink)).toBe(true)
         expect(project(obj, 'unknown')).toEqual(current)
     }
-    const wide = project(shape('rectangle', 4, 1))
+    const rect = shape('rectangle', 4, 1)
+    const wide = project(rect, 'df36be40')
     expect(wide.renderRevision).toBe('df36be40')
     expect(wide.parts.map(p => hashStrokes(p.strokes))).toEqual(['2:3584ecb9', '2:cab7f4e8'])
+    const current = project(rect)
+    expect(current.parts.slice(0, wide.parts.length)).toEqual(wide.parts)
+    expect(current.parts.at(-1)!.strokes).toHaveLength(1)
+    expect(hashStrokes(current.parts.at(-1)!.strokes)).toBe('2:b8ad5e25')
     // Additional pattern scans cannot displace an already representable
     // paper stroke when the supplementary pass would exceed its budget.
     const long = project(shape('rectangle', 100000, 1, 1.15))
@@ -136,6 +143,13 @@ test('clipped hatches retain every stored stripe on the SDK geometry set and sta
     expect(ordinary.renderRevision).toBe('9badbb82')
     expect(colored(ordinary)).toHaveLength(1875)
     expect(hashStrokes(colored(ordinary))).toBe('2:df270fd')
+    // Seed 4740. Additional quarter-pixel tips worsened four of five
+    // browser comparisons, and blocked Undo one operation earlier.
+    const dense = shape('octagon', 198, 0.25, 198, 0)
+    const tiny = project(dense)
+    expect(tiny.renderRevision).toBe(projectionRevision('geo', Mat.Translate(dense.x, dense.y),
+        dense.props, undefined, 'stripes'))
+    expect(tiny.parts.flatMap(p => p.strokes)).toHaveLength(20_785)
 })
 
 test('a slot through one hatch cannot connect the two pieces on opposite sides', () => {
@@ -156,3 +170,126 @@ test('a slot through one hatch cannot connect the two pieces on opposite sides',
     }
     expect(sides.size).toBe(2)
 })
+
+test('resizing across a tile restores the six partial dashes without duplicating the other six', () => {
+    for (const [w, h] of [[5.5, 72], [72, 5.5]] as const) {
+        const obj = shape('rectangle', w, 1.5, h, 0.09)
+        const previous = projectionRevision('geo', Mat.Translate(obj.x, obj.y).rotate(obj.rotation),
+            obj.props, undefined, 'stripes')
+        const old = project(obj, previous)
+        const next = project(obj)
+        expect(old.renderRevision).toBe(previous)
+        expect(old.parts.flatMap(p => p.strokes.filter(s => s.argb === ink))).toHaveLength(6)
+        expect(next.parts.slice(0, old.parts.length)).toEqual(old.parts)
+        const added = next.parts.slice(old.parts.length).flatMap(p => p.strokes)
+        expect(added).toHaveLength(6)
+        expect(next.renderRevision).not.toBe(previous)
+        expect(added.every(s => s.argb === ink)).toBe(true)
+    }
+})
+
+test('each new edge pass stays inside one unpainted SDK capsule on every geometry', () => {
+    const authorUuid = 'c8050a7c-9999-4999-a999-000000000145'
+    for (const geo of GeoShapeGeoStyle.values) {
+        const obj = shape(geo, 42.3, 1.5, 65.1)
+        const placement = Mat.Translate(obj.x, obj.y).rotate(obj.rotation)
+        const inverse = Mat.Inverse(placement)
+        const previous = projectionRevision('geo', placement, obj.props, undefined, 'stripes')
+        const old = project(obj, previous)
+        const next = project(obj)
+        expect(old.renderRevision).toBe(previous)
+        expect(next.parts.slice(0, old.parts.length)).toEqual(old.parts)
+        const oldInk = old.parts.flatMap(p => p.strokes.filter(s => s.argb === ink))
+        const added = next.parts.slice(old.parts.length).flatMap(p => p.strokes)
+        expect(added.length).toBeGreaterThan(0)
+        const doc = RmDocument.empty(authorUuid)
+        for (const s of [...oldInk, ...added]) {
+            expect(s.argb).toBe(ink)
+            doc.appendLine(projectedLine(s), { authorUuid })
+        }
+        const page = RmDocument.parse(doc.serialize(), { strictFraming: true })
+        const lines = [...page.tree().walk()].flatMap(([, line]) => line.kind === 'line' ? [line] : [])
+        expect(lines).toHaveLength(oldInk.length + added.length)
+        const covered = new Set<string>()
+        for (const [i, line] of lines.entries()) {
+            const radius = line.points[0]!.width * RM_SCALE / 8
+            const local = line.points.map(p => Mat.applyToPoint(inverse, { x: p.x * RM_SCALE, y: p.y * RM_SCALE }))
+            const { x, y } = local[0]!
+            // A 12 × 12 tile has three disjoint four-unit diagonal cells.
+            const cell = [Math.floor(x / 4), Math.floor(y / 4)].join(',')
+            if (i < oldInk.length) {
+                covered.add(cell)
+                continue
+            }
+            expect(covered.has(cell)).toBe(false)
+            expect(insideHatch(local, radius, 1.5)).toBe(true)
+            expect(local.length).toBeLessThanOrEqual(26)
+            for (let j = 1; j < local.length; j += 2) expect(local[j]).not.toEqual(local[j - 1])
+        }
+    }
+})
+
+test('optional edge dashes cannot displace a complete ordinary fill at the part limit', () => {
+    // 148 by 148, 148 by 147 and 147 by 147 full dashes. The
+    // additional 148 tips need two batches, but only one is free.
+    const parts = project(shape('rectangle', 1181.5, 1, 1179.5, 0)).parts
+    const lines = parts.flatMap(p => p.strokes)
+    expect(parts).toHaveLength(511)
+    expect(lines).toHaveLength(65_270)
+    expect(lines.filter(s => s.argb === ink && s.points.length === 2 && s.points[0]!.width === 8))
+        .toHaveLength(65_269)
+    expect(() => project(shape('rectangle', 1192, 1, 1192, 0))).toThrow('too many native strokes')
+}, 30_000)
+
+test('native page preflight admits the exact prior pattern if only extra tips exceed capacity', () => {
+    const authorUuid = 'c8050a7c-9999-4999-a999-000000000145'
+    const op = (obj: ReturnType<typeof shape>) => {
+        const { id, type, x, y, rotation, props } = obj
+        const { parts, renderRevision } = project(obj)
+        return { type: 'upsert-shape', parts, shape: { kind: type, shapeId: id, props, x, y, rotation,
+            version: { actor: authorUuid, ts: 1 }, renderRevision } } as const
+    }
+    const overlay = { shapes: [] }
+    const doc = RmDocument.empty(authorUuid)
+    const large = { ...shape('rectangle', 833, 1, 840, 0), x: -415, y: 22 }
+    const original = op(large)
+    expect(() => checkProjectionCapacity(doc, overlay, [original])).toThrow(/native marks/)
+    const [fitted] = fitPatternCapacity(doc, overlay, [original])
+    expect(fitted!.parts.flatMap(p => p.strokes)).toHaveLength(32_761)
+    expect(original.parts.flatMap(p => p.strokes)).toHaveLength(32_866)
+    const key = projectionRevision('geo', Mat.Translate(large.x, large.y), large.props, undefined, 'stripes')
+    expect(fitted!.shape.renderRevision).toBe(key)
+    expect(fitted!.parts.map(p => hashStrokes(p.strokes))).toEqual(project(large, key).parts.map(p => hashStrokes(p.strokes)))
+    expect(() => checkProjectionCapacity(doc, overlay, [fitted!])).not.toThrow()
+    // A stored operation and a confirmed reattachment must remain exact.
+    expect(() => fitPatternCapacity(doc, overlay, [structuredClone(original)])).toThrow(/native marks/)
+    const approved = { ...original, expectedDetached: { ...original.shape, state: 'detached' as const, rendered: [] } }
+    expect(() => fitPatternCapacity(doc, overlay, [approved])).toThrow(/native marks/)
+
+    const small = [0, 1].map(i => op({ ...shape('rectangle', 5.5, 1.5, 72), id: 'shape:small' + i }))
+    expect(fitPatternCapacity(doc, overlay, small)).toBe(small)
+    let inspected = 0
+    const invalid: LocalOp = { type: 'insert-image', assetUuid: authorUuid, filename: authorUuid + '.png',
+        get vertices() { inspected++; return [] } }
+    expect(() => fitPatternCapacity(doc, overlay, [invalid, ...small])).toThrow(/Invalid image placement/)
+    expect(inspected).toBe(1)
+    expect(() => fitPatternCapacity(doc, overlay, [original, ...small])).toThrow(/native marks/)
+    const order: LocalOp = { type: 'set-opacity', shapeId: small[0]!.shape.shapeId, opacity: 1, version: small[0]!.shape.version }
+    const history = RmDocument.empty(authorUuid)
+    createRootText(history)
+    const count = history.blocks.length + history.blocks.filter(b => b.type === 'treeNode').length * 3 +
+        history.rootTextBlock!.text.styles.size
+    const items = history.rootTextBlock!.textItems
+    const deleted = (i: number) => ({
+        itemId: crdtId(1, i + 100), leftId: i === 0 ? crdtId(0, 0) : crdtId(1, i + 99),
+        rightId: crdtId(0, 0), deletedLength: 1, value: null,
+    })
+    for (let i = 0; i < 131_072 - count - 14; i++) items.push(deleted(i))
+    const batch = [order, ...small]
+    expect(() => checkProjectionCapacity(history, overlay, batch)).toThrow(/history/)
+    const accepted = fitPatternCapacity(history, overlay, batch)
+    expect(accepted[0]).toBe(order)
+    expect(accepted.flatMap(s => s.type === 'upsert-shape' ? s.parts.flatMap(p => p.strokes) : [])).toHaveLength(14)
+    items.push(deleted(items.length))
+    expect(() => fitPatternCapacity(history, overlay, batch)).toThrow(/history/)
+}, 30_000)

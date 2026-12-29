@@ -5,14 +5,15 @@ import {
 import { fillColor, flatInk, paperColor } from './native-paint'
 
 const budget = 65536
-const tooLarge = () => RangeError('This fill needs too many native strokes. Reduce the shape size or choose a simpler fill.')
+class FillLimitError extends RangeError {}
+const tooLarge = () => new FillLimitError('This fill needs too many native strokes. Reduce the shape size or choose a simpler fill.')
 
 /** At normal zoom tldraw repeats an 8 × 8 tile with three short diagonal
  * capsules, cut out of paper to reveal the pattern color. In axes rotated
  * 45 degrees this is a staggered grid. Clip each dash before transforming
  * back so flipping, translating or rotating never slides the pattern. */
 function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzero' | 'evenodd',
-    reach = 0, outline = 0, connect = false): Generator<Xy[]> {
+    reach = 0, outline = 0, connect = false, primaryRadius = 0): Generator<Xy[]> {
     let top = Infinity, bottom = -Infinity, points = 0
     const rotated = contours.map(line => line.map(p => {
         const x = (p.x - p.y) * Math.SQRT1_2, y = (p.x + p.y) * Math.SQRT1_2
@@ -32,19 +33,25 @@ function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzer
     // A tiny arrowhead may expose only the tip of a capsule. Overlap
     // the finer passes there, skipping segments hidden under its outline.
     const steps = Math.min(6, Math.ceil(reach / (outline ? radius : 2 * radius)))
-    const scans = (last - first + 1) * (2 * steps + 1)
+    const scans = (last - first + 1) * (2 * steps + (primaryRadius ? 2 : 1))
     if (steps && (scans > budget || scans * points > 16_000_000)) return
     const spans = insetScanlines(rotated, Math.max(radius, outline / 2 - radius), rule)
+    // On an edge pass, replay the normal scan first for each tile row.
+    // Remember only that row and never double-paint an existing capsule.
+    const primary = primaryRadius ? insetScanlines(rotated, primaryRadius, rule) : undefined
+    const covered = new Set<number>()
     const unrotate = ({ x, y }: Xy) => ({ x: (x + y) * Math.SQRT1_2, y: (y - x) * Math.SQRT1_2 })
     // At most 13 stripes per clipped capsule. Hold only one tile row
     // and bound the buffer even for very wide, rotated shapes.
     const open = new Map<number, { k: number; path: Xy[] }>()
-    for (let i = first; i <= last; i++) for (let k = -steps; k <= steps; k++) {
-        const offset = steps ? k * reach / steps : 0
-        const half = pitch / 6 + Math.sqrt(Math.max(0, reach * reach - offset * offset))
+    for (let i = first; i <= last; i++) for (let k = -steps - (primary ? 1 : 0); k <= steps; k++) {
+        const replay = k < -steps ? primary : undefined
+        if (replay) covered.clear()
+        const offset = steps && !replay ? k * reach / steps : 0
+        const half = pitch / 6 + (replay ? 0 : Math.sqrt(Math.max(0, reach * reach - offset * offset)))
         const y = pitch * i / 3 + offset
         const phase = i % 2 ? 0 : pitch
-        for (const [lo, hi] of spans(y)) {
+        for (const [lo, hi] of (replay ?? spans)(y)) {
             const start = Math.ceil((lo - half - phase) / (2 * pitch))
             const end = Math.floor((hi + half - phase) / (2 * pitch))
             if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end - start > budget) throw tooLarge()
@@ -52,6 +59,11 @@ function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzer
                 const center = phase + 2 * j * pitch
                 const a = Math.max(lo, center - half), b = Math.min(hi, center + half)
                 if (b - a <= 0.01) continue
+                if (replay) {
+                    covered.add(j)
+                    continue
+                }
+                if (primary && covered.has(j)) continue
                 const left = { x: a, y }, right = { x: b, y }
                 if (!steps || !connect) {
                     yield [unrotate(left), unrotate(right)]
@@ -120,7 +132,7 @@ export function fillWidth(extent: number) {
 export function shapeFill(
     contours: Xy[][], fill: string, color: string, scale: number, toRm: (p: Xy) => Xy,
     rule: 'nonzero' | 'evenodd' = 'evenodd', layout?: 'x' | 'y' | 'legacy' | 'narrow' | { headWidth: number }, finePattern = false,
-    compact = { solids: true, hatches: true },
+    compact: { solids: boolean; hatches: boolean; edges?: (start: number) => void } = { solids: true, hatches: true },
 ): GlyphPart[] {
     if (fill === 'none' || !contours.length) return []
     const gridAxis = layout === 'x' || layout === 'y' ? layout : undefined
@@ -203,6 +215,23 @@ export function shapeFill(
         } else {
             const before = parts.length
             add(pattern(contours, scale, dash * RM_SCALE / 8, rule), dash, argb)
+            // A shape can fit a full nib but expose only the end of
+            // the next dash. Sweep just the missing capsules with a
+            // finer nib, still leaving a pen lift between them.
+            if (compact.edges && before && dash > 1) {
+                const fine = Math.max(1, Math.floor(dash / 4))
+                const radius = fine * unit / 2 + 0.01 * RM_SCALE
+                const start = parts.length
+                try {
+                    add(pattern(contours, scale, radius, rule, 1.25 * scale / 2 - radius, 0, true,
+                        dash * unit / 2), fine, argb, 'detail')
+                } catch (error) {
+                    if (!(error instanceof FillLimitError)) throw error
+                    // Optional detail must not displace a full primary pass.
+                    parts.length = start
+                }
+                if (parts.length > start) compact.edges(start)
+            }
             // A small head can straddle two tiles without containing a
             // single full-width dash. Sweep the clipped capsules only if
             // the ordinary pass left this entire head unpatterned.

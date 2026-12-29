@@ -1,6 +1,6 @@
 import { canvasOps, expandCanvas } from './canvas-ops'
 import { Schema as S } from 'effect'
-import { checkProjectionCapacity } from '../../../packages/sync-engine/src/projection-capacity'
+import { fitPatternCapacity, withoutPatternEdges } from '../../web/src/lib/tldraw/pattern-capacity'
 import { itemRefKey } from '../../../packages/sync-engine/src/types'
 import type { applyOps, ApplyResult } from '../../../packages/sync-engine/src/apply-ops'
 import { checkText } from '../../../packages/sync-engine/src/page-text'
@@ -29,13 +29,13 @@ type Edits = Parameters<Notebook['updateInk']>[2]
 
 export function edits(view: Scene, operations: typeof ops.Type, seed?: string): Edits {
     if (view.ambiguous) throw new InputError('Cannot edit ink on a page with duplicate author or item IDs.')
-    const result: Edits = []
+    let result: Edits = []
     const strokes = new Map(view.strokes.map(s => [s.id, s]))
     const touched = new Set<string>()
     const toggled = new Set<string>()
     const modified = new Set<string>()
     const budget = drawingBudget()
-    const projectionBudget = { points: 150000 }
+    const projectionBudget = { points: 150000, optional: 0 }
     const touchedShapes = new Set<string>()
     let added = false
     for (const op of expandCanvas<typeof operation.Type>(view, operations)) {
@@ -97,16 +97,21 @@ export function edits(view: Scene, operations: typeof ops.Type, seed?: string): 
                 })) })
             }
         }
+        // A later shape can exhaust the room for an earlier edge pass.
+        // Drop only optional parts before accepting another operation.
+        if (projectionBudget.optional > projectionBudget.points) {
+            result = withoutPatternEdges(result)
+            projectionBudget.optional = 0
+        }
     }
     for (const layer of toggled) {
         if (modified.has(layer)) throw new InputError('Change visibility separately from editing ink on the same layer.')
     }
-    try { checkProjectionCapacity(view.doc, view.overlay, result) }
+    try { return fitPatternCapacity(view.doc, view.overlay, result) }
     catch (error) {
         if (error instanceof RangeError) throw new InputError(error.message)
         throw error
     }
-    return result
 }
 
 // Resolve the actual CRDT references allocated by the writer. Never guess IDs

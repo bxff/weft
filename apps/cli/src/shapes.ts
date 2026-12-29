@@ -5,6 +5,7 @@ import {
     defaultGeoTypeDefinitions, getIndices, DrawShapeUtil, GeoShapeUtil, HighlightShapeUtil, isEqual, isShapeId,
     LineShapeUtil, NoteShapeUtil, T, TextShapeUtil, toRichText,
 } from 'tldraw'
+import { patternEdges } from '../../web/src/lib/tldraw/pattern-capacity'
 import { canonicalRichText, textFromNode } from '../../web/src/lib/tldraw/richtext-plain'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
 import { itemRefKey, type OverlayShape } from '../../../packages/sync-engine/src/types'
@@ -190,7 +191,7 @@ export function matchesProjection(shape: OverlayShape, lineAt: (key: string) => 
         })
 }
 
-export function shapeEdit(op: Edit, prior: OverlayShape | undefined, budget: { points: number }, seed?: string): ShapeOp {
+export function shapeEdit(op: Edit, prior: OverlayShape | undefined, budget: { points: number; optional: number }, seed?: string): ShapeOp {
     if (prior?.kind === 'group' || prior?.parentId) throw new InputError('Edit grouped objects in the browser.')
     // tldraw seeds clouds and sketch outlines from the ID. The CLI runs
     // preview and apply in separate processes, so bind creation to the save.
@@ -219,9 +220,14 @@ export function shapeEdit(op: Edit, prior: OverlayShape | undefined, budget: { p
         throw new InputError('Could not draw the complete shape using the bundled fonts. Try another font or use the browser.')
     }
     const { parts, renderRevision } = projection
-    for (const part of parts) for (const stroke of part.strokes) {
-        if (stroke.points.some(p => !validPosition(p.x) || !validPosition(p.y)))
-            throw new InputError('Projected shape lies outside the coordinate range.')
+    const edges = patternEdges(parts)
+    for (const [i, part] of parts.entries()) for (const stroke of part.strokes) {
+        const outside = stroke.points.some(p => !validPosition(p.x) || !validPosition(p.y))
+        if (edges && i >= edges.start && i < edges.end) {
+            budget.optional += outside ? Infinity : stroke.points.length
+            continue
+        }
+        if (outside) throw new InputError('Projected shape lies outside the coordinate range.')
         budget.points -= stroke.points.length
         if (budget.points < 0) throw new InputError('Too many projected samples. Split or simplify the shapes.')
     }

@@ -2,7 +2,7 @@ export { itemRefKey, type ItemRef, type OpVersion, type OverlayDocument, type Ov
 export { layerKey, RefResolver } from './refs'
 export { reviewShapes, type ShapeChoice } from './review'
 export { hasLayer, hasUnresolvedLayer, knownLineEncoding, layerIdToRef, type LayerRef, type LocalOp, type ImageMoveOp, type InkTransform, type NativeReplacement, type NativePlacement } from './apply-ops'
-export { EDITOR_SHAPE_LIMIT, checkProjectionCapacity } from './projection-capacity'
+export { EDITOR_SHAPE_LIMIT, ProjectionCapacityError, checkProjectionCapacity } from './projection-capacity'
 export { shapeOpacity } from './ops'
 export { pageText, requireTextLayout, PageTextError, TextHistory } from './page-text'
 export { OfflineSession, type PageJournal } from './offline-session'

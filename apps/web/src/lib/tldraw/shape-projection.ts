@@ -12,6 +12,7 @@ import type { ProjectionFontLoader, ProjectionFamily, ProjectionFontKey } from '
 import { textFromNode, canonicalRichText } from './richtext-plain'
 import { measureRichProjection, richProjection } from './richtext-projection'
 import { flatInk, highlightColor, inlineHighlight, paintLabel, strokeColor } from './native-paint'
+import { rememberPatternEdges } from './pattern-capacity'
 import { fillWidth, shapeFill } from './shape-fill'
 import { clipGeoLabel, maskConvex, maskLabel } from './label-mask'
 import { arrowRuns, geometryRuns, splitDashRun, type PathRun } from './vector-path'
@@ -51,7 +52,11 @@ export class ShapeInkProjector {
     project(shape: TLShape): GlyphPart[] | null | typeof RETRY_TEXT_PROJECTION {
         const revision = !this.source.editor && this.source.legacyProjection
         const { previous, hatches, solids } = projectionMode(revision)
-        const join = { solids: solids && mayJoinPasses(shape.type, shape.props), hatches }
+        let edgeStart: number | undefined
+        const join = {
+            solids: solids && mayJoinPasses(shape.type, shape.props), hatches,
+            ...(hatches && edgePattern(shape.type, shape.props) && { edges: (start: number) => { edgeStart = start } }),
+        }
         const legacy = previous === true || previous === 'v10' ? 'legacy' : undefined
         switch (shape.type) {
             case 'draw':
@@ -133,6 +138,7 @@ export class ShapeInkProjector {
                     : closed.flatMap(head => shapeFill([head.points], fill, color, scale, toRm, 'evenodd',
                         !previous && smallPatternHead(shape.type, shape.props) ? { headWidth: width } : legacy, false, join))
                         .map((part, i) => ({ ...part, partKey: 'fill:' + i }))
+                const edgeEnd = parts.length
                 const label = extractPlainText(shape.props as { richText?: unknown; text?: string })
                 const showLabel = needsLabel(shape, label)
                 if (shape.type === 'arrow' && (showLabel || hasLabelContent(shapeRichText(shape)))) {
@@ -148,6 +154,11 @@ export class ShapeInkProjector {
                     const labelParts = this.projectLabel(shape, label)
                     if (!labelParts) return RETRY_TEXT_PROJECTION
                     parts.push(...labelParts)
+                }
+                if (edgeStart !== undefined) {
+                    const revision = projectionRevision(shape.type, this.transform, shape.props,
+                        localLength ? 'group' : undefined, 'stripes')
+                    rememberPatternEdges(parts, { start: edgeStart, end: edgeEnd, priorRevision: revision })
                 }
                 // An invisible shape still owns its editable record and
                 // must retire any ink from its previous style.
@@ -384,6 +395,17 @@ function narrowPattern(type: TLShape['type'], props: object) {
     return fill === 'pattern' && Math.min(w, h + growY) < tldrawWidthToRmWidth(1.25 * scale) * RM_SCALE / 4
 }
 
+function edgePattern(type: TLShape['type'], props: object) {
+    if (type !== 'geo') return false
+    const { fill, dash, geo, w, h, growY, scale } = props as TLShape<'geo'>['props']
+    // A half-pixel dash leaves only a quarter-pixel tip. On dense
+    // patterns those extra strokes increase aliasing and history.
+    if (fill !== 'pattern' || dash !== 'none' || narrowPattern(type, props) ||
+        tldrawWidthToRmWidth(1.25 * scale) <= 2) return false
+    // A whole rectangular tile has three complete capsules.
+    return geo !== 'rectangle' || w % (8 * scale) !== 0 || (h + growY) % (8 * scale) !== 0
+}
+
 function smallPatternHead(type: TLShape['type'], saved: object) {
     if (type !== 'arrow') return false
     const { size, fill } = saved as TLShape<'arrow'>['props']
@@ -408,6 +430,7 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
     const mode = projectionMode(legacyProjection)
     legacyProjection = mode.previous
     const version = () => {
+        if (mode.hatches && edgePattern(type, saved)) return 23
         if (mode.hatches && (narrowPattern(type, saved) || smallPatternHead(type, saved))) return 22
         if (mode.solids && mayJoinPasses(type, saved)) return 21
         if (mode.letters && labeled) return 20
