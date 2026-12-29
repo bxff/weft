@@ -1616,6 +1616,12 @@ fn photo() -> Vec<u8> {
 #[cfg(unix)]
 #[test]
 fn photo_marker_requires_its_original_page_and_no_conflicting_image() -> std::io::Result<()> {
+    check_marker_owner("tombstone")?;
+    check_marker_owner("deleted")
+}
+
+#[cfg(unix)]
+fn check_marker_owner(suffix: &str) -> std::io::Result<()> {
     use crate::{log::Batch, Journal, Vault};
     use sha2::{Digest, Sha256};
     const DOC: &str = "11111111-1111-4111-8111-111111111111";
@@ -1623,7 +1629,7 @@ fn photo_marker_requires_its_original_page_and_no_conflicting_image() -> std::io
     const NAME: &str = "de000000-0000-4000-a000-000000000001.png";
     let ink = format!("{PAGE}/ink");
     let content = format!(r#"{{"fileType":"notebook","pages":["{PAGE}"]}}"#);
-    let path = format!("{DOC}/{PAGE}/{NAME}.tombstone");
+    let path = format!("{DOC}/{PAGE}/{NAME}.{suffix}");
     let key = format!("native/{}", Vault::id(path.as_bytes()));
     let envelope = |payload: &[u8]| {
         let mut value = vec![1];
@@ -1737,6 +1743,12 @@ fn photo_marker_requires_its_original_page_and_no_conflicting_image() -> std::io
 #[cfg(unix)]
 #[test]
 fn photo_marker_preserves_a_previously_observed_unreferenced_png() -> std::io::Result<()> {
+    check_retained_png("tombstone")?;
+    check_retained_png("deleted")
+}
+
+#[cfg(unix)]
+fn check_retained_png(suffix: &str) -> std::io::Result<()> {
     use crate::{
         log::{Batch, Log, WriteContext},
         Journal, Provenance, Vault,
@@ -1746,7 +1758,7 @@ fn photo_marker_preserves_a_previously_observed_unreferenced_png() -> std::io::R
     let owner = "22222222-2222-4222-8222-222222222222";
     let ink = format!("{owner}/ink");
     let photo_key = format!("{owner}/de000000-0000-4000-a000-000000000001.png");
-    let path = format!("{doc}/{photo_key}.tombstone");
+    let path = format!("{doc}/{photo_key}.{suffix}");
     let key = format!("native/{}", Vault::id(path.as_bytes()));
     let mut marker = vec![1];
     marker.extend((path.len() as u32).to_le_bytes());

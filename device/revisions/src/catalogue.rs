@@ -193,18 +193,23 @@ pub(crate) fn photo_marker<'a>(
     doc: &str,
 ) -> Option<(&'a str, &'a str)> {
     use sha2::{Digest, Sha256};
-    const LEN: usize = 3 * 36 + 2 + ".png.tombstone".len();
+    // Both spellings occur in signed tablet histories. Neither authorizes
+    // removing an image or ignoring a marker with a payload.
+    const BASE: usize = 3 * 36 + 2 + ".png".len();
     let (header, path) = bytes.split_first_chunk::<37>()?;
     if header[0] != 1
-        || path.len() != LEN
-        || header[1..5] != (LEN as u32).to_le_bytes()
+        || path.len() > BASE + ".tombstone".len()
+        || header[1..5] != (path.len() as u32).to_le_bytes()
         || header[5..] != Sha256::digest([])[..]
         || key.strip_prefix("native/")? != crate::Vault::id(path)
     {
         return None;
     }
     let (owner, tail) = std::str::from_utf8(path).ok()?.split_once('/')?;
-    let (page, name) = tail.strip_suffix(".tombstone")?.split_once('/')?;
+    let (page, name) = tail
+        .strip_suffix(".tombstone")
+        .or_else(|| tail.strip_suffix(".deleted"))?
+        .split_once('/')?;
     (owner == doc && uuid(owner) && uuid(page) && uuid(name.strip_suffix(".png")?))
         .then_some((page, name))
 }
@@ -2963,11 +2968,18 @@ fn tied_additions_preserve_order_for_three_writers() {
 
 #[test]
 fn photo_marker_requires_the_exact_native_envelope() {
+    for suffix in ["tombstone", "deleted"] {
+        check_photo_envelope(suffix);
+    }
+}
+
+#[cfg(test)]
+fn check_photo_envelope(suffix: &str) {
     use sha2::{Digest, Sha256};
     let doc = "11111111-1111-4111-8111-111111111111";
     let page = "22222222-2222-4222-8222-222222222222";
     let name = "33333333-3333-4333-8333-333333333333.png";
-    let path = format!("{doc}/{page}/{name}.tombstone");
+    let path = format!("{doc}/{page}/{name}.{suffix}");
     let make = |path: &str| {
         let mut value = vec![1];
         value.extend((path.len() as u32).to_le_bytes());
@@ -2991,7 +3003,10 @@ fn photo_marker_requires_the_exact_native_envelope() {
         path.replace("2", "g"),
         path.replace("3", "_"),
         path.replace(".png", ".jpg"),
-        path.replace(".tombstone", ".Tombstone"),
+        path.replace(suffix, &suffix.to_uppercase()),
+        path.replace(suffix, "deleted.bak"),
+        path.replace(suffix, "removed"),
+        path.replace(suffix, "tombstone.deleted"),
         path.replace('/', "/../"),
     ] {
         let (key, value) = make(&path);
