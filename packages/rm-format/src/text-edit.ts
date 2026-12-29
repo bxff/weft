@@ -6,7 +6,7 @@ import type { Text } from './scene-items.js'
 import { expandItem, expandRootTextSequence, isSurrogateTail, paragraphStyleWriteExtra, rootTextFormatState, rootTextView } from './text-doc.js'
 import { checkTextBoundary, checkTextPiece, RootTextIdentityConflict, RootTextWireConflict, sliceStoredText } from './root-text.js'
 import type { RmDocument } from './document.js'
-import { BlockType, storedTextSequence, textActors, usesStoredTextOrder, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
+import { BlockType, chronologicalTextRow, storedTextSequence, textActors, usesStoredTextOrder, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
 
 export { RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict } from './root-text.js'
 
@@ -22,7 +22,7 @@ const ZERO = crdtId(0, 0)
 function reindex(block: RootTextBlock, authors = block.text.items.authors): void {
     block.text.items = block.storedTextOrder
         ? storedTextSequence(block.textItems, authors)
-        : expandRootTextSequence(block.textItems, charsIn, authors)
+        : expandRootTextSequence(block.textItems, replayChars, authors)
 }
 
 function isOpaqueRootText(block: RmDocument['blocks'][number]): block is RawBlock {
@@ -88,7 +88,7 @@ function saveColumn(doc: RmDocument, column: RootTextBlock): void {
 /** Expanded (per-char) ids in document order, tombstones included. */
 function expandedIds(block: RootTextBlock, authors = block.text.items.authors): CrdtId[] {
     if (block.storedTextOrder) return block.textItems.flatMap(item => charsIn(item).map(c => c.itemId))
-    return expandRootTextSequence(block.textItems, charsIn, authors).orderedIds()
+    return expandRootTextSequence(block.textItems, replayChars, authors).orderedIds()
 }
 
 /**
@@ -193,11 +193,16 @@ function insertTextItem(
     value: string | number,
     authorUuid: string,
 ): CrdtId {
-    const block = doc.rootTextBlock
-    if (!block) throw new Error('no root text (createRootText first)')
+    const original = doc.rootTextBlock
+    if (!original) throw new Error('no root text (createRootText first)')
     doc.assertWritable()
     const before = doc.authorTable()
-    checkTextIds(block, before)
+    checkTextIds(original, before)
+    // A snapshot would reveal rows the chronological reader ignores.
+    // Stage the author and draft on these pages until the order is safe.
+    const stage = !original.storedTextOrder && original.textItems.some(row => !chronologicalTextRow(row))
+    const draft = stage ? doc.forkForInkEdits() : doc
+    const block = stage ? { ...original, text: { ...original.text }, textItems: [...original.textItems] } : original
     if (afterId) afterId = insertionAnchor(block, afterId)
     const ids = expandedIds(block, before)
     const at = afterId ? ids.findIndex(id => crdtIdEquals(id, afterId)) + 1 : 0
@@ -206,8 +211,8 @@ function insertTextItem(
     // Reserve every clock before creating any rows. Leave a spare clock
     // between pieces so a subsequent native save cannot join them again.
     const count = typeof value === 'string' ? value.length : 1
-    const first = doc.nextId(authorUuid, count + gap! + spans.length - 1)
-    const authors = doc.authorTable()
+    const first = draft.nextId(authorUuid, count + gap! + spans.length - 1)
+    const authors = draft.authorTable()
     const inserted: TextItem[] = []
     let leftId = ids[at - 1] ?? ZERO
     const rightId = ids[at] ?? ZERO
@@ -225,9 +230,14 @@ function insertTextItem(
     reindex(block, authors)
     // A trailing format code can also attach to the last physical run.
     if (!block.storedTextOrder && (at < ids.length || typeof value === 'number')) {
-        preserveOrder(doc, block, ids.slice(0, at).concat(inserted.flatMap(charsIn).map(c => c.itemId), ids.slice(at)))
+        preserveOrder(draft, block, ids.slice(0, at).concat(inserted.flatMap(charsIn).map(c => c.itemId), ids.slice(at)))
     }
-    saveColumn(doc, block)
+    if (stage) {
+        doc.resolveAuthor(authorUuid)
+        original.textItems = block.textItems
+        original.text.items = block.text.items
+    }
+    saveColumn(doc, original)
     return inserted[0]!.itemId
 }
 
@@ -273,11 +283,15 @@ export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
     deleteTextFromBlock(edit, ids)
     if (!block.storedTextOrder && block.textItems.length > 1) {
         const authors = doc.authorTable()
-        const prior = expandRootTextSequence(block.textItems, charsIn, authors)
+        const prior = expandRootTextSequence(block.textItems, replayChars, authors)
         const order = prior.orderedIds()
         const roots = (items: TextItem[]) => items.filter(item => isEndMarker(item.leftId) && isEndMarker(item.rightId)).length
         const prefix = block.textItems.length < edit.textItems.length && roots(block.textItems) < roots(edit.textItems)
-        if (preserveOrder(doc, edit, order, prefix || usesStoredTextOrder(edit.textItems, authors))) {
+        const ignored = block.textItems.some(row => !chronologicalTextRow(row))
+        const snapshot = usesStoredTextOrder(edit.textItems, authors)
+        if (ignored && snapshot) throw new RootTextOrderConflict('Reordering this text would reveal ignored rows on the tablet')
+        // Ignore movement of deleted IDs if the remaining visible characters keep their IDs and style.
+        if (ignored || preserveOrder(doc, edit, order, prefix || snapshot)) {
             if (!edit.storedTextOrder) retireDisplacedEmptyRanges(edit, order)
             // A requested formatting change can legitimately affect survivors.
             for (const id of ids) {
@@ -321,6 +335,9 @@ function preserveOrder(doc: RmDocument, block: RootTextBlock, order: CrdtId[], s
     if (!snapshot) {
         const actual = block.text.items.orderedIds()
         if (actual.length === order.length && order.every((id, i) => crdtIdEquals(id, actual[i]!))) return false
+    }
+    if (block.textItems.some(row => !chronologicalTextRow(row))) {
+        throw new RootTextOrderConflict('Reordering this text would reveal ignored rows on the tablet')
     }
     saveTextInDisplayOrder(block, order)
     if (usesStoredTextOrder(block.textItems, doc.authorTable())) block.storedTextOrder = true
@@ -496,6 +513,10 @@ function saveTextInDisplayOrder(block: RootTextBlock, order: CrdtId[]): void {
 }
 
 type TextCharacter = CrdtSequenceItem<string | number>
+
+function replayChars(item: TextItem): TextCharacter[] {
+    return chronologicalTextRow(item) ? charsIn(item) : []
+}
 
 function charsIn(item: TextItem): TextCharacter[] {
     return item.deletedLength === 0 && item.value === null ? [] : [...expandItem(item as TextCharacter)]

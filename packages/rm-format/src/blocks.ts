@@ -276,6 +276,15 @@ export function usesStoredTextOrder(items: readonly TextItem[], authors: Readonl
     return !!transfer(table, ids, api => api.stored_text_order()).numbers[0]
 }
 
+// On chronological replay both origins must predate a text run or
+// deletion. Check before expansion adds internal links. Format markers
+// have their own range check. Snapshots use all rows in stored order.
+export function chronologicalTextRow(row: TextItem): boolean {
+    if (typeof row.value === 'number' && !row.deletedLength) return true
+    const clock = row.itemId.part2
+    return row.leftId.part2 < clock && row.rightId.part2 < clock
+}
+
 /** Construct the display sequence without rewriting saved origins or payloads. */
 export function storedTextSequence(items: readonly TextItem[], authors?: ReadonlyMap<number, string>): CrdtSequence<string | number> {
     let tail = END_MARKER
@@ -499,7 +508,7 @@ class View {
             widthData.extraData = this.bytes()
         }
         const width = widthData ? effectiveRootTextWidth(legacy, widthData.register?.value) : legacy
-        const items = new CrdtSequence<string | number>(textItems.map(t => ({
+        const items = new CrdtSequence<string | number>(textItems.filter(chronologicalTextRow).map(t => ({
             itemId: t.itemId, leftId: t.leftId, rightId: t.rightId,
             deletedLength: t.deletedLength, value: t.value ?? '',
         })))

@@ -93,6 +93,76 @@ test('chronological independent runs compare the mapped native UUID bytes', () =
     expect(textOf(roundtrip(copy))).toBe('CDB')
 })
 
+// These v6 rows reproduce three sets of Paper Pro 3.29 export controls.
+test('chronological text omits a run with a future origin but preserves its bytes and clocks', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const zero = crdtId(0, 0), a = crdtId(1, 100), b = crdtId(1, 101)
+    doc.rootTextBlock!.textItems.push(
+        { itemId: a, leftId: zero, rightId: b, deletedLength: 0, value: 'A' },
+        { itemId: b, leftId: a, rightId: crdtId(1, 300), deletedLength: 0, value: 'BC' },
+        { itemId: crdtId(1, 103), leftId: crdtId(1, 102), rightId: zero, deletedLength: 0, value: 'D' },
+    )
+    const bytes = doc.serialize()
+    const copy = RmDocument.parse(bytes)
+    expect(textOf(copy)).toBe('D')
+    expect(copy.serialize()).toEqual(bytes)
+    expect(rootTextCharPositions(copy.tree().rootText!).map(p => p.id)).toEqual([crdtId(1, 103)])
+    const id = insertText(copy, null, 'X', { authorUuid: TABLET })
+    expect(id.part2).toBeGreaterThan(300)
+    expect(textOf(copy)).toBe('XD')
+    expect(textOf(roundtrip(copy))).toBe('XD')
+    deleteText(copy, [id])
+    expect(textOf(roundtrip(copy))).toBe('D')
+    expect(copy.rootTextBlock!.textItems.slice(0, 3)).toEqual(doc.rootTextBlock!.textItems)
+
+    // An inversion identifies a stored snapshot, where physical order wins.
+    doc.rootTextBlock!.textItems.unshift({
+        itemId: crdtId(1, 400), leftId: zero, rightId: zero, deletedLength: 0, value: 'S',
+    })
+    expect(textOf(roundtrip(doc))).toBe('SABCD')
+})
+
+test('a same-clock predecessor from another author cannot supply a chronological character', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const zero = crdtId(0, 0), a = crdtId(1, 100), b = crdtId(1, 101)
+    const writer = doc.resolveAuthor(TABLET)
+    const foreign = doc.resolveAuthor('ffffffff-ffff-4fff-8fff-ffffffffffff')
+    doc.rootTextBlock!.textItems.push(
+        { itemId: a, leftId: zero, rightId: zero, value: 'A', deletedLength: 0 },
+        { itemId: crdtId(foreign, 100), leftId: a, rightId: zero, value: 'E', deletedLength: 0 },
+        { itemId: b, leftId: a, rightId: zero, value: 'B', deletedLength: 0 },
+        { itemId: crdtId(1, 102), leftId: b, rightId: zero, value: 'C', deletedLength: 0 },
+        { itemId: crdtId(writer, 302), leftId: a, rightId: crdtId(1, 234), value: 'X', deletedLength: 0 },
+    )
+    const bytes = doc.serialize()
+    const copy = RmDocument.parse(bytes)
+    expect(textOf(copy)).toBe('ABCX')
+    expect(() => deleteText(copy, [a])).toThrow(/would move or restyle/)
+    expect(copy.serialize()).toEqual(bytes)
+})
+
+test('a deleted row pointing forward cannot move the opening style past the suffix', () => {
+    const zero = crdtId(0, 0), a = crdtId(1, 100), b = crdtId(1, 101)
+    for (const code of [1, 3]) for (const reverse of [false, true]) {
+        const doc = RmDocument.empty(reverse ? TABLET : WEB)
+        createRootText(doc)
+        const writer = doc.resolveAuthor(reverse ? WEB : TABLET)
+        doc.rootTextBlock!.textItems.push(
+            { itemId: a, leftId: zero, rightId: b, deletedLength: 1, value: null },
+            { itemId: b, leftId: a, rightId: zero, deletedLength: 0, value: 'BC' },
+            { itemId: crdtId(writer, 300), leftId: a, rightId: crdtId(1, 109), deletedLength: 0, value: code },
+            { itemId: crdtId(writer, 301), leftId: b, rightId: zero, deletedLength: 0, value: code + 1 },
+        )
+        const copy = roundtrip(doc)
+        expect(linearizeRootText(copy.tree().rootText!)[0]!.spans).toEqual([
+            { text: 'BC', bold: !reverse && code === 1, italic: !reverse && code === 3 },
+        ])
+        expect(copy.serialize()).toEqual(doc.serialize())
+    }
+})
+
 test('snapshot detection uses all clock bits and reads missing authors as the system UUID', () => {
     const { doc } = independentRuns()
     const [a, b] = doc.rootTextBlock!.textItems
