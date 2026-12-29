@@ -182,7 +182,7 @@ fn strokes(bytes: &[u8]) -> Vec<&[u8]> {
 async fn paired_imports_during_pdf_upgrade() -> io::Result<()> {
     // Insert a note between printed pages with a delayed desktop v1 list.
     let seed = PDF_START + 16 * (3 * 5 + 1) + 8;
-    for neighbor in 0..=3 {
+    for neighbor in 0..=5 {
         assert_eq!(
             scenario(seed + PERIOD * neighbor, true).await?,
             [0, -1, 2, 1]
@@ -193,7 +193,7 @@ async fn paired_imports_during_pdf_upgrade() -> io::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confirmed_neighbors_never_starve_other_books() {
-    for neighbor in 1..=3 {
+    for neighbor in 1..=5 {
         for flags in [0, 4, 8, 12, PDF_START + 9, PDF_START + 16 * 159 + 15] {
             replay(PERIOD * neighbor + flags).await;
         }

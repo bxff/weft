@@ -46,6 +46,23 @@ The optional `--record-reader /path/to/adapter` is independent of `--compare`. S
 
 There are ten requests per seed. The first five save the original, the checkpoint projection, both orders of the concurrent pens and Weft’s joined page. The next two resave the original and the merged page. Weft then imports the three observations and sends the results back for a final comparison. The adapter and firmware are not bundled. Only runs with that adapter advance `referenceHistories`. Ordinary generation advances `recordHistories`. CI also checks a small [archive of native results](../fixtures/format-columns.jsonl.gz) without contacting a tablet.
 
+### A formatting mark with four possible boundaries
+
+The original generator could change either neighbour of the closing mark. It always placed the opening mark in a valid gap and left one side of the closer empty. Running more seeds could never put a later letter on the left of the opening mark.
+
+In [this captured synthetic page](../fixtures/format-origin-forward.rm), a single insertion writes `ABC` at positions 100–102. A bold opener at 300 points left to 410 and right to 101. The closer at 301 sits between 101 and 102. Position 410 is a real `D` appended after `C`. Following every arrow gives a loop. The tablet reads the opener before 410 exists and shows four plain letters. Checking only whether 410 is present in the finished file gives the wrong answer.
+
+The reader keeps the original column. For the interior case it has to identify the other end of the same formatting range, resolve the remaining neighbours inside the literal and prove that the visible order accounts for every other character, deletion and command. A paragraph, ink anchor or later edit that relies on the disputed mark prevents this recovery. A sparse patch cannot supply the evidence of a complete column.
+
+Run the second family from any decimal seed. Each case signs the original page, adds ink on two branches, exchanges the saves in both directions and resumes checkpoints. The comparison includes the raw text records.
+
+```sh
+WEFT_HISTORY_SEED=0 WEFT_HISTORY_CASES=256 cargo test --locked --manifest-path device/Cargo.toml \
+  -p weft-revisions --lib format_boundary_histories
+```
+
+Each block of 64 seeds varies the side of the opener or closer, writer, style and destination. Destinations include missing positions, visible letters, erased letters and equal counters on different writers. The surrounding text, photographs, anchored ink and layout vary across blocks. The existing external reader keeps its original seed mapping.
+
 ## Print one history
 
 From the repository root, print the same tree as the fuzzing article.
@@ -105,6 +122,8 @@ Seeds 0 through 1,279 cover notebooks with both marker states, two backup names,
 - Deliver no sibling, leave an old `.content.remote` during the unconfirmed scan, deliver it after restart before installation, deliver it after installation, or deliver it on both sides of installation. Starting at seed 1280, advance by 16 to step through those five timings with the same remaining choices.
 
 The ordinary daemon suite runs 16 notebook restarts and 40 PDF restarts. It checks that all eight layouts met all five timings, both file replacement methods and both pen schedules. It also checks coverage of the backup, marker, directory order, writer and stroke choices. Replay a failure with its printed seed. Seed 1344 receives the old page list both before and after installation.
+
+Each successive block of 3,840 schedules also changes the neighbouring book. The six cases are no neighbour, a missing image, an unknown extension, a one-sided format command, a two-sided command pointing to a later letter, and mismatched styles. For example, seeds 15,360 and 19,200 use the same ordinary notebook. The first neighbour must appear byte for byte. The second must leave no partial installation. The ordinary notebook must complete in both cases.
 
 For a delayed Mac list, use seed 1696, 1712 or 1728. The first tablet note is already installed. The original version 1 list arrives while a second note waits for confirmation, after restart before installation, or after installation, respectively. Seed 1792 delivers the intermediate version 2 list before the second install.
 

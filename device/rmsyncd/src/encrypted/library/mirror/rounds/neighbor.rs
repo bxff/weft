@@ -9,14 +9,18 @@ pub(super) enum Neighbor {
     Photo,
     Extension,
     Text,
+    FutureOrigin,
+    MismatchedPair,
 }
 
 impl Neighbor {
     pub(super) fn for_seed(seed: u64) -> Option<Self> {
-        match (seed / PERIOD) % 4 {
+        match (seed / PERIOD) % 6 {
             1 => Some(Self::Photo),
             2 => Some(Self::Extension),
             3 => Some(Self::Text),
+            4 => Some(Self::FutureOrigin),
+            5 => Some(Self::MismatchedPair),
             _ => None,
         }
     }
@@ -29,6 +33,18 @@ impl Neighbor {
                 bytes.extend([2, 0, 0, 0, 0, 1, 2, 217, 2, 3]);
                 bytes
             }
+            Self::MismatchedPair => {
+                let mut bytes = Self::Text.page();
+                // Close an italic range with no matching opener.
+                assert_eq!((bytes[0x170], bytes[0x191]), (1, 2));
+                bytes[0x191] = 4;
+                bytes
+            }
+            Self::FutureOrigin => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/format-origin-forward.rm"
+            ))
+            .to_vec(),
             Self::Text => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../fixtures/format-origin.rm"
@@ -108,7 +124,7 @@ impl Neighbor {
         let book = dir.opened[ID].as_ref().unwrap();
         let log = book.journal.lock().unwrap();
         let writer = relay::Relay::book_writer(&dir.relay.writer, &book.key.library, true);
-        let held = self != Self::Text && !restored;
+        let held = !matches!(self, Self::Text | Self::FutureOrigin) && !restored;
         assert_eq!(
             registry.lock().unwrap()[ID].1.held.load(Ordering::Acquire),
             held

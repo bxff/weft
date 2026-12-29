@@ -116,7 +116,7 @@ fn a_checkpoint_cannot_invent_a_formatting_witness() {
     for (index, value) in [
         (1, 0),                // no real writer
         (1, 1),                // no adjacent deletion in this column
-        (5, 2),                // a future reference to the same writer
+        (5, 2),                // a direct reference to itself
         (6, 0xac),             // an earlier clock
         (6, 0xae),             // a clock beyond the authenticated high-water mark
         (marker.len() - 4, 1), // an opening command
