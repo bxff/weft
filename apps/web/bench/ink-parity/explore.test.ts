@@ -254,6 +254,13 @@ test("replay checks the saved scene and rejects empty input or budgets", async (
     expect(run("--replay", file)).toMatchObject({ code: 0, out: "Replay matched" });
     await Bun.write(file, JSON.stringify({ ...scene, pan: { x: -0.125, y: 0.75 } }));
     expect(run("--replay", file).err).toContain("Expected a camera");
+    const sample = (x: number, y: number) => ({ x, y, width: 40, speed: 0, direction: 0, pressure: 128 });
+    const line = { ...scene.strokes[0]!.line, tool: Pen.FINELINER_2, color: PenColor.BLACK, thicknessScale: 2,
+      startingLength: 0, points: [sample(10, 50), sample(70, 50)] };
+    const erase = { ...line, tool: Pen.ERASER, points: [sample(30, 50), sample(30, 60)] };
+    const camera = { width: 128, height: 128, x: 0, y: 0, scale: 1 };
+    await Bun.write(file, JSON.stringify({ camera, strokes: [{ line }, { line: erase }] }));
+    expect(run("--replay", file)).toMatchObject({ code: 0, out: "Replay matched" });
     const unsupported = structuredClone(scene);
     unsupported.strokes[0]!.line.tool = Pen.ERASER_AREA;
     await Bun.write(file, JSON.stringify(unsupported));

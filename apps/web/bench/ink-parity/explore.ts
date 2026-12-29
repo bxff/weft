@@ -50,7 +50,11 @@ function readCase(scene: Scene & Origin & { gpu?: boolean }) {
     !Array.isArray(strokes) ||
     !strokes.length ||
     strokes.some(
-      ({ line, argb }) =>
+      ({ line, argb, layer, layerBounds }) =>
+        (layer !== undefined && typeof layer !== "string" && !Number.isSafeInteger(layer)) ||
+        (layerBounds !== undefined && (!layerBounds ||
+          ![layerBounds.left, layerBounds.top, layerBounds.right, layerBounds.bottom].every(Number.isFinite) ||
+          layerBounds.left > layerBounds.right || layerBounds.top > layerBounds.bottom)) ||
         !line ||
         line.kind !== "line" ||
         !Number.isFinite(line.thicknessScale) ||
@@ -100,7 +104,8 @@ if (values.replay === undefined) instrument(textMode);
 const { Pen } = await import("@weft/rm-format");
 const { canRetainStroke } = await import("../../src/lib/tldraw/retained-pens");
 const { explorer, shrink } = await import("./scenes");
-const { paperProTileSize, rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProStroke } = await import("@weft/rm-ink/paper-pro");
+const { snapshotEntries } = await import("../../../../packages/rm-ink/src/paper-pro/eraser-stroke");
+const { beginPaperProLayer, paperProTileSize, rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProStroke } = await import("@weft/rm-ink/paper-pro");
 const { paintReturnedInk, returnSurface } = await import("../../src/lib/tldraw/return-ink");
 if (replay?.strokes.some(({ line, argb }) => !supportsPaperProStroke(line, argb)))
   throw Error("Unsupported replay stroke");
@@ -212,9 +217,13 @@ function check({ strokes, camera, pan }: Scene, frame?: TextFrame) {
     // Cover previews read a new opaque RGBA buffer between native batches.
     // With no intervening paint, every split must preserve the ordered result.
     const state = {};
+    // A later one-stroke batch cannot infer the background before a bare
+    // eraser's group. Announce each entry while the full order is available.
+    const entries = snapshotEntries(strokes);
     let frame = new Uint8ClampedArray(expected.length).fill(255);
     for (const [index, stroke] of strokes.entries()) {
       if (index) frame = frame.slice();
+      if (entries?.has(index)) beginPaperProLayer(stroke.layer, frame, state, camera, stroke.layerBounds);
       const passes = progressivePaperProInk([stroke], camera, frame, state);
       while (!passes.next().done) {}
     }
