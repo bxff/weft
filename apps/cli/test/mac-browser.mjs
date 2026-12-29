@@ -130,11 +130,16 @@ async function visit(browser, readOnly, run, expected = []) {
         context.on('response', response => {
             if (response.status() >= 400) failures.push([response.status(), new URL(response.url()).pathname])
         })
+        const loaded = new Set()
+        context.on('requestfinished', request => {
+            if (request.method() === 'GET' && request.url().startsWith(web + '/')) loaded.add(request.url())
+        })
         context.on('requestfailed', request => {
             const target = new URL(request.url())
-            // Reloading the embedded document deliberately detaches that
-            // exact frame, cancelling its new navigation, script and stylesheet loads.
-            if (cancelledByReload.has(request) && /abort|cancel/i.test(request.failure()?.errorText ?? '')) return
+            // The parent detaches the reloaded frame while it fetches the
+            // same files again. A first load must always succeed.
+            if (cancelledByReload.has(request) && loaded.has(request.url()) &&
+                /abort|cancel/i.test(request.failure()?.errorText ?? '')) return
             failures.push(['failed', target.pathname, ...(target.origin === web ? [request.failure()?.errorText] : [])])
         })
         context.setDefaultTimeout(15_000)
@@ -223,7 +228,8 @@ async function reloadEditor(page) {
     // process swap Chromium can report a new Frame for the same element.
     function track(request) {
         const url = new URL(request.url())
-        if (url.origin === web && (url.pathname === '/mac-editor' || ['script', 'stylesheet'].includes(request.resourceType())))
+        if (url.origin !== web || url.protocol !== 'http:' || request.method() !== 'GET') return
+        if (url.pathname === '/mac-editor' || ['script', 'stylesheet', 'font', 'image'].includes(request.resourceType()))
             cancelledByReload.add(request)
     }
     page.on('request', track)
@@ -232,6 +238,7 @@ async function reloadEditor(page) {
             element.src = element.src
         })
         await expect(page.getByText('Editor disconnected.', { exact: false })).toBeVisible({ timeout: 4_000 })
+        await expect(page.locator('iframe[title="Weft page editor"]')).toHaveCount(0)
     } finally {
         page.off('request', track)
     }
@@ -271,6 +278,7 @@ async function edit(page) {
     await expect(picker(page)).toHaveValue(note)
     await expect(picker(page).locator('option')).toHaveText(['1 of 3', '2 of 3', '3 of 3'])
     await expect(editor(page).getByTestId('pdf-underlay')).toHaveCount(0)
+    await checkPatternFills(page)
     await editor(page).getByTestId('tools.draw').click()
     await stroke(page)
     await editor(page).getByTestId('tools.text').click()
@@ -292,6 +300,7 @@ async function edit(page) {
     await button(page, 'Refresh page').click({ trial: true })
     await button(page, 'Send page').click()
     await expect(page.getByRole('dialog')).toContainText('Check sync')
+    await checkPatternFills(page)
     await button(page, 'Cancel').click()
     await button(page, 'Back to library').click()
     await button(page, 'Back to parent folder').click()
@@ -315,6 +324,7 @@ async function reopen(page) {
     await canvas(page).click({ position: { x: 500, y: 250 } })
     await page.keyboard.press('d')
     await stroke(page)
+    await checkPatternFills(page)
     await button(page, 'Back to library').click()
     await expect(button(page, /Sketchbook/)).toBeVisible()
 }
@@ -378,6 +388,7 @@ async function recoverPhotoDraft(page, _url, restart) {
     async function visibleEdit() {
         const text = label(page)
         await expect(text).toHaveText('Hello')
+        await checkPatternFills(page)
         // A culled shape has a DOM node too. The actual glyphs must be on
         // screen and outside the floating toolbars without a pan or zoom.
         await expect.poll(() => text.evaluate(shape => {
@@ -407,11 +418,13 @@ async function recoverPhotoDraft(page, _url, restart) {
     await canvas(page).click({ position: { x: 250, y: 160 } })
     await page.keyboard.press('Shift+1')
     await expect(editor(page).locator('[data-shape-type="image"] img').first()).toBeVisible()
+    await checkPatternFills(page)
     await button(page, 'View Mac draft').click()
     await visibleEdit()
     await button(page, 'View desktop copy').click()
     await button(page, 'Copy draft strokes').click()
     await expect(page.getByRole('dialog')).toContainText('copy 16 strokes')
+    await checkPatternFills(page)
     await button(page, 'Cancel').click()
     assert.deepEqual(await readFile(path), legacy)
     await button(page, 'Copy draft strokes').click()
@@ -505,9 +518,11 @@ async function offline(page, _url, restart) {
     await openBook(page)
     await expect(label(page)).toHaveText('Sample label')
     assert.equal(await canvas(page).evaluate(() => !!navigator.serviceWorker?.controller), false)
+    await checkPatternFills(page)
     await restart()
     await openBook(page)
     await expect(label(page)).toHaveText('Sample label')
+    await checkPatternFills(page)
     await editor(page).getByTestId('tools.draw').click()
     const [saved] = await Promise.all([page.waitForResponse('**/api/save'), stroke(page, 525)])
     assert.equal(saved.status(), 200)
@@ -525,6 +540,7 @@ async function offline(page, _url, restart) {
     assert.equal(await download(page, 'Download draft'), bytes)
     // Reloading only the embedded document destroys its private port.
     // The parent must disable handoff, then reopen the local draft.
+    await checkPatternFills(page)
     await reloadEditor(page)
     await expect(button(page, 'Send page')).toBeDisabled()
     // A broken local installation can serve HTML without ever starting
@@ -548,6 +564,7 @@ async function interrupted(page) {
     await openBook(page)
     await expect(label(page)).toHaveText('Sample label')
     for (const reject of [false, true]) {
+        await checkPatternFills(page)
         const hold = Promise.withResolvers()
         await page.route('**/api/save', async route => {
             await hold.promise
