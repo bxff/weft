@@ -27,6 +27,10 @@ async function capture(page: Page, stage: 'initial' | 'edited' | 'reloaded') {
     const info = test.info()
     const save = (name: string, bytes: Uint8Array) => writeFile(info.outputPath(stage + '.' + name), bytes)
     const { bytes, strokes } = await downloadProjection(page)
+    // Original captures used 207 and 142 strokes. Keep every sample of
+    // the clipped stripes, with a distinct pen lift between capsules.
+    expect(strokes.length).toBeLessThanOrEqual(stage === 'initial' ? 90 : 65)
+    expect(strokes.reduce((n, s) => n + s.line.points.length, 0)).toBe(stage === 'initial' ? 5922 : 4314)
     await save('rm', bytes)
     const measurements = []
     for (const z of [1, 6]) {

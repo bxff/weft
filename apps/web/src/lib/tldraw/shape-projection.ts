@@ -18,8 +18,17 @@ import { arrowRuns, geometryRuns, splitDashRun, type PathRun } from './vector-pa
 
 export const STROKE_SIZES: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
 export const RETRY_TEXT_PROJECTION = Symbol('retry-text-projection')
-export const legacyProjections = ['separate', 'scanlines', true, 'v10', 'v11', 'v12', 'v13', 'v15'] as const
+export const legacyProjections = ['stripes', 'separate', 'scanlines', true, 'v10', 'v11', 'v12', 'v13', 'v15'] as const
 type LegacyProjection = false | typeof legacyProjections[number]
+
+// Each writer can still reproduce the immediately preceding geometry.
+// Use the same choices for drawing and for computing the revision key.
+export function projectionMode(revision: LegacyProjection = false) {
+    const hatches = !revision
+    const solids = hatches || revision === 'stripes'
+    const letters = solids || revision === 'separate'
+    return { hatches, solids, letters, previous: letters || revision === 'scanlines' ? false : revision } as const
+}
 
 /** Both web edits and headless writes use the same native strokes, part
  * keys and revision. Only browser measurements require a mounted Editor. */
@@ -41,8 +50,8 @@ export class ShapeInkProjector {
 
     project(shape: TLShape): GlyphPart[] | null | typeof RETRY_TEXT_PROJECTION {
         const revision = !this.source.editor && this.source.legacyProjection
-        const previous = revision === 'separate' || revision === 'scanlines' ? false : revision
-        const join = !revision && mayJoinPasses(shape.type, shape.props)
+        const { previous, hatches, solids } = projectionMode(revision)
+        const join = { solids: solids && mayJoinPasses(shape.type, shape.props), hatches }
         const legacy = previous === true || previous === 'v10' ? 'legacy' : undefined
         switch (shape.type) {
             case 'draw':
@@ -396,12 +405,12 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
     // filtered details and the original cuts. Preserve both on verification.
     // Earlier labels used scan rows, including on the latest arrowheads
     // and checks. Verify their full body revision independently of the text.
-    const joined = !legacyProjection && mayJoinPasses(type, saved)
-    const compact = (!legacyProjection || legacyProjection === 'separate') && labeled
-    if (legacyProjection === 'scanlines' || legacyProjection === 'separate') legacyProjection = false
+    const mode = projectionMode(legacyProjection)
+    legacyProjection = mode.previous
     const version = () => {
-        if (joined) return 21
-        if (compact) return 20
+        if (mode.hatches && (narrowPattern(type, saved) || smallPatternHead(type, saved))) return 22
+        if (mode.solids && mayJoinPasses(type, saved)) return 21
+        if (mode.letters && labeled) return 20
         if (!legacyProjection && smallPatternHead(type, saved)) return 19
         if (!legacyProjection && type === 'draw' && 'dash' in saved &&
             (saved.dash === 'draw' || saved.dash === 'dotted')) return 18

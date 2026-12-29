@@ -407,7 +407,8 @@ test('serialized diamond turns stay inside the boundary to native coordinate pre
             const q = Mat.applyToPoint(t, p)
             return { x: q.x / RM_SCALE, y: q.y / RM_SCALE }
         }
-        const page = (compact: boolean) => saved(shapeFill([rim], 'fill', 'black', 1, toRm, 'evenodd', undefined, false, compact))
+        const page = (solids: boolean) => saved(shapeFill([rim], 'fill', 'black', 1, toRm, 'evenodd', undefined,
+            false, { solids, hatches: false }))
         const before = page(false), after = page(true)
         const samples = (lines: typeof after) => lines.flatMap(({ line }) =>
             line.points.map(p => [p.width, p.x, p.y].join('/'))).sort()
