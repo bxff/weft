@@ -615,6 +615,52 @@ test('a peer first seen in the signed edit stays after a split newline', () => {
     }
 })
 
+test('an empty text record keeps its wire ID without becoming a peer insertion target', () => {
+    const zero = crdtId(0, 0)
+    for (const kind of ['empty', 'absent', 'signature', 'deleted', 'missing', 'adjacent', 'snapshot']) {
+        const doc = RmDocument.empty(relay)
+        createRootText(doc)
+        const peer = doc.resolveAuthor(tablet)
+        const rows = doc.rootTextBlock!.textItems
+        const row = (clock: number, left: number, value: string | null, author = 1) => ({
+            itemId: crdtId(author, clock), leftId: left ? crdtId(1, left) : zero, rightId: zero,
+            value, deletedLength: 0,
+        })
+        rows.push(row(100, 0, 'A'))
+        const marker: typeof rows[number] = row(101, 100, kind === 'absent' || kind === 'deleted' ? null : '')
+        if (kind === 'signature') marker.valueWire = RmDocument.parse(nativePage('\uFEFF')).rootTextBlock!.textItems[0]!.valueWire!
+        if (kind === 'deleted') marker.deletedLength = 1
+        if (kind !== 'missing') rows.push(marker)
+        if (kind === 'adjacent') rows.push(row(102, 101, null))
+        const target = kind === 'adjacent' ? 102 : 101
+        const x = row(360, target, 'X', peer)
+        if (kind === 'snapshot') rows.push(x)
+        rows.push(row(target + 1, target, 'C'), row(target + 2, target + 1, 'D'))
+        if (kind !== 'snapshot') rows.push(x)
+        const { base, local, head } = branches(doc)
+        const text = (d: RmDocument) => linearizeRootText(d.rootTextBlock!.text)[0]!.spans.map(s => s.text).join('')
+        // A deleted character still supplies an origin. A live zero-length
+        // string does not. A stored snapshot already fixes the position.
+        const expected = kind === 'deleted' || kind === 'snapshot' ? 'AXCD' : 'XACD'
+        expect(text(local), kind).toBe(expected)
+        head.appendLine(line(20), { authorUuid: relay })
+        const check = (edits: RmDocument[], wanted: string) => {
+            const { page, checkpoint } = replay(base, edits, undefined, true)
+            for (const saved of [page!, RmDocument.parse(checkpoint!)]) {
+                expect(text(saved), kind).toBe(wanted)
+                const item = saved.rootTextBlock!.textItems.find(r => r.itemId.part2 === 101)
+                expect(item?.value).toBe(kind === 'missing' ? undefined : marker.value)
+                expect(item?.valueWire).toEqual(marker.valueWire)
+            }
+        }
+        check([head], expected)
+        if (kind === 'empty' || kind === 'absent') {
+            insertText(local, null, 'Q', { authorUuid: owner })
+            check([local, head], 'QXACD')
+        }
+    }
+})
+
 test('a concurrent paragraph break keeps the peer’s ink on the same line after a checkpoint', () => {
     const visible = (doc: RmDocument) => linearizeRootText(doc.rootTextBlock!.text)
         .map(p => p.spans.map(s => s.text).join(''))

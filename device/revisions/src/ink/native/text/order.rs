@@ -298,12 +298,16 @@ impl TextOrder {
         }
         self.split = splits;
         require(runs.0.is_empty())?;
-        // An original forward reference in a chronological file suppresses
-        // the row. A new display snapshot would revive that payload.
+        // Preserve chronology if replay used a row the tablet skips. An
+        // empty literal occupies a wire ID but supplies no character for
+        // a peer to address. A display snapshot can move that peer or
+        // revive a payload whose original origin is in the future.
         if pinned.is_empty()
             && sorted.values().any(|r| {
                 r.format.is_none()
-                    && (r.links.left.1 >= r.links.id.1 || r.links.right.1 >= r.links.id.1)
+                    && ((r.value.is_empty() && r.links.deleted == 0)
+                        || r.links.left.1 >= r.links.id.1
+                        || r.links.right.1 >= r.links.id.1)
             })
         {
             sorted.sort_by_cached_key(|&(slot, clock), _| (clock, table[&slot]));
