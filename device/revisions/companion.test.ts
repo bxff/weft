@@ -638,6 +638,193 @@ for (const listed of [true, false]) test('an offline tablet open preserves a con
         } finally { browser.close() }
     }), 60_000)
 
+for (const wait of ['inventory', 'append', 'rate-limited append']) test('a slow first ' + wait +
+    ' cannot block a later notebook and folder or strand a pen save' +
+    (wait === 'append' ? ' across a lost reply and restart' : ''), () =>
+    trial(async ({ tablet, cloud, peer, sync, intercept }) => {
+        const root = peer()
+        const from = await root.publish([['directory', encode([])]])
+        const page = crypto.randomUUID(), folder = crypto.randomUUID()
+        const first = pen(blank(page), 10, page).ink
+        const second = pen(first, 20, page).ink
+        const slow = tablet.document([[page, first]])
+        const listed = (doc: string) => root.entries().find(e => e.document === doc)
+        let release!: () => void
+        const held = new Promise<void>(resolve => { release = resolve })
+        let scope = '', waiting = true, attempts = 0
+        let latest = ''
+        const writes: (string | null)[] = []
+        intercept(async request => {
+            const [, child, action] = new URL(request.url).pathname.match(/\/v3\/([0-9a-f]{32})\/(inventory|append)$/) ?? []
+            if (waiting && action === (wait === 'inventory' ? 'inventory' : 'append')
+                && child && child !== root.key.library && (!scope || child === scope)) {
+                const response = wait === 'append' ? await cloud.fetch(request) : undefined
+                if (response && !response.ok) return response
+                scope = child
+                attempts++
+                await held
+                if (wait === 'rate-limited append') return new Response(null, { status: 429, headers: { 'Retry-After': '1' } })
+                return response ?? cloud.fetch(request)
+            }
+            if (!waiting && request.url.endsWith('/' + scope + '/append'))
+                writes.push(request.headers.get('x-weft-directory'))
+            return cloud.fetch(request)
+        })
+        tablet.start({ directory: { ...root.key, from }, sync })
+        try {
+            await tablet.until('first child ' + wait, () => !!scope)
+            const healthy = tablet.document([[page, first]])
+            writeFileSync(join(tablet.live, folder + '.metadata'), encode({
+                type: 'CollectionType', parent: '', visibleName: 'Arrived later',
+            }))
+            writeFileSync(join(tablet.live, slow, page + '.rm'), second)
+            await tablet.until('later notebook and folder during the first ' + wait, async () => {
+                await root.pull()
+                return !!listed(healthy) && !!listed(folder)
+            }, 8000)
+            expect(listed(slow)).toBeUndefined()
+            expect(attempts).toBe(1)
+            const ready = peer(listed(healthy)!.book!)
+            expect(await ready.pull()).toEqual([listed(healthy)!.book!.revision])
+            expect(bytes(ready.read(page + '/ink'))).toEqual(bytes(first))
+            latest = root.key.library + '/' + root.log.tag()
+            if (wait === 'append') {
+                const history = join(tablet.root, 'history-' + root.key.library + '-' + sync.replica, scope)
+                await tablet.until('second pen committed before interruption', () => records(history) >= 2)
+                await tablet.stop()
+            }
+        } finally {
+            waiting = false
+            release()
+        }
+        if (wait === 'append') tablet.start()
+        await tablet.until('slow registration resumes', async () => {
+            await root.pull()
+            return !!listed(slow)
+        })
+        const key = listed(slow)!.book!
+        expect(key.library).toBe(scope)
+        const book = peer(key)
+        await tablet.until('retained later pen', async () => (await book.pull()).length === 2)
+        expect(writes[0]).toBe(latest)
+        expect(bytes(book.read(page + '/ink', key.revision))).toEqual(bytes(first))
+        expect(bytes(book.read(page + '/ink'))).toEqual(bytes(second))
+        expect(readFileSync(join(tablet.live, slow, page + '.rm'))).toEqual(bytes(second))
+        expect(root.entries()).toHaveLength(3)
+    }), 60_000)
+
+test('a slow first image upload keeps its staged bytes and needs a fresh listing after a rename', () =>
+    trial(async ({ tablet, cloud, peer, sync, intercept }) => {
+        const root = peer()
+        const from = await root.publish([['directory', encode([])]])
+        const page = crypto.randomUUID()
+        const { filename, ink } = withImage(page, 'jpg')
+        const slow = tablet.document([[page, ink]])
+        const photo = new Uint8Array(1 << 20)
+        for (let i = 0; i < photo.length; i += 65536) crypto.getRandomValues(photo.subarray(i, i + 65536))
+        photo.set([0xff, 0xd8, 0xff])
+        photo.set([0xff, 0xd9], photo.length - 2)
+        writeFileSync(join(tablet.live, slow, page, filename), photo)
+        const listed = (doc: string) => root.entries().find(e => e.document === doc)
+        let release!: () => void
+        const held = new Promise<void>(resolve => { release = resolve })
+        let scope = '', object = '', attempts = 0
+        intercept(async request => {
+            const response = await cloud.fetch(request)
+            const upload = request.url.match(/\/v3\/([0-9a-f]{32})\/objects\/([0-9a-f]{64})$/)
+            if (request.method === 'PUT' && upload && response.ok && (!object || upload[2] === object)) {
+                scope = upload[1]!
+                object = upload[2]!
+                attempts++
+                await held
+            }
+            return response
+        })
+        tablet.start({ directory: { ...root.key, from }, sync })
+        try {
+            await tablet.until('first object stored with acknowledgement outstanding', () => !!scope)
+            const healthy = tablet.document([[page, blank(page)]])
+            const metadata = join(tablet.live, slow + '.metadata')
+            writeFileSync(metadata, encode({ ...JSON.parse(readFileSync(metadata, 'utf8')), visibleName: 'Renamed' }))
+            const history = join(tablet.root, 'history-' + root.key.library + '-' + sync.replica, scope)
+            await tablet.until('fresh local save and unrelated listing during object upload', async () => {
+                await root.pull()
+                return !!listed(healthy) && records(history) >= 2
+            }, 8000)
+            expect(listed(slow)).toBeUndefined()
+            expect(attempts).toBe(1)
+        } finally { release() }
+
+        await tablet.until('renamed listing after object acknowledgement', async () => {
+            await root.pull()
+            return !!listed(slow)
+        })
+        const key = listed(slow)!.book!
+        expect(key.library).toBe(scope)
+        const book = peer(key)
+        const versions = await book.pull()
+        expect(versions).toHaveLength(2)
+        expect(versions[0]).toBe(key.revision)
+        expect(listed(slow)).toHaveProperty('indexed', versions[1])
+        expect(JSON.parse(listed(slow)!.metadata).visibleName).toBe('Renamed')
+        expect(book.log.changed(versions[1]!)).toEqual(['metadata'])
+        expect(bytes(book.read(page + '/ink'))).toEqual(bytes(ink))
+        expect(bytes(book.read(page + '/' + filename))).toEqual(bytes(photo))
+        expect(attempts).toBe(1)
+    }), 60_000)
+
+test('a move to Trash cancels an in-flight initial registration before any child writes', () =>
+    trial(async ({ tablet, cloud, peer, sync, intercept }) => {
+        const root = peer()
+        const from = await root.publish([['directory', encode([])]])
+        const page = crypto.randomUUID(), first = pen(blank(page), 10, page).ink
+        const doc = tablet.document([[page, first]])
+        const metadata = join(tablet.live, doc + '.metadata')
+        const original = readFileSync(metadata)
+        let release!: () => void
+        const held = new Promise<void>(resolve => { release = resolve })
+        let scope = '', writes = 0
+        intercept(async request => {
+            const child = new URL(request.url).pathname.match(/\/v3\/([0-9a-f]{32})\/inventory$/)?.[1]
+            if (scope && request.url.includes('/' + scope + '/') && request.method !== 'GET') writes++
+            const response = await cloud.fetch(request)
+            if (!scope && child && child !== root.key.library) {
+                scope = child
+                await held
+            }
+            return response
+        })
+        const folder = () => {
+            const id = crypto.randomUUID()
+            writeFileSync(join(tablet.live, id + '.metadata'), encode({
+                type: 'CollectionType', parent: '', visibleName: id,
+            }))
+            return tablet.until('independent folder', async () => {
+                await root.pull()
+                return root.entries().some(e => e.document === id)
+            }, 8000)
+        }
+        tablet.start({ directory: { ...root.key, from }, sync })
+        try {
+            await tablet.until('first child inventory', () => !!scope)
+            writeFileSync(metadata, encode({ ...JSON.parse(original.toString()), parent: 'trash' }))
+            await folder()
+        } finally { release() }
+        await folder()
+        expect(writes).toBe(0)
+        expect(root.entries().some(e => e.document === doc)).toBe(false)
+        writeFileSync(metadata, original)
+        await tablet.until('original notebook visible again', async () => {
+            await root.pull()
+            return root.entries().some(e => e.document === doc)
+        })
+        const key = root.entries().find(e => e.document === doc)!.book!
+        expect(key.library).toBe(scope)
+        const book = peer(key)
+        expect(await book.pull()).toEqual([key.revision])
+        expect(bytes(book.read(page + '/ink'))).toEqual(bytes(first))
+    }), 60_000)
+
 test('registration continues for formatted text and an offline pen across restart while a photo is missing', () =>
     trial(async ({ tablet, peer, sync }) => {
         const root = peer()
@@ -1901,6 +2088,7 @@ for (const timing of ['during', 'after']) test('a late edit from an older browse
 
 for (const [mode, title] of [
     ['cold', 'Free leaves a migrated cold notebook on the tablet until requested and tracks its next open'],
+    ['disputed', 'Free isolates a disputed migration pin while registering a new notebook'],
     ['offline', 'the first directory upgrade keeps recording pen and undo during a retained archive outage'],
     ['rotation', 'the migrated child keeps recording while awaiting its own retained key rotation'],
 ] as const) test(title, () =>
@@ -1950,7 +2138,11 @@ for (const [mode, title] of [
             await db.sql`INSERT INTO sync_window(user_id,library,root,anchor,used,opened,returned,state,replica,device,initial)
                 VALUES(${user},${library},${directory},${anchor},${opened},${opened},0,'tablet',${replica},${device},true)`
         }
-        let surveyed = false, resumed = '', blocked = mode !== 'cold', requests = 0
+        const disputed = mode === 'disputed'
+        let surveyed = false, resumed = '', blocked = mode !== 'cold' && !disputed, requests = 0
+        const active = disputed ? tablet.document([[page, blank(page)]], { lastOpened: String(Date.now()) }) : ''
+        const folder = crypto.randomUUID()
+        let stale = '', staleChecks = 0, conflicts = 0, mixed = false, activeSurveyed = false
         intercept(async req => {
             const url = new URL(req.url)
             if (blocked && url.pathname.endsWith('/import') && url.searchParams.get('library') === (rotation ? library : directory)) {
@@ -1958,18 +2150,32 @@ for (const [mode, title] of [
                 return new Response(null, { status: 503 })
             }
             if (!req.url.endsWith('/window')) return cloud.fetch(req)
-            const query = await req.clone().json() as { scopes?: string[]; items?: string[][] }
+            const query = await req.clone().json() as { head: string; scopes?: string[]; items?: string[][] }
+            const resume = query.items?.find(item => item[0] === library && item[4] === 'resume' && item[5] === anchor)
+            if (disputed && resume && !stale) {
+                // Advance the real directory between observation and survey.
+                // A stale root must reject even the fallback without this pin.
+                stale = query.head
+                const entries: Entry[] = [...root.entries(), { document: folder,
+                    metadata: JSON.stringify({ type: 'CollectionType', parent: '', visibleName: 'Intervening folder' }) }]
+                await root.publish([['directory', encode(entries.sort((a, b) => a.document.localeCompare(b.document)))]])
+            }
             const response = await cloud.fetch(req)
             if (response.ok && query.scopes?.includes(library) && records(local) >= 2) surveyed = true
-            const resume = query.items?.find(item => item[0] === library && item[4] === 'resume' && item[5] === anchor)
+            if (response.ok && query.items?.some(item => item[0] !== library)) activeSurveyed = true
             if (response.ok && resume) resumed = resume[1]!
+            if (response.status === 409 && query.head === stale) staleChecks++
+            else if (response.status === 409 && resume) {
+                conflicts++
+                mixed ||= query.items!.length > 1
+            }
             return response
         })
         const book = peer({ library, key: childKey })
         const status = async () => (await db.sql`SELECT state,anchor,opened::float8 FROM sync_window
             WHERE user_id=${user} AND library=${library}`)[0]!
         tablet.start({ directory: { library: directory, key, from }, sync: { ...sync, replica } })
-        if (mode !== 'cold') {
+        if (mode !== 'cold' && !disputed) {
             const path = join(doc, page + '.rm')
             const { ink, undone } = pen(blank(page), 21, page)
             await tablet.until('retained archive outage', () => requests > 0 && records(local) === 2)
@@ -1998,7 +2204,46 @@ for (const [mode, title] of [
         expect((await status()).state).toBe('tablet')
         expect((await db.sql`SELECT 1 FROM pack_runs WHERE stream=${library}`).length).toBe(0)
         await root.pull()
+        if (disputed) {
+            await tablet.until('active peer notebook', async () => {
+                await root.pull()
+                return activeSurveyed && root.entries().some(e => e.document === active)
+            })
+            // A different replica reserved this legacy pin. Keep the real
+            // transaction, including its per-item 409 and all access checks.
+            await db.sql`UPDATE legacy_activity SET replica=${id()} WHERE user_id=${user} AND library=${library}`
+        }
         await root.call('window', { head: root.log.tag(), request: library })
+        if (disputed) {
+            await tablet.until('a refused migration pin after a fresh directory pull', () => conflicts > 0, 35_000)
+            const fresh = crypto.randomUUID(), ink = pen(blank(fresh), 71, fresh).ink
+            const added = tablet.document([[fresh, ink]], { lastOpened: String(Date.now()) })
+            const listed = () => root.entries().find(e => e.document === added)?.book
+            await tablet.until('independent registration during the conflict', async () => {
+                await root.pull()
+                return !!listed()
+            })
+            expect(staleChecks).toBe(2)
+            expect(conflicts).toBe(1)
+            expect(mixed).toBe(true)
+            expect(root.entries().some(e => e.document === folder)).toBe(true)
+            const other = peer(listed()!)
+            await other.pull()
+            expect(bytes(other.read(fresh + '/ink'))).toEqual(bytes(ink))
+            const next = pen(ink, 72, fresh).ink
+            writeFileSync(join(tablet.live, added, fresh + '.rm'), next)
+            await tablet.until('pen save during disputed return', async () => (await other.pull()).length === 2)
+            expect(bytes(other.read(fresh + '/ink'))).toEqual(bytes(next))
+            expect(conflicts).toBe(1)
+            expect(resumed).toBe('')
+            expect((await status()).state).toBe('requested')
+            expect((await status()).anchor).toBe(anchor)
+            expect((await db.sql`SELECT 1 FROM pack_runs WHERE stream=${library}`).length).toBe(0)
+            expect(readFileSync(join(doc, page + '.rm'))).toEqual(bytes(blank(page)))
+            await tablet.stop()
+            await db.sql`UPDATE legacy_activity SET replica=${replica} WHERE user_id=${user} AND library=${library}`
+            tablet.start()
+        }
         await tablet.until('verified return of the requested notebook', async () => (await status()).state === 'online', 40_000)
         expect(resumed).toHaveLength(64)
         expect(resumed).not.toBe(anchor)
