@@ -241,6 +241,19 @@ fn late_origin_after_native_rewrite() {
 }
 
 #[test]
+fn same_writer_future_origin_survives_the_rewrite_and_a_late_letter() {
+    let mut raw = ORIGINAL.to_vec();
+    assert_eq!(&raw[0x17e..0x181], &[1, 0xad, 2]);
+    raw[0x17e..0x181].copy_from_slice(&[2, 0xae, 2]);
+    replay(&raw, (1, 302), (1, 15), false);
+    replay(&raw, (1, 302), (2, 301), true);
+    let late = letter((2, 302), (1, 15));
+    let mut expected = rows(&late);
+    expected.push(rows(&raw)[2]);
+    signed_replay(&raw, &late, &expected, false, false);
+}
+
+#[test]
 fn late_reference_to_omitted_closer() {
     replay(ORIGINAL, (1, 302), (2, 301), false);
 }

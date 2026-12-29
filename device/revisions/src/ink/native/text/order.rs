@@ -15,6 +15,47 @@ pub(in crate::ink::native) struct TextOrder {
 }
 
 impl Runs<'_> {
+    // The reader checks both endpoints against the insertion clock,
+    // even if the referenced row is present at the end of the file.
+    // Establish the other end of the range from a matching command.
+    fn interior_marker(&self, marker: &Run, spans: &Ranges, future: Key) -> Option<()> {
+        let Links {
+            id, left, right, ..
+        } = marker.links;
+        let code = marker.format?;
+        let opening = matches!(code, 1 | 3);
+        let (clock, expected) = if opening {
+            (id.1 + 1, code + 1)
+        } else {
+            (id.1.checked_sub(1)?, code - 1)
+        };
+        let mate = self.0.get(&(id.0, clock))?;
+        let a = mate.links.left;
+        let b = mate.links.right;
+        let known = if left == future { right } else { left };
+        let body = covering(spans, a)?;
+        require(
+            mate.format == Some(expected)
+                && b == (a.0, a.1 + 1)
+                && covering(spans, b) == Some(body)
+                && covering(spans, known) == Some(body)
+                && !self.0[&body].value.is_empty()
+                && if opening { known <= a } else { known >= b },
+        )?;
+        if let Some(start) = covering(spans, future) {
+            // Only an independent literal or deletion appended after
+            // the body. No reciprocal link or command dependencies.
+            let row = &self.0[&start];
+            require(
+                start == future
+                    && row.format.is_none()
+                    && row.links.left == (body.0, spans[&body] - 1)
+                    && row.links.right == END,
+            )?;
+        }
+        Some(())
+    }
+
     // The two known format pairs are 1/2 and 3/4. Require the
     // immediately preceding command to open the same style inside
     // a single literal. An arbitrary dangling edge proves nothing.
@@ -313,7 +354,7 @@ impl TextOrder {
         Some(())
     }
 
-    // A legacy format marker can name a missing future origin. The
+    // A legacy format marker can name an equal or later origin. The
     // chronological reader (C94860) ignores that row. The snapshot reader
     // would retain it, potentially changing the styling. Keep all records
     // in their original order only if both readings agree on every other
@@ -322,6 +363,7 @@ impl TextOrder {
         require(self.snapshots.is_empty() && self.split.is_empty() && !runs.stored(table))?;
         let spans: Ranges = runs.0.iter().map(|(&k, r)| (k, r.end())).collect();
         let mut cuts = BTreeSet::new();
+        let mut interior = false;
         let mut exception = None;
         for run in runs.0.values() {
             let Links {
@@ -335,19 +377,22 @@ impl TextOrder {
                         || matches!(run.format, Some(1..=4))),
             )?;
             if left.1 >= id.1 || right.1 >= id.1 {
-                // C94860 tests both origins. There must be just one
-                // missing edge. A second one is not evidence of a pair.
+                // One noncausal edge only. An absent older neighbour
+                // cannot turn a different, incomplete row into evidence.
                 let future = if left.1 >= id.1 { left } else { right };
                 require(
                     matches!(run.format, Some(1..=4))
                         && (left.1 < id.1 || right.1 < id.1)
-                        && future.0 != id.0
-                        && covering(&spans, future).is_none(),
+                        && future.0 != 0
+                        && future != id,
                 )?;
                 require(exception.replace((id, None)).is_none())?;
-                if left.1 >= id.1 {
-                    require(right == END && left.0 != 0)?;
+                if left == future && right == END {
+                    require(covering(&spans, future).is_none())?;
                     runs.pair_inside_literal(run)?;
+                } else if left == future || future.0 == id.0 || covering(&spans, future).is_some() {
+                    runs.interior_marker(run, &spans, future)?;
+                    interior = true;
                 }
                 continue;
             }
@@ -434,7 +479,23 @@ impl TextOrder {
             (rows, order)
         } else {
             let rows = split.0.values().map(item).collect::<Vec<_>>();
-            let order = crate::order::native_text_runs(&rows, &[]).ok()?;
+            // A future left origin can close a cycle through the literal.
+            // Compare the browser's *display* order against strict replay
+            // without this one unused command. Never serialize that order.
+            let order = match crate::order::native_text_runs(&rows, &[]) {
+                Err("Cyclic CRDT sequence origins") if interior => {
+                    crate::order::sequence(&rows, false)
+                        .ok()?
+                        .into_iter()
+                        .map(|index| crate::order::Run {
+                            index,
+                            offset: 0,
+                            len: rows[index].len,
+                        })
+                        .collect()
+                }
+                other => other.ok()?,
+            };
             (rows, order)
         };
         require(expected.len() <= MAX_RECORDS && order.len() <= MAX_RECORDS)?;

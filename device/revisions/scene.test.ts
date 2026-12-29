@@ -394,6 +394,42 @@ test('pen edits preserve formatting when a marker names a missing clock or a tom
     }
 })
 
+test('a marker used by ink, a paragraph or another writer must keep the page pending', () => {
+    const raw = readFileSync(new URL('../../fixtures/format-origin-forward.rm', import.meta.url))
+    expect(replay(raw, []).pending).toEqual([])
+    for (const variant of ['ink', 'paragraph', 'left', 'right', 'cycle', 'two edges', 'span', 'wrong pair']) {
+        const doc = RmDocument.parse(raw)
+        const root = doc.rootTextBlock!
+        const [, open, close, future] = root.textItems
+        const target = open!.itemId
+        const stamp = crdtId(1, 500)
+        if (variant === 'ink') {
+            const layer = doc.blocks.find(b => b.type === 'treeNode' && b.nodeId.part2 === doc.defaultLayerId()!.part2)
+            if (!layer || layer.type !== 'treeNode') throw new Error('missing ink layer')
+            layer.anchorId = lww(stamp, target)
+            layer.anchorType = lww(stamp, 2)
+            layer.anchorThreshold = lww(stamp, 0)
+            layer.anchorOriginX = lww(stamp, -464)
+            doc.appendLine(line(20), { authorUuid: owner })
+        } else if (variant === 'paragraph') {
+            root.text.styles.set(target.part1 + ':' + target.part2, lww(stamp, ParagraphStyle.HEADING))
+        } else if (variant === 'left' || variant === 'right') {
+            const end = crdtId(0, 0)
+            root.textItems.push({ itemId: stamp, deletedLength: 0, value: 'X',
+                leftId: variant === 'left' ? target : end, rightId: variant === 'right' ? target : end })
+        } else if (variant === 'cycle') future!.rightId = target
+        else if (variant === 'two edges') close!.leftId = future!.itemId
+        else if (variant === 'span') {
+            future!.itemId = crdtId(1, 409)
+            future!.value = null
+            future!.deletedLength = 2
+        } else close!.value = 4
+        const bytes = doc.serialize()
+        expect(bytes, variant).not.toEqual(raw)
+        expect(replay(bytes, []).pending, variant).toContain(inkKey)
+    }
+})
+
 test('concurrent root text additions retain the original clocks and implicit character history', () => {
     const initial = RmDocument.empty(owner)
     createRootText(initial)

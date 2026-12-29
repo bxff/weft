@@ -963,7 +963,7 @@ impl<'a> Text<'a> {
                 && close.encoding == Encoding::Plain
                 && (left == END || right == END)
                 && other.0 != 0
-                && other.0 != id.0
+                && other != id
                 && other.1 >= id.1
                 && prior.deleted == 1
                 && prior.left.0 != 0

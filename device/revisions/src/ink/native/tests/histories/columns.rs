@@ -91,6 +91,10 @@ impl Column {
     }
 
     fn file(self) -> Vec<u8> {
+        self.build(None)
+    }
+
+    fn build(self, boundary: Option<u64>) -> Vec<u8> {
         let mut w = page(2);
         if self.photo {
             w.data = photo();
@@ -135,11 +139,49 @@ impl Column {
         } else {
             (origin, END)
         };
-        let rows = [
-            (first, END, END, s, None),
-            ((2, self.clock), (1, after.1 - 1), after, "", Some(style)),
-            ((2, self.clock + 1), l, r, "", Some(style + 1)),
+        // Keep the original unbounded cases reproducible. The second
+        // family moves one end of a bounded range outside its literal.
+        let mut ends = [(1, after.1 - 1), after, l, r];
+        let mut author = 2;
+        let bounded;
+        let mut body = s;
+        let mut extra = None;
+        if let Some(seed) = boundary {
+            let side = (seed % 4) as usize;
+            author = 1 + (seed / 4 % 2) as Slot;
+            let kind = seed / 8 % 4;
+            let tail = first.1 + s.encode_utf16().count() as u64;
+            bounded = format!("{s}!");
+            body = &bounded;
+            ends[2] = (1, tail - 1);
+            ends[3] = (1, tail);
+            let clock = if kind == 3 && author != 1 {
+                // UUID 1 sorts before UUID 2 at the same clock.
+                self.clock + (side / 2) as u64
+            } else {
+                self.clock + 2 + seed % 23
+            };
+            ends[side] = (1, clock);
+            if kind != 0 {
+                let literal = if kind == 2 { "" } else { "D" };
+                extra = Some((ends[side], (1, tail), END, literal, None));
+            }
+        }
+        let mut rows = vec![
+            (first, END, END, body, None),
+            ((author, self.clock), ends[0], ends[1], "", Some(style)),
+            (
+                (author, self.clock + 1),
+                ends[2],
+                ends[3],
+                "",
+                Some(style + 1),
+            ),
         ];
+        if let Some(row) = extra {
+            rows.push(row);
+            rows.sort_by_key(|&((slot, clock), ..)| (clock, slot));
+        }
         w.frame(&[0, 1, 1, 7], |w| {
             w.key(0x1f, END);
             w.sub(0x2c, |w| {
@@ -148,13 +190,17 @@ impl Column {
                         w.var(rows.len() as u64);
                         for (id, left, right, value, format) in rows {
                             w.sub(12, |w| {
+                                let erased = value.is_empty() && format.is_none();
                                 Links {
                                     id,
                                     left,
                                     right,
-                                    deleted: 0,
+                                    deleted: erased.into(),
                                 }
                                 .write(w);
+                                if erased {
+                                    return;
+                                }
                                 w.sub(0x6c, |w| {
                                     w.var(value.len() as u64);
                                     w.data.push(1);
@@ -191,7 +237,10 @@ impl Column {
 }
 
 fn check(c: Column) -> Result<[Vec<u8>; 5], &'static str> {
-    let raw = c.file();
+    check_page(c.file())
+}
+
+fn check_page(raw: Vec<u8>) -> Result<[Vec<u8>; 5], &'static str> {
     let edit = native_changes(None, &raw).ok_or("read record")?;
     if edit.original() != Some(&raw) {
         return Err("original bytes changed");
@@ -227,6 +276,31 @@ fn check(c: Column) -> Result<[Vec<u8>; 5], &'static str> {
     }
     exchange::check_from(&raw, [&a, &b], combined.page())?;
     Ok([raw, cp.page().to_vec(), a, b, combined.page().to_vec()])
+}
+
+// A complete column can point beyond the current insertion clock even
+// when the referenced character is present in the final page. Vary which
+// side, writer, reference and style independently of the rest of the scene.
+#[test]
+fn format_boundary_histories() {
+    let number = |key| env::var(key).ok().map(|s| s.parse::<u64>().unwrap());
+    let first = number("WEFT_HISTORY_SEED");
+    let count = number("WEFT_HISTORY_CASES").unwrap_or(if first.is_some() { 1 } else { 64 });
+    assert!(count > 0);
+    for offset in 0..count {
+        let seed = first.unwrap_or(0).wrapping_add(offset);
+        let mut c = Column::generate(seed);
+        c.bold = seed / 32 % 2 == 0;
+        let [raw, checkpoint, _, _, joined] = check_page(c.build(Some(seed)))
+            .unwrap_or_else(|why| panic!("boundary seed {seed}: {why}"));
+        let before = read(&raw);
+        for bytes in [&checkpoint, &joined] {
+            assert!(
+                before.text == read(bytes).text,
+                "changed column in seed {seed}"
+            );
+        }
+    }
 }
 
 // The default run must exercise every clock boundary with each origin on both sides.
