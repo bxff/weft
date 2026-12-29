@@ -63,3 +63,23 @@ test('self-hosted homepage opens notes without hosted auth', async ({ page }) =>
     await expect(page.getByRole('link', { name: 'Open notes', exact: true })).toBeVisible()
     await expect(page.getByRole('link', { name: 'Open your notes', exact: true })).toBeVisible()
 })
+
+test('a stale login form never sends the password after another tab switches servers', async ({ page, context }) => {
+    await page.goto('/login')
+    await page.getByTestId('selfhost-password').fill('for-the-first-server')
+    const other = await context.newPage()
+    await other.goto('/login')
+    const relay = await other.evaluate(() => {
+        const url = location.origin + '/second'
+        localStorage.setItem('weft-server-url', url)
+        return url
+    })
+    const submissions: string[] = []
+    page.on('request', request => {
+        if (request.url().endsWith('/api/login')) submissions.push(request.url())
+    })
+    await page.getByTestId('selfhost-login').click()
+    await expect(page.getByText(relay, { exact: true })).toBeVisible()
+    await expect(page.getByTestId('selfhost-password')).toHaveValue('')
+    expect(submissions).toEqual([])
+})

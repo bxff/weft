@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { getAuthToken, selfHostLogin, signOut } from './auth'
-import { connection, setCloudUrl } from './settings'
+import { apiBase, isSelfHosted, setCloudUrl, watchRelayChange } from './settings'
 
 const firstRelay = 'https://first-relay.invalid'
 const secondRelay = 'https://second-relay.invalid'
@@ -43,7 +43,37 @@ afterEach(() => {
 
 test('a site without a configured relay uses its own origin', () => {
     setCloudUrl('')
-    expect(connection().cloudUrl).toBe('https://app.example.invalid')
+    expect(apiBase()).toBe('https://app.example.invalid')
+})
+
+test('a stored override trims whitespace and only the final slash, even on the site origin', () => {
+    localStorage.setItem('weft-server-url', '  https://app.example.invalid/gateway//  ')
+    expect(apiBase()).toBe('https://app.example.invalid/gateway/')
+    localStorage.setItem('weft-server-url', ' https://app.example.invalid/ ')
+    expect(isSelfHosted()).toBe(true)
+    expect(apiBase()).toBe('https://app.example.invalid')
+    localStorage.setItem('weft-server-url', '  ')
+    expect(isSelfHosted()).toBe(false)
+    expect(apiBase()).toBe('https://app.example.invalid')
+})
+
+test('relay watchers follow effective local changes and cross-tab resets until aborted', () => {
+    const controller = new AbortController()
+    const changes: string[] = []
+    watchRelayChange(() => changes.push(apiBase()), controller.signal)
+    const storage = (key: string | null) => window.dispatchEvent(Object.assign(new Event('storage'), { key }))
+    setCloudUrl(`  ${firstRelay}/ `)
+    storage('unrelated')
+    expect(changes).toEqual([])
+    setCloudUrl(secondRelay)
+    localStorage.setItem('weft-server-url', firstRelay)
+    storage('weft-server-url')
+    localStorage.removeItem('weft-server-url')
+    storage(null)
+    controller.abort()
+    setCloudUrl(firstRelay)
+    storage(null)
+    expect(changes).toEqual([secondRelay, firstRelay, 'https://app.example.invalid'])
 })
 
 test('self-host credentials stay bound to the relay that issued them', async () => {

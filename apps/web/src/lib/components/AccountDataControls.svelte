@@ -1,7 +1,7 @@
 <script lang="ts">
     import { clearBrowserAccess } from '$lib/trusted-browser'
     import { onMount } from 'svelte'
-    import { connection, watchRelayChange } from '$lib/settings'
+    import { apiBase, watchRelayChange } from '$lib/settings'
     import { guardedAccountEmail, guardedBearer, guardedPageScope, hostedAccountRequest, type GuardedPageScope } from '$lib/auth'
 
     let enabled = $state(false)
@@ -78,13 +78,13 @@
 
     onMount(() => {
         const controller = new AbortController()
-        const relay = connection().cloudUrl
+        const relay = apiBase()
         const close = () => { enabled = canDelete = false; controller.abort() }
         watchRelayChange(close, controller.signal)
         void fetch(relay + '/api/health', { signal: controller.signal }).then(async response => {
             if (!response.ok) return
             const health = await response.json()
-            if (controller.signal.aborted || connection().cloudUrl !== relay || health.authMode !== 'clerk') return
+            if (controller.signal.aborted || apiBase() !== relay || health.authMode !== 'clerk') return
             enabled = health.accountExport === true
             canDelete = health.accountDeletion === true
         }).catch(() => {})
