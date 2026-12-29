@@ -618,3 +618,114 @@ test('a new fill stays below the original dots and letters through undo, redo an
         expect(paint(edited.slice(start + 1))).toEqual(paint(patterned.slice(start + 1)))
     })
 })
+
+test('fallback words reach native lines and preserve the original characters', async ({ page, browser }) => {
+    test.setTimeout(240_000)
+    const key = await createLibrary(page)
+    await createItem(page, 'Scripts')
+    await openEditor(page, 'Scripts')
+    const words = ['שלום', 'مرحبا', '日本語', 'हिन्दी', 'شكراً', '測試', '가을', 'हैदराबाद', 'מכתב', 'กรุงเทพ', '请稍等', 'മലയാളം']
+    const ids = await page.evaluate(words => {
+        const editor = (window as unknown as Debug).editor
+        for (const [i, text] of words.entries()) {
+            const x = -250 + 262 * (i % 2)
+            const y = 89 + 71 * Math.floor(i / 2)
+            editor.createShape({ type: 'text', x, y, props: {
+                font: 'sans', size: 'm', w: 218, autoSize: false,
+                richText: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] },
+            } })
+        }
+        editor.selectNone()
+        return editor.getCurrentPageShapes().filter(s => s.type === 'text').map(s => String(s.id))
+    }, words)
+    expect(ids).toHaveLength(words.length)
+    const current = await downloadProjection(page)
+    // Even an isolated mask pixel needs a nonzero native segment.
+    expect(current.strokes.every(({ line: { points } }) =>
+        points.some(p => p.x !== points[0]!.x || p.y !== points[0]!.y))).toBe(true)
+    const cells = await compareLabels(page, current.strokes, { left: -262, top: 78, w: 524, h: 426 }, 6, 2)
+    let common = 0, union = 0
+    for (const cell of cells) {
+        common += cell.overlap
+        union += cell.browser + cell.tabletModel - cell.overlap
+    }
+    // At the fixed camera the old Firefox board measured 55% because
+    // several faces used a different baseline from the bundled font.
+    expect(common / union).toBeGreaterThan(0.70)
+    await syncEditor(page)
+    await button(page, 'Close').click()
+    let committed = current
+    await freshEditor(browser, key, 'Scripts', async other => {
+        expect((await downloadProjection(other)).bytes.equals(current.bytes)).toBe(true)
+        for (const [i, id] of ids.entries())
+            await expect(other.locator(`[data-shape-id="${id}"] .tl-text-content`)).toHaveText(words[i]!)
+        await other.evaluate(id => {
+            const { editor } = window as unknown as Debug
+            editor.markHistoryStoppingPoint()
+            editor.updateShape({ id: id as ShapeId, type: 'text', rotation: 0.14, props: { color: 'blue', scale: 1.1 } })
+        }, ids[2]!)
+        const edited = await downloadProjection(other)
+        expect(edited.strokes.some(s => s.argb === 0xff4465e9)).toBe(true)
+        const paint = (page: typeof current) => taskPage(page).map(({ line, argb }) => ({ line, argb }))
+        await other.evaluate(() => { (window as unknown as Debug).editor.undo() })
+        expect(paint(await downloadProjection(other))).toEqual(paint(current))
+        await other.evaluate(() => { (window as unknown as Debug).editor.redo() })
+        committed = await downloadProjection(other)
+        expect(paint(committed)).toEqual(paint(edited))
+    })
+    await freshEditor(browser, key, 'Scripts', async other => {
+        expect(taskPage(await downloadProjection(other))).toEqual(taskPage(committed))
+        await expect(other.locator(`[data-shape-id="${ids[2]}"] .tl-text-content`)).toHaveText(words[2]!)
+    })
+})
+
+test('File and preview explain single-color canvas ink without changing emoji after reload', async ({ page, browser }) => {
+    test.setTimeout(180_000)
+    const key = await createLibrary(page)
+    await createItem(page, 'Color glyphs')
+    await openEditor(page, 'Color glyphs')
+    const notice = /Color emoji and symbols use one ink color/
+    async function check(tab: Page, visible: boolean) {
+        await tab.getByTestId('main-menu.button').click()
+        await tab.getByRole('menuitem', { name: 'File', exact: true }).hover()
+        const item = tab.getByRole('menuitem', { name: 'Download .rm (reMarkable)' })
+        await expect(item).toBeVisible()
+        if (visible) {
+            await expect(item).toHaveAccessibleDescription(notice)
+            await expect(tab.getByRole('note').filter({ hasText: notice })).toBeVisible()
+        } else {
+            await expect(item).not.toHaveAccessibleDescription(notice)
+            await expect(tab.getByRole('note').filter({ hasText: notice })).toHaveCount(0)
+        }
+        await tab.getByRole('menuitem', { name: 'Paper Pro preview', exact: true }).click()
+        const dialog = tab.getByRole('dialog', { name: 'Paper Pro preview' })
+        await expect(dialog.getByRole('img', { name: 'Saved Paper Pro page' })).toBeVisible()
+        if (visible) await expect(dialog.getByRole('status')).toContainText(notice)
+        else await expect(dialog.getByRole('status')).not.toContainText(notice)
+        await dialog.getByTestId('dialog.close').click()
+        await expect(dialog).toBeHidden()
+    }
+    await check(page, false)
+    const text = '日本語🌎'
+    await page.evaluate(text => {
+        const editor = (window as unknown as Debug).editor
+        editor.createShape({ type: 'text', x: -120, y: 95, props: {
+            font: 'sans', color: 'blue', size: 'm', w: 215, autoSize: false,
+            richText: { type: 'doc', content: [{ type: 'paragraph', content: [{
+                type: 'text', text, marks: [{ type: 'underline' }, { type: 'strike' }],
+            }] }] },
+        } })
+        editor.selectNone()
+    }, text)
+    await check(page, true)
+    const before = await downloadProjection(page)
+    expect(before.strokes.length).toBeGreaterThan(8)
+    expect(before.strokes.every(s => s.argb === 0xff4465e9)).toBe(true)
+    await syncEditor(page)
+    await button(page, 'Close').click()
+    await freshEditor(browser, key, 'Color glyphs', async other => {
+        await expect(other.locator('[data-shape-type=text] .tl-text-content')).toHaveText(text)
+        await check(other, true)
+        expect((await downloadProjection(other)).bytes.equals(before.bytes)).toBe(true)
+    })
+})

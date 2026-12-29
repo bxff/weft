@@ -362,6 +362,24 @@ test('a connected letter erases in one stroke while a detached dot still require
     await expect(text).toHaveCount(0)
 })
 
+test('erasing a connected fallback letter leaves the preceding native letter editable', async ({ page, baseURL }) => {
+    const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, 'Fallback', { generated: true })
+    await createItem(page, 'Fallback')
+    await open()
+    // The Hebrew samekh has a counter. The draw face delegates it to the browser.
+    await addText(page, 'Bס')
+    const initial = await snapshot()
+    const { partial, erased } = await erase(initial, 'erase-glyphs', 1)
+    expect(erased[1]).toHaveLength(1)
+    expect(partial.layers[0]!.lines).toHaveLength(1)
+    await expect(text).toHaveText('B')
+    await expect(actions).toHaveCount(0)
+    await close()
+    await open()
+    expect(await snapshot()).toEqual(partial)
+    await expect(text).toHaveText('B')
+})
+
 test('shorten a suffix, review a hole, re-attach once and then keep a later erase', async ({ page, baseURL }) => {
     const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, 'Label', { generated: true })
     await createItem(page, 'Label')

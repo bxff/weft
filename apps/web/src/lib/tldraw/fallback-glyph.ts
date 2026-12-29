@@ -1,8 +1,7 @@
 import { glyphClusters, type MeasuredSpan } from '@weft/rm-ink'
+import { traceMask } from './fallback-paths'
 
-type Run = { text: string; left: number; right: number; first: MeasuredSpan }
-type Point = { x: number; y: number }
-type Row = { left: number; right: number; path: Point[] }
+type Run = { text: string; left: number; right: number; first: MeasuredSpan; cells: MeasuredSpan[] }
 
 /** OpenType exposes the bundled face, while a browser also draws with its
  * fallback faces. Sample only runs whose outlines the bundled face lacks.
@@ -35,9 +34,39 @@ export function measureFallbackInk(
         if (previous && (previous.first.baseline !== cells[0]!.baseline || run.length >= 128 ||
             left > previous.right + 1 || right < previous.left - 1)) finish()
         for (const cell of cells) cell.fallback = { width: 0, paths: [] }
-        run.push({ text: segment, left, right, first: cells[0]! })
+        run.push({ text: segment, left, right, first: cells[0]!, cells })
     }
     finish()
+}
+
+// Range boxes can expand to fit a fallback face, while Canvas still
+// reports the ascent of the bundled Latin face. Measure a baseline on
+// an isolated copy so a marker cannot split the visible text or affect
+// its shaping and line breaks.
+function baselineFor(probe: CanvasRenderingContext2D, text: string, first: MeasuredSpan, scale: number) {
+    const fallback = first.baseline!
+    const metrics = probe.measureText('Hg')
+    if (!(first.h > (metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent) * scale)) return fallback
+    const doc = probe.canvas.ownerDocument
+    const box = doc.createElement('span')
+    box.style.cssText = 'position:fixed;visibility:hidden;left:0;top:0;white-space:pre;'
+    box.style.font = probe.font
+    box.dir = 'auto'
+    const sample = doc.createTextNode(text)
+    const marker = doc.createElement('span')
+    marker.style.cssText = 'display:inline-block;width:0;height:0;overflow:hidden;vertical-align:baseline;'
+    box.append(sample, marker)
+    doc.body.appendChild(box)
+    try {
+        const range = doc.createRange()
+        range.selectNodeContents(sample)
+        const rect = range.getBoundingClientRect()
+        if (Math.abs(rect.height * scale - first.h) > 0.01) return fallback
+        const ascent = marker.getBoundingClientRect().top - rect.top
+        return ascent > 0 && ascent <= rect.height ? first.y + ascent * scale : fallback
+    } finally {
+        box.remove()
+    }
 }
 
 function draw(probe: CanvasRenderingContext2D, run: Run[], scale: number) {
@@ -46,7 +75,10 @@ function draw(probe: CanvasRenderingContext2D, run: Run[], scale: number) {
     if (rtl) run.reverse()
     const { first, left } = run[0]!
     const width = run.at(-1)!.right - left
-    const baseline = first.baseline!
+    const baseline = baselineFor(probe, text, first, scale)
+    // Decoration strokes use each source span's baseline, including the
+    // remaining scalars of a grapheme whose ink belongs to its first span.
+    for (const { cells } of run) for (const cell of cells) cell.baseline = baseline
     const metrics = probe.measureText(text)
     if (!(width > 0 && metrics.width > 0)) return
     // Bound the mask even for a label scaled to a full page. It is a
@@ -70,13 +102,11 @@ function draw(probe: CanvasRenderingContext2D, run: Run[], scale: number) {
     for (const [i, cell] of run.entries()) {
         const end = i === run.length - 1 ? canvas.width : Math.round((cell.right - left) * density)
         const mask = cell.first.fallback!
-        mask.width = 1.12 / density
-        let previous: Row[] = []
-        // Join only overlapping adjacent spans. A connecting pen segment
-        // cannot cross a hole or paint through a neighboring character.
+        mask.width = 1 / density
+        const spans: [number, number][][] = []
         for (let row = 0; row < canvas.height; row++) {
-            const y = baseline - ascent + (row + 0.5) / density
-            const rows: Row[] = []
+            const runs: [number, number][] = []
+            spans.push(runs)
             const filled = (x: number) => {
                 if (x >= end) return false
                 const offset = 4 * (row * canvas.width + x)
@@ -87,23 +117,19 @@ function draw(probe: CanvasRenderingContext2D, run: Run[], scale: number) {
                 if (!filled(x)) { x++; continue }
                 const begin = x
                 while (filled(x)) x++
-                const lo = left + (begin + 0.5) / density, hi = left + (x - 0.5) / density
-                const k = previous.findIndex(r => r.right >= lo && r.left <= hi)
-                const match = k < 0 ? undefined : previous.splice(k, 1)[0]
-                const path = match?.path ?? []
-                if (!match) mask.paths.push(path)
-                else {
-                    const last = path.at(-1)!
-                    const pivot = Math.min(Math.min(hi, match.right), Math.max(lo, match.left, last.x))
-                    if (last.x !== pivot) path.push({ x: pivot, y: last.y })
-                    path.push({ x: pivot, y })
-                }
-                const reverse = (row & 1) !== 0
-                path.push({ x: reverse ? hi : lo, y }, { x: reverse ? lo : hi, y })
-                rows.push({ left: lo, right: hi, path })
+                runs.push([begin, x - 1])
             }
-            previous = rows
         }
+        mask.paths = traceMask(spans).map(path => {
+            const placed = path.map(p => ({
+                x: left + (p.x + 0.5) / density, y: baseline - ascent + (p.y + 0.5) / density,
+            }))
+            if (placed.length !== 1) return placed
+            // Two identical points have no native length. Keep the cap
+            // centered inside this isolated pixel after wire rounding.
+            const { x, y } = placed[0]!
+            return [{ x: x - 0.01, y }, { x: x + 0.01, y }]
+        })
         col = end
     }
 }

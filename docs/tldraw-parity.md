@@ -285,6 +285,29 @@ Both sets of downloads were rendered against the **original** Chromium crops at 
 
 The [partial erase control](../e2e/editor-bindings.spec.ts) edits a downloaded revision through a simulated tablet client. Deleting the final B shortens the editable text. Removing just one mark from the i requires review, and choosing **Keep as ink** retains every surviving mark on reopen. Newly projected CLI geometry also checks the whole stored pen radius against the rotated box. It refuses to write a letter that only fits by its centerline.
 
+### Letters supplied by the browser
+
+When the bundled typeface has no outline for a character, the browser shapes the run. Weft samples it in memory and draws one native pen path per connected region **within each grapheme cell**, before clipping and native limits. It follows adjoining rows only where both contain ink. A stem can be retraced to reach another branch. Holes, detached dots and separate characters must stay separate. Native pens have no general filled font outline. These labels retain editable rich text in Weft and erasable strokes on the tablet. The stock text column below is a separate tool. File and Paper Pro preview explain the distinction when a page contains canvas text. Multicolor symbols and emoji become single-color ink and can lose interior detail. Weft retains the original characters.
+
+The [mask test](../apps/web/src/lib/tldraw/fallback-paths.test.ts) compares all 65,536 four-by-four masks with an independent pixel flood fill. It checks coverage and separation of the sampled pixels. It cannot establish font fidelity, nib coverage or rendering outside the samples. For a taller fallback line box, the browser measures the baseline on a temporary copy of the text and uses the result only if the heights agree. The ink, underline and strike all follow that baseline.
+
+The [twelve-word board](../e2e/shape-typography.spec.ts) includes Hebrew, Arabic, Japanese, Hindi, Chinese, Korean, Thai and Malayalam. Each before and after pair had byte-identical SDK screenshots and cameras. Overlap compares browser and **modeled** native foreground at green below 170. The last column is mean absolute channel error out of 255.
+
+| Browser | Live strokes | Points | Download bytes | Overlap | Channel error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Chromium | 204 → 81 | 8,475 → 7,430 | 133,280 → 109,894 | 74.92% → 76.07% | 1.674 → 1.694 |
+| Firefox | 208 → 78 | 8,306 → 7,342 | 131,202 → 108,455 | 55.45% → 75.78% | 2.895 → 1.655 |
+| WebKit | 193 → 92 | 8,621 → 7,468 | 134,532 → 111,185 | 75.32% → 77.51% | 1.834 → 1.815 |
+
+Across these three downloads, 605 strokes became 251 and 399,014 bytes became 329,534. The revised boards had zero foreground misses or extras beyond two pixels. Chromium's mean channel error rose slightly. Individual words still differ. The weakest WebKit cell had 56.2% overlap. Local fonts, shaping and color emoji can vary.
+
+The three browsers also reloaded the original characters, changed one label's color, scale and rotation, checked Undo and Redo and reopened the result. A [simulated device erase](../e2e/editor-bindings.spec.ts) removed a connected Hebrew letter in one stroke while keeping the preceding B editable. A decorated Japanese label with a color globe retained its text and pen color on reopen. All three engines showed the warning with that label and omitted it on a blank page. A saved stock reader and writer preserved 2,260 live strokes and their custom color fields in 42 downloads across five workflows, including repeat saves.
+
+```sh
+bun --no-env-file test apps/web/src/lib/tldraw/fallback-paths.test.ts
+bunx playwright test e2e/shape-typography.spec.ts e2e/editor-bindings.spec.ts --grep 'fallback words|connected fallback letter|single-color canvas ink' --browser=all --workers=1
+```
+
 ### Checking text
 
 Run the [layout comparison](../apps/web/bench/label-layout.ts) after the production web build. It mounts the installed SDK and the production stylesheet in separate contexts. It compares positions and dimensions for each character with the visible SDK DOM. Missing shapes or changed character counts fail the run. [Browser tests](../e2e/shape-typography.spec.ts) separately create a library and notebook, use the File menu, check native marks, edit in another browser profile and reload again.
