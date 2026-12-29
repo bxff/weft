@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test'
-import { Mat, TextShapeUtil, toRichText } from 'tldraw'
+import { createShapeId, Mat, TextShapeUtil, toRichText, type TLPageId } from 'tldraw'
 import { itemRefKey, RefResolver, type OverlayShape } from '@weft/sync-engine'
 import { crdtIdKey, END_MARKER, Pen, PenColor, RmDocument, type Line } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
+import { pdfHighlightRecord } from './PdfHighlightShapeUtil'
 import { StudioController } from './controller'
 import { addInkGroup } from '../../../../../fixtures/text-group'
 
@@ -242,4 +243,47 @@ test('a saved eraser follows text offsets and stays out of the editable shape bi
     doc.tombstone(erase.itemId)
     controller.session.document = RmDocument.parse(doc.serialize())
     expect(controller.paperProInkScene().strokes).toHaveLength(1)
+})
+
+test('a PDF keeps its native highlights in the erase snapshot while SDK overlays stay editable', () => {
+    const authorUuid = '88d9ec19-979a-4d44-8056-bfd889d42f93'
+    const doc = RmDocument.empty(authorUuid)
+    const parentId = addInkGroup(doc, authorUuid).nodeId
+    const line: Line = {
+        kind: 'line', tool: Pen.MARKER_2, color: PenColor.WHITE, thicknessScale: 2, startingLength: 0,
+        timestamp: END_MARKER, moveId: null,
+        points: [10, 70].map(x => ({ x, y: 50, speed: 0, width: 40, direction: 0, pressure: 128 })),
+    }
+    const mark = doc.appendLine(line, { authorUuid, parentId })
+    const stub = doc.appendLine(line, { authorUuid, parentId })
+    const { line: _removed, ...base } = stub
+    const glyph = { kind: 'glyphRange' as const, start: 0, length: 1, text: 'x', color: PenColor.GREEN,
+        rectangles: [{ x: 12, y: 32, w: 20, h: 16 }] }
+    doc.blocks[doc.blocks.indexOf(stub)] = { ...base, type: 'sceneGlyphItem', glyph }
+    doc.appendLine({ ...line, tool: Pen.ERASER, color: PenColor.BLACK }, { authorUuid, parentId })
+    const initial = doc.serialize()
+    const resolver = new RefResolver(doc)
+    const key = itemRefKey(resolver.toRef(mark.itemId)!)
+    const highlightKey = itemRefKey(resolver.toRef(stub.itemId)!)
+    const shape = { id: 'shape:ink', type: 'draw', parentId: 'page:sheet', opacity: 1,
+        x: 0, y: 0, props: { scale: 1, scaleX: 1, scaleY: 1 }, meta: {} }
+    const highlight = { ...pdfHighlightRecord(createShapeId('highlight'), glyph, undefined, { dx: 3, dy: 4 }, 'page:sheet' as TLPageId)!,
+        opacity: 1, rotation: 0 }
+    const overlay = { id: 'shape:sdk', type: 'geo', opacity: 1, meta: {} }
+    const shapes = [shape, highlight, overlay]
+    const controller = Object.assign(Object.create(StudioController.prototype), {
+        session: { document: doc }, editor: { getCurrentPageShapesSorted: () => shapes },
+        inkShapes: new Map([[key, shape.id], [highlightKey, highlight.id]]), inkLineSources: new Map([[key, mark.line]]),
+        inkShapeOff: new Map([[key, { dx: 0, dy: 0, x: 0, y: 0 }]]),
+        nativePlacements: new WeakMap(), dragSources: new WeakMap(), isLayerHidden: () => false,
+        anchorOffsetByItem: () => new Map(),
+    })
+    const { strokes, highlights } = controller.paperProInkScene(false, true)
+    expect(strokes.map((s: { line: Line }) => s.line.tool)).toEqual([Pen.MARKER_2, Pen.ERASER])
+    expect(highlights).toEqual([{ before: 1, fill: highlight.props.fill, layer: strokes[0].layer,
+        layerBounds: strokes[0].layerBounds, rectangles: [{ x: 15, y: 36, w: 20, h: 16 }] }])
+    expect(strokes[1].layer).toBe(crdtIdKey(parentId))
+    shapes.splice(1, 2, overlay, highlight)
+    expect(controller.paperProInkScene(false, true)).toBeUndefined()
+    expect(doc.serialize()).toEqual(initial)
 })

@@ -5,6 +5,7 @@
 
 import { needsTextPaint, sheetScaleOverText } from './ink-over-text'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
+import type { InkHighlight } from './pdf-ink'
 import { isSavedEditTool, walkPagePaint, placeNativeLine, readViewerInkArgb, paperProMaskColor, supportsPaperProStroke, type NativeStroke } from '@weft/rm-ink/paper-pro'
 
 import {
@@ -1362,8 +1363,9 @@ export class StudioController {
     }
 
     /** Original native records for an ordered ink layer beneath ordinary shapes. */
-    paperProInkScene(withTextPaint = false): {
+    paperProInkScene(withTextPaint = false, withPaper = false): {
         strokes: PaintStroke[]
+        highlights?: InkHighlight[]
         foreground?: { rgb?: number; zIndex: number; minScale?: number }
         textZIndex?: number
     } | undefined {
@@ -1373,7 +1375,9 @@ export class StudioController {
         const colors = this.nativeColors(document)
         const strokes: PaintStroke[] = []
         const erasers = this.paintColors?.erasers
-        const byKey = erasers && new Map<string, PaintStroke>()
+        const byKey = (erasers || withPaper) && new Map<string, PaintStroke>()
+        const glyphs = withPaper ? new Map<string, PdfHighlightShape>() : undefined
+        const highlights = withPaper ? [] as InkHighlight[] : undefined
         let aboveInk = false
         let textBelow: DeviceTextShape | undefined
         let firstInk: TLShapeId | undefined
@@ -1383,14 +1387,22 @@ export class StudioController {
             const line = key && this.inkLineSources.get(key)
             if (!line) {
                 if (shape.meta.rmBrush) return
+                if (glyphs && shape.type === 'pdf-highlight') {
+                    if (!key || aboveInk || !isPageId(shape.parentId) || shape.rotation || shape.opacity !== 1 ||
+                        !shape.isLocked || shape.meta.weftReadOnlyNative !== true) return
+                    glyphs.set(key, shape)
+                    firstInk ??= shape.id
+                    continue
+                }
                 // Blank paragraph and heading records carry native ink anchors even
                 // when the column has no glyphs, list markers or other paint.
                 if (shape.type === 'device-text' && !needsTextPaint(shape.props.richText)) continue
                 if (shape.type === 'device-text' && !firstInk) {
+                    if (withPaper && aboveInk) return
                     textBelow = shape
                     continue
                 }
-                if (textBelow) return
+                if (textBelow && !withTextPaint) return
                 aboveInk = true
                 continue
             }
@@ -1425,14 +1437,26 @@ export class StudioController {
             if (byKey) byKey.set(key, stroke)
             else strokes.push(stroke)
         }
-        if (erasers && byKey) {
+        if (byKey) {
             // Saved erasers and edit overlays have no editable SDK shape. Interleave them with
             // the live placements before the worker applies its viewport.
             const offsets = this.anchorOffsetByItem()
+            const resolver = erasers?.resolver ?? new RefResolver(document)
             let unsupported = false
-            walkPagePaint(erasers.root, (_, id, item, snapshot) => {
+            walkPagePaint(erasers?.root ?? document.tree('display').root, (_, id, item, snapshot) => {
+                const ref = resolver.toRef(id)
+                if (item.kind === 'glyphRange' && ref && glyphs && highlights) {
+                    const key = itemRefKey(ref)
+                    const shape = glyphs.get(key)
+                    if (!shape) return
+                    glyphs.delete(key)
+                    const { dx, dy } = shapeAnchor(shape)
+                    const rectangles = item.rectangles.filter(drawableRect).map(r => ({ ...r, x: r.x + dx, y: r.y + dy }))
+                    highlights.push({ before: strokes.length, fill: shape.props.fill, rectangles, ...snapshot })
+                    return { left: shape.x / RM_SCALE, top: shape.y / RM_SCALE,
+                        right: (shape.x + shape.props.w) / RM_SCALE, bottom: (shape.y + shape.props.h) / RM_SCALE }
+                }
                 if (item.kind !== 'line') return
-                const ref = erasers.resolver.toRef(id)
                 if (isSavedEditTool(item.tool)) {
                     if (!ref || !supportsPaperProStroke(item, colors.get(itemRefKey(ref)))) {
                         unsupported = true
@@ -1455,7 +1479,7 @@ export class StudioController {
                 strokes.push(Object.assign(stroke, snapshot))
                 return stroke.line
             })
-            if (unsupported) return
+            if (unsupported || glyphs?.size) return
             // An in-flight write may already have a shape and a provisional ID.
             for (const stroke of byKey.values()) strokes.push(stroke)
         }
@@ -1463,8 +1487,10 @@ export class StudioController {
             if (!textBelow) return
             const text = this.editor.getRenderingShapes().find(shape => shape.id === 'shape:device-text')
             if (!text) return
-            return { strokes, textZIndex: text.index }
+            return { strokes, highlights, textZIndex: text.index }
         }
+        // A PDF viewport is opaque. Never cover an unprojected SDK text layer.
+        if (withPaper) return textBelow ? undefined : { strokes, highlights }
         if (!textBelow || !firstInk) return { strokes }
         const slot = this.editor.getRenderingShapes().find(s => s.id === firstInk)
         if (!slot) return

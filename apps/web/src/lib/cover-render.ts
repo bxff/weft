@@ -8,9 +8,9 @@ import { NotebookPdf, whileOpen } from './pdf-render'
 import { imageFaces, imageFrame } from './tldraw/image-texture'
 import { PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
 import { paragraphsToRichText } from './tldraw/device-text-richtext'
-import { buildSvgLines, checkboxBounds, checkmarkPath, EMPTY_CHECKBOX_PATH,
-    STRIKE_RISE_INK, STRIKE_WIDTH_INK } from './tldraw/device-text-svg'
-import { MARKER_BASELINE_DROP_INK, nativeTextFontSpecs } from './tldraw/text-metrics'
+import { buildSvgLines } from './tldraw/device-text-svg'
+import { paintTextRows } from './tldraw/device-text-canvas'
+import { nativeTextFontSpecs } from './tldraw/text-metrics'
 import { computeAnchorOffsets, displayParagraphs } from './tldraw/text-anchor-layout'
 
 type Context = CanvasRenderingContext2D
@@ -23,45 +23,7 @@ async function textLayout(doc: RmDocument) {
     const paragraphs = displayParagraphs(text)
     await Promise.all([...nativeTextFontSpecs(paragraphs)].map(font => document.fonts.load(font).catch(() => {})))
     const lines = buildSvgLines(paragraphsToRichText(paragraphs), text.width)
-    return (ctx: Context) => {
-        ctx.save()
-        ctx.translate(text.posX, text.posY)
-        ctx.fillStyle = ctx.strokeStyle = '#000'
-        for (const line of lines) {
-            const { y, family, emInk, marker, checkbox, strike } = line
-            if (marker) {
-                ctx.font = emInk + 'px ' + family
-                ctx.fillText(marker.text, marker.x, y + MARKER_BASELINE_DROP_INK)
-            }
-            if (checkbox) {
-                const { top, size } = checkboxBounds(line)
-                ctx.save()
-                if (checkbox.checked) {
-                    ctx.fillRect(checkbox.x, top, size, size)
-                    ctx.strokeStyle = '#fff'
-                    ctx.lineWidth = 2.5
-                    ctx.lineJoin = ctx.lineCap = 'round'
-                    ctx.stroke(new Path2D(checkmarkPath(checkbox.x, top, size)))
-                } else {
-                    ctx.translate(checkbox.x, top)
-                    ctx.scale(size / 64, size / 64)
-                    ctx.fill(new Path2D(EMPTY_CHECKBOX_PATH), 'evenodd')
-                }
-                ctx.restore()
-            }
-            for (const run of line.runs) {
-                ctx.font = (run.italic ? 'italic ' : '') + (run.bold ? 700 : line.weight) + ' ' + emInk + 'px ' + family
-                if (run.xs.length === 1) ctx.fillText(run.text, run.xs[0]!, y)
-                else {
-                    const chars = Array.from(run.text)
-                    run.xs.forEach((x, i) => ctx.fillText(chars[i]!, x, y))
-                }
-            }
-            if (strike) ctx.fillRect(strike.x0, y - STRIKE_RISE_INK - STRIKE_WIDTH_INK / 2,
-                strike.x1 - strike.x0, STRIKE_WIDTH_INK)
-        }
-        ctx.restore()
-    }
+    return (ctx: Context) => paintTextRows(ctx, lines, text.posX, text.posY)
 }
 
 async function photo(contexts: Context[], item: Photo, read: Parameters<CoverRenderer>[1], signal: AbortSignal) {

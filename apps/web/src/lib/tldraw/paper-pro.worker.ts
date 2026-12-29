@@ -1,3 +1,4 @@
+import { paperViewport, type InkPaper, type InkHighlight } from './pdf-ink'
 import { inkBitmapWriter, presentOnSheet } from './ink-bitmap'
 import { paintReturnedInk, returnSurface } from './return-ink'
 import { sameSnapshot, hasPaperProGrain, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
@@ -9,10 +10,12 @@ import type { NotesTextPaint, NotesFacePhase } from './native-notes-text'
 import type { NativeNotesRaster } from './native-font-profile'
 
 export type PackedStroke = { line: Omit<Line, 'points'>; points: Float64Array }
-type Scene = { revision: number; foreground?: number; notes?: NotesTextPaint; order: (Omit<NativeStroke, 'line'> & { id: number })[]; insert: { id: number; stroke: PackedStroke }[] }
+type Scene = { revision: number; highlights?: InkHighlight[]; foreground?: number; notes?: NotesTextPaint; order: (Omit<NativeStroke, 'line'> & { id: number })[]; insert: { id: number; stroke: PackedStroke }[] }
 export type NotesCamera = NativeCamera & { facePhases?: Record<string, NotesFacePhase> }
-type RasterRequest = Scene | { id: number; camera: NotesCamera; skipEmpty?: boolean; liveInk?: boolean; retain?: { baseId?: number } }
-export type InkRequest = RasterRequest | { primeNotesRaster: NativeNotesRaster }
+type RasterRequest = Scene | { id: number; camera: NotesCamera; paperText?: ImageBitmap; skipEmpty?: boolean; liveInk?: boolean; retain?: { baseId?: number } }
+export type InkRequest = RasterRequest | { primeNotesRaster: NativeNotesRaster } | { paper: InkPaper }
+let paper: InkPaper | undefined
+let highlights: InkHighlight[] = []
 type Entry = { line: Line; left: number; right: number; top: number; bottom: number }
 let foreground: number | undefined
 let notes: NotesTextPaint | undefined
@@ -121,8 +124,10 @@ async function drawBrowserGlyphs(frame: ImageData, text: NotesTextPaint, x: numb
         for (let from = row * tileWidth * 4 + 3; from < end; from += 4, to += 4) {
             const coverage = overlay[from]!
             if (!coverage) continue
-            const gray = Math.round(frame.data[to]! * (255 - coverage) / 255)
-            frame.data.fill(gray, to, to + 3)
+            if (paper) {
+                for (let c = to; c < to + 3; c++)
+                    frame.data[c] = Math.round(frame.data[c]! * (255 - coverage) / 255)
+            } else frame.data.fill(Math.round(frame.data[to]! * (255 - coverage) / 255), to, to + 3)
         }
     }
     return frame
@@ -150,7 +155,7 @@ function glyphRaster(config: NativeNotesRaster) {
     return drawNativeText
 }
 
-async function paintNotes(text: NotesTextPaint, camera: NotesCamera, retain?: { id: number; baseId?: number }) {
+async function paintNotes(text: NotesTextPaint, camera: NotesCamera, retain?: { id: number; baseId?: number }, backing?: ImageData) {
     const { textOrigin } = text
     const rasterizer = glyphRaster(text.raster)
     const { scale } = camera
@@ -179,7 +184,7 @@ async function paintNotes(text: NotesTextPaint, camera: NotesCamera, retain?: { 
         Object.entries(captured).filter(([font]) => activeFaces?.has(font)),
     )
     const raster = await rasterizer({
-        rows, fitRows, boxes, missingGlyphs: text.raster.missingGlyphs, textOrigin, camera, w: width, h: height, scale, retain,
+        rows, fitRows, boxes, missingGlyphs: text.raster.missingGlyphs, textOrigin, camera, w: width, h: height, scale, retain, backing,
         measuredGlyphPhases: phases ?? {},
     })
     if (raster.frame && text.browserGlyphs.length) await drawBrowserGlyphs(raster.frame, text, baseX, baseY, scale)
@@ -310,6 +315,7 @@ async function paintLiveInk(id: number, view: NotesCamera) {
 
 async function onInkRequest(data: RasterRequest) {
     if ('order' in data) {
+        highlights = data.highlights ?? []
         foreground = data.foreground
         notes = data.notes
         for (const { id, stroke } of data.insert) lines.set(id, unpack(stroke))
@@ -330,6 +336,15 @@ async function onInkRequest(data: RasterRequest) {
     }
     const { camera, id } = data
     try {
+        if (paper) {
+            const started = performance.now()
+            const surface = paperViewport(paper, camera, data.paperText)
+            if (notes) await paintNotes(notes, camera, undefined, surface.frame)
+            const pixels = surface.compose(scene, highlights)
+            self.postMessage({ id, pixels, notes: !!notes || !!data.paperText, paintMs: performance.now() - started,
+                workerAt: performance.timeOrigin + started }, { transfer: [pixels.buffer] })
+            return
+        }
         if (data.liveInk && !notes) {
             noteBase = undefined
             retainedInk = undefined
@@ -395,6 +410,11 @@ async function onInkRequest(data: RasterRequest) {
 }
 
 self.onmessage = ({ data }: MessageEvent<InkRequest>) => {
+    if ('paper' in data) {
+        paper?.bitmap.close()
+        paper = data.paper
+        return
+    }
     if ('primeNotesRaster' in data) {
         // The actual paint request reports initialization errors through the
         // ordinary fallback. Priming must never publish an empty frame.

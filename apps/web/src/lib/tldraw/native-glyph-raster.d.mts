@@ -13,6 +13,7 @@ export function createGlyphRaster(config: { wasmUrl: string; fontUrl: (font: str
         camera: Point
         w: number
         h: number
+        backing?: ImageData
         scale: number
         retain?: { id: number; baseId?: number }
         measuredGlyphPhases: Record<string, FacePhase>

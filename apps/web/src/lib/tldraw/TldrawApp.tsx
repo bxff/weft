@@ -506,8 +506,8 @@ function CanvasPageChrome() {
     const blank = !!page && !!controller?.hasBlankInkPage()
     return <>
         {page && <PageChrome {...page} />}
-        {controller && (!page || blank) &&
-            <PaperProInk controller={controller} confirmedBlank={blank} />}
+        {controller && (!page || blank || page.visiblePdf) &&
+            <PaperProInk controller={controller} confirmedBlank={blank} paper={page?.visiblePdf} />}
         {page && <TabletWidthGuides geo={page.geo} />}
     </>
 }

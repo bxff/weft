@@ -188,8 +188,19 @@ export function createGlyphRaster({wasmUrl, fontUrl, weights}) {
       masks:renderedMasks, init:loaded-start}
     if (!bounds) return {frame:null, region:null, baseId, ...metrics}
     const width = bounds.right - bounds.left
-    const frame = new ImageData(width, bounds.bottom - bounds.top)
-    frame.data.fill(255)
+    const frame = data.backing ?? new ImageData(width, bounds.bottom - bounds.top)
+    if (!data.backing) frame.data.fill(255)
+    else if (retain || frame.width !== w || frame.height !== h) throw Error('Expected full-page glyph backing')
+    function ink(pos, coverage) {
+      const inverse = 255 - coverage
+      if (data.backing) {
+        for (let c = pos; c < pos + 3; c++)
+          frame.data[c] = Math.round(frame.data[c] * inverse / 255)
+      } else {
+        const gray = Math.round(frame.data[pos] * inverse / 255)
+        frame.data[pos] = frame.data[pos + 1] = frame.data[pos + 2] = gray
+      }
+    }
     for (const paint of paints) {
       const {mask,x,y} = paint
       const left = Math.max(paint.left, bounds.left)
@@ -200,10 +211,7 @@ export function createGlyphRaster({wasmUrl, fontUrl, weights}) {
         let offset = ((dy - bounds.top) * width + left - bounds.left) * 4
         let source = (dy - y) * mask.width + left - x
         for (let dx = left; dx < right; dx++, offset += 4, source++) {
-          const gray = Math.round(frame.data[offset] * (255 - mask.pixels[source]) / 255)
-          frame.data[offset] = gray
-          frame.data[offset + 1] = gray
-          frame.data[offset + 2] = gray
+          ink(offset, mask.pixels[source])
         }
       }
     }
@@ -256,10 +264,7 @@ export function createGlyphRaster({wasmUrl, fontUrl, weights}) {
         for (let y = top; y < bottom; y++) {
           for (let x = left; x < right; x++) {
             const pos = ((y - bounds.top) * width + x - bounds.left) * 4
-            const gray = Math.round(frame.data[pos] * (255 - buf[(y-y0)*bw+x-x0]) / 255)
-            frame.data[pos] = gray
-            frame.data[pos + 1] = gray
-            frame.data[pos + 2] = gray
+            ink(pos, buf[(y-y0)*bw+x-x0])
           }
         }
       } finally {

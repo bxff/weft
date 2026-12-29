@@ -20,13 +20,22 @@ test('fractional origins preserve the glyph phase and snap each edge of a strike
         if (!original) Object.defineProperty(globalThis, 'ImageData', {
             configurable: true, value: class {
                 data: Uint8ClampedArray
-                constructor(w: number, h: number) { this.data = new Uint8ClampedArray(w * h * 4) }
+                constructor(readonly width: number, readonly height: number) { this.data = new Uint8ClampedArray(width * height * 4) }
             },
         })
         const red = (frame: ImageData | null) => [...frame!.data.filter((_, i) => i % 4 === 0)]
         expect(red((await draw(1, .58)).frame)).toEqual([255,255,255, 0,0,255, 255,255,255])
         expect((await draw(2, .58)).region).toBeNull()
         expect(red((await draw(3, .48)).frame)).toEqual([0,0,255, 0,0,255, 255,255,255])
+        const backing = new ImageData(3, 3)
+        const paper = [25, 127, 237, 255]
+        for (let i = 0; i < 9; i++) backing.data.set(paper, i * 4)
+        const { frame } = await paint({
+            rows: [], fitRows: [], boxes: [{ x: -1, y: .58, size: 3, height: 1.59375 }],
+            textOrigin: point, camera: point, scale: 1, w: 3, h: 3, measuredGlyphPhases: {}, backing,
+        })
+        expect(frame).toBe(backing)
+        expect(Array.from(frame!.data.slice(12, 24))).toEqual([0, 0, 0, 255, 0, 0, 0, 255, ...paper])
         const letter = { font: 'test', em: 32, ch: 'i', y: 1 }
         const phase = async (x: number) => (await paint({
             rows: [], fitRows: [{ ...letter, x }], boxes: [],

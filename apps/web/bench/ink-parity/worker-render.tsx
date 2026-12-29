@@ -1,3 +1,4 @@
+import { checkPaperSurface } from "./pdf-surface";
 import { createRoot } from "react-dom/client";
 import { atom, EditorProvider, type Editor } from "tldraw";
 import { END_MARKER, PaperProPen, Pen, PenColor, RmDocument, type Line } from "@weft/rm-format";
@@ -116,6 +117,7 @@ window.checkInkWorker = async () => {
     strokes = [...strokes.slice(0, 2), { line: erase, layer: "b", layerBounds }];
     controller.onPaperProInkImported!();
     await frame("erase in next group");
+    await checkPaperSurface();
   } finally {
     root.unmount();
     host.remove();
