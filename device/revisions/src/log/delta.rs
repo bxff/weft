@@ -43,20 +43,10 @@ impl File {
             Self::External(c) => c.digest,
         }
     }
-    fn read(&self, log: &Log, mut fetch: impl FnMut(&str) -> R<Vec<u8>>) -> R<Vec<u8>> {
+    fn read(&self, log: &Log, fetch: impl FnMut(&str) -> R<Vec<u8>>) -> R<Vec<u8>> {
         match self {
             Self::Inline(b) => Ok(b.clone()),
-            Self::External(c) => {
-                if c.ids
-                    .first()
-                    .is_some_and(|id| log.inherited_assets.contains(id))
-                {
-                    if let Some(vault) = &log.linked {
-                        return c.read(vault, ASSET, fetch);
-                    }
-                }
-                c.read(&log.vault, ASSET, &mut fetch)
-            }
+            Self::External(c) => c.read(log.asset_vault(c), ASSET, fetch),
         }
     }
 }
