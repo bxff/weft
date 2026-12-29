@@ -1,3 +1,6 @@
+import { applyOps, type LocalOp } from '../../packages/sync-engine/src/apply-ops'
+import { RefResolver } from '../../packages/sync-engine/src/refs'
+import type { OverlayDocument } from '../../packages/sync-engine/src/types'
 import { flowSeeds } from '../../scripts/flow-seeds'
 import { typedPageFlow } from '../../packages/rm-format/test/typed-page-flow'
 import { nativePage, widthPage } from '../../packages/rm-format/test/column-fixtures'
@@ -218,13 +221,14 @@ for (const seed of flowSeeds(6)) test(`branch edits converge after repeated publ
 
 // Each edit starts from the same observed page. Prepare both saves before
 // receiving either one so they cannot accidentally observe one another.
-function replay(base: Uint8Array, edits: RmDocument[], overlay?: Uint8Array, resume = false) {
+function replay(base: Uint8Array, edits: RmDocument[], overlay?: Uint8Array, resume = false, overlays?: Uint8Array[]) {
     using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
     using log = new ClientLog(vault)
     using blobs = new Blobs()
-    const prepare = (before: Uint8Array | undefined, after: Uint8Array) => {
+    const prepare = (before: Uint8Array | undefined, after: Uint8Array, updated?: Uint8Array) => {
         const batch = new EditSet()
         batch.put(inkKey, before, after)
+        if (updated) batch.put(overlayKey, overlay, updated)
         if (!before && overlay) batch.put(overlayKey, undefined, overlay)
         const seed = Buffer.from(Vault.generate_key()).toString('hex')
         const reservation = { seed, seq: 1, previous: [0, 0], now: 1, generation: 0, kind: 'edit' }
@@ -235,7 +239,7 @@ function replay(base: Uint8Array, edits: RmDocument[], overlay?: Uint8Array, res
         return save
     }
     expect(log.receive(prepare(undefined, base), blobs)).toBe(true)
-    const saves = edits.map(edit => prepare(base, edit.serialize()))
+    const saves = edits.map((edit, i) => prepare(base, edit.serialize(), overlays?.[i]))
     using reverse = log.copy()
     for (const save of saves) expect(log.receive(save, blobs)).toBe(true)
     for (const save of saves.reverse()) expect(reverse.receive(save, blobs)).toBe(true)
@@ -257,6 +261,49 @@ function replay(base: Uint8Array, edits: RmDocument[], overlay?: Uint8Array, res
     }
     return { pending, page, checkpoint, shapes: shapes && JSON.parse(new TextDecoder().decode(shapes)) }
 }
+
+test('concurrent edits retain one complete projection after replay and checkpoint', () => {
+    const encode = (value: OverlayDocument) => new TextEncoder().encode(JSON.stringify(value))
+    const draw = (actor: string, ts: number, positions: [string, number][]): LocalOp => ({
+        type: 'upsert-shape',
+        shape: { shapeId: 'shape:parts', kind: 'geo', props: { positions }, x: 0, y: 0,
+            rotation: 0, renderRevision: String(ts), version: { ts, actor } },
+        parts: positions.map(([partKey, x]) => ({
+            partKey, strokes: [{ color: 'black', points: line(x).points }],
+        })),
+    })
+    const doc = RmDocument.empty(owner)
+    const overlay: OverlayDocument = { shapes: [] }
+    applyOps(doc, overlay, [draw(owner, 1, [['edge', 10], ['first', 20], ['last', 30]])], { authorUuid: owner })
+    const base = doc.serialize()
+    const edit = (authorUuid: string, op: LocalOp) => {
+        const page = RmDocument.parse(base)
+        const shapes = structuredClone(overlay)
+        applyOps(page, shapes, [op], { authorUuid })
+        return { page, data: encode(shapes) }
+    }
+    const other = edit(tablet, draw(tablet, 3, [['edge', 10], ['first', 22], ['last', 30]]))
+    for (const action of ['insert', 'replace', 'delete']) {
+        const parts: [string, number][] = [['first', 20], ['last', 30]]
+        if (action === 'insert') parts.unshift(['fill', 5], ['edge', 10])
+        if (action === 'replace') parts.unshift(['edge', 11])
+        const ours = edit(relay, draw(relay, 2, parts))
+        if (action === 'insert') expect(ours.page.blocks.filter(b => b.type === 'sceneLineItem')).toHaveLength(4)
+        const result = replay(base, [ours.page, other.page], encode(overlay), true, [ours.data, other.data])
+        expect(result.pending).toEqual([])
+        const [winner] = (result.shapes as OverlayDocument).shapes
+        expect(winner?.state).toBe('live')
+        const positions = (winner!.props as { positions: [string, number][] }).positions
+        expect(winner!.rendered.map(p => p.partKey)).toEqual(positions.map(([key]) => key))
+        for (const page of [result.page!, RmDocument.parse(result.checkpoint!)]) {
+            const refs = new RefResolver(page)
+            const marks = [...page.tree().walk()].flatMap(([id, item]) =>
+                item.kind === 'line' ? [{ ref: refs.toRef(id), x: item.points[0]!.x }] : [])
+            expect(marks.map(m => m.ref)).toEqual(winner!.rendered.flatMap(part => part.items))
+            expect(marks.map(m => m.x)).toEqual(positions.map(([, x]) => x))
+        }
+    }
+})
 
 function resolve(base: Uint8Array, local: RmDocument, head: RmDocument, observed = true, assets: string[] = []) {
     return merge_scene(base, local.serialize(), head.serialize(), observed, assets)

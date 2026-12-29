@@ -174,34 +174,39 @@ test('list markers include empty items, nested shapes and editable task boxes af
     await syncEditor(page)
     await button(page, 'Close').click()
     const ticks = (strokes: typeof before) => strokes.filter(s => s.line.points.length === 3)
-    const sameLabel = (strokes: typeof before, checked: boolean) => {
-        expect(strokes.length).toBe(before.length + Number(checked))
-        expect(ticks(strokes).length).toBe(ticks(before).length + Number(checked))
-        // Only the final three ticks of the first Draw list may get new
-        // identities. Everything else, including every other list, is stable.
-        const body = (a: typeof before) => a.filter(({ line }) =>
-            line.points.length !== 3 || line.points[0]!.x * RM_SCALE > -140)
-        expect(body(before)).toHaveLength(before.length - 3)
-        expect(body(strokes)).toEqual(body(before))
-        const paint = (a: typeof before) => a.map(({ line, argb }) => ({ line, argb }))
-        if (!checked) expect(paint(strokes)).toEqual(paint(before))
-    }
     let checked = before
+    const toggle = async (target: Page, prior: typeof before, on: boolean) => {
+        const marks = taskPage(await downloadProjection(target))
+        expect(marks.length).toBe(before.length + Number(on))
+        expect(ticks(marks).length).toBe(ticks(before).length + Number(on))
+        if (on) {
+            const old = new Set(prior.map(mark => itemRefKey(mark.item)))
+            expect(marks.filter(mark => old.has(itemRefKey(mark.item)))).toEqual(prior)
+        } else {
+            // Removing the first tick may retire the three following
+            // ticks of this label. Every letter, box and other list stays.
+            const body = (a: typeof before) => a.filter(({ line }) =>
+                line.points.length !== 3 || line.points[0]!.x * RM_SCALE > -140)
+            expect(body(before)).toHaveLength(before.length - 3)
+            expect(body(marks)).toEqual(body(before))
+            const paint = (a: typeof before) => a.map(({ line, argb }) => ({ line, argb }))
+            expect(paint(marks)).toEqual(paint(before))
+        }
+        return marks
+    }
     await freshEditor(browser, key, 'Tasks', async other => {
         expect(taskPage(await downloadProjection(other))).toEqual(before)
         await toggleTopTask(other, ids[0]!, true)
-        checked = taskPage(await downloadProjection(other))
-        sameLabel(checked, true)
+        checked = await toggle(other, before, true)
         await other.keyboard.press('ControlOrMeta+z')
-        sameLabel(taskPage(await downloadProjection(other)), false)
+        const undone = await toggle(other, checked, false)
         await other.keyboard.press('ControlOrMeta+Shift+z')
-        checked = taskPage(await downloadProjection(other))
-        sameLabel(checked, true)
+        checked = await toggle(other, undone, true)
     })
     await freshEditor(browser, key, 'Tasks', async other => {
         expect(taskPage(await downloadProjection(other))).toEqual(checked)
         await toggleTopTask(other, ids[0]!, false)
-        sameLabel(taskPage(await downloadProjection(other)), false)
+        await toggle(other, checked, false)
     })
 })
 
@@ -541,5 +546,75 @@ test('line controls, invisible text and mixed fallback keep browser layout and o
     await freshEditor(browser, key, 'Controls', async other => {
         await syncEditor(other)
         expect(taskPage(await downloadProjection(other))).toEqual(survivors)
+    })
+})
+
+test('a new fill stays below the original dots and letters through undo, redo and reload', async ({ page, browser }) => {
+    const name = 'Dotted label'
+    const key = await createLibrary(page)
+    await createItem(page, name)
+    await openEditor(page, name)
+    const id = 'shape:dots'
+    const label = (first: string) => ({ type: 'doc', content: [first, '80808080'].map(text =>
+        ({ type: 'paragraph', content: [{ type: 'text', text }] })) })
+    await page.evaluate(({ id, richText }) => {
+        const { editor } = window as unknown as Debug
+        editor.createShape({ id: id as ShapeId, type: 'geo', x: -112, y: 180, props: {
+            geo: 'rectangle', w: 224, h: 132, dash: 'dotted', size: 's', fill: 'none', color: 'blue',
+            font: 'mono', labelColor: 'black', richText,
+        } })
+    }, { id, richText: label('B8080808') })
+    const read = async (target: Page) => taskPage(await downloadProjection(target))
+    const initial = await read(page)
+    expect(initial.length).toBeGreaterThan(70)
+    const paint = (marks: typeof initial) => marks.map(({ line, argb }) => ({ line, argb }))
+    const fill = (target: Page, fill: 'none' | 'solid' | 'pattern') => target.evaluate(({ id, fill }) => {
+        const { editor } = window as unknown as Debug
+        editor.markHistoryStoppingPoint()
+        editor.updateShape({ id: id as ShapeId, type: 'geo', props: { fill } })
+    }, { id, fill })
+    await fill(page, 'solid')
+    const solid = await read(page)
+    expect(solid).toHaveLength(initial.length + 1)
+    expect(solid.slice(1)).toEqual(initial)
+    await page.keyboard.press('ControlOrMeta+z')
+    const undone = await read(page)
+    expect(paint(undone)).toEqual(paint(initial))
+    await page.keyboard.press('ControlOrMeta+Shift+z')
+    const redone = await read(page)
+    expect(paint(redone)).toEqual(paint(solid))
+    expect(redone.slice(1)).toEqual(undone)
+    await syncEditor(page)
+    await button(page, 'Close').click()
+    let patterned = redone
+    await freshEditor(browser, key, name, async other => {
+        expect(await read(other)).toEqual(redone)
+        await fill(other, 'none')
+        const clear = await read(other)
+        expect(paint(clear)).toEqual(paint(initial))
+        await fill(other, 'pattern')
+        patterned = await read(other)
+        expect(patterned.length).toBeGreaterThan(initial.length + 1000)
+        expect(patterned.slice(-clear.length)).toEqual(clear)
+    })
+    await freshEditor(browser, key, name, async other => {
+        expect(await read(other)).toEqual(patterned)
+        await other.evaluate(({ id, richText }) => {
+            const { editor } = window as unknown as Debug
+            const [shape] = editor.getCurrentPageShapes()
+            if (shape?.type !== 'geo' || shape.id !== id || shape.props.fill !== 'pattern') throw Error('Expected editable rectangle')
+            editor.updateShape({ id: shape.id, type: 'geo', props: { richText } })
+        }, { id, richText: label('88080808') })
+        const edited = await read(other)
+        expect(edited).toHaveLength(patterned.length)
+        // A replacement can invalidate later letters when concurrent
+        // writers change different parts. The preceding pattern and dots
+        // are still an unchanged prefix.
+        const start = edited.findIndex((mark, i) => itemRefKey(mark.item) !== itemRefKey(patterned[i]!.item))
+        expect(start).toBeGreaterThan(patterned.length - initial.length)
+        expect(start).toBeLessThan(patterned.length - 10)
+        expect(edited[start]!.line.points).not.toEqual(patterned[start]!.line.points)
+        expect(edited.slice(0, start)).toEqual(patterned.slice(0, start))
+        expect(paint(edited.slice(start + 1))).toEqual(paint(patterned.slice(start + 1)))
     })
 })
