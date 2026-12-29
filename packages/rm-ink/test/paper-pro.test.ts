@@ -368,6 +368,20 @@ test("a Shader join at a pixel centre covers the upper of two adjacent rows", ()
   expect([18, 19].map(y => pixels[4 * (y * view.width + 5)])).toEqual([5, 255]);
 });
 
+test("Shader wraps both directions of a half-turn before stepping the join", () => {
+  const view = { x: 0, y: 0, width: 96, height: 64, scale: 1 };
+  // Reversing one float32 step above or below the pixel centre changes the last covered column.
+  for (const [x, y, from, to, width, speed, col, row, expected] of [
+    [83.5, 32.5 + 2 ** -18, 10, 16, 45, 10, 89, 32, [10, 8, 255]],
+    [35.5, 8.5 - 2 ** -20, -2, -3, 77, 5, 45, 8, [5, 255, 255]],
+  ] as const) {
+    const { line } = stroke(Pen.SHADER, PenColor.BLACK);
+    line.points = [from, 0, to].map(dy => ({ x, y: y + dy, width, speed, pressure: 220, direction: 0 }));
+    const pixels = rasterizePaperProInk([{ line }], view);
+    expect([-1, 0, 1].map(dx => pixels[4 * (row * view.width + col + dx)])).toEqual(expected);
+  }
+});
+
 test("Paper Pro Shader uses the backing bytes of a zero-alpha custom Marker", () => {
   const custom = stroke(Pen.MARKER_2, PenColor.HIGHLIGHT, false, 0x00d65923);
   expect(digest([custom, stroke(Pen.SHADER, PenColor.MAGENTA, true)])).toBe(

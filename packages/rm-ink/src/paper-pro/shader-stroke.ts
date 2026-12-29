@@ -161,10 +161,10 @@ function shaderTileSpans(
   }
   function join(sample: Sample, before: Section, after: Section) {
     let direction = angle(before[0], sample.position);
-    const pi = f32(Math.PI);
     let turn = f32(angle(after[0], sample.position) - direction);
-    if (turn < -pi) turn = f32(turn + 2 * pi);
-    else if (turn > pi) turn = f32(turn - 2 * pi);
+    // A float32 half-turn is just past π. Compare before rounding the full-turn correction.
+    if (turn < -Math.PI) turn = f32(turn + f32(2 * Math.PI));
+    else if (turn > Math.PI) turn = f32(turn - f32(2 * Math.PI));
     if (Math.abs(turn) < f32(Math.PI / 10)) {
       const dot = (u: Position, v: Position) =>
         multiplyAdd(u[0], v[0], f32(u[1] * v[1]));

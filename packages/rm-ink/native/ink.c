@@ -463,14 +463,10 @@ static void join(View *v, Sample s, Section before, Section after) {
         return;
     }
     float a = heading(s, before.l), turn = heading(s, after.l) - a;
-#ifdef WEFT_ROW_COMMANDS
-    double wrap = v->brush==SHADER ? (float)PI : PI;
-#else
-    const double wrap = PI;
-#endif
-    if (turn < -wrap)
+    // Compare in double precision so a float32 half-turn wraps in either direction.
+    if (turn < -PI)
         turn += (float)(2 * PI);
-    else if (turn > wrap)
+    else if (turn > PI)
         turn -= (float)(2 * PI);
 #ifdef WEFT_ROW_COMMANDS
     const int floatAngle = v->brush==SHADER || v->brush==PENCIL;
