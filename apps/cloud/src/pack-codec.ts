@@ -172,23 +172,25 @@ export function proposed(entries: Entry[]) {
   return Array.from(byWriter, ([writer, list]) => ({ writer, wanted: pgRanges(list) }));
 }
 
-// A short tail grows into aligned runs of 16, 32, ... as new saves
-// arrive. Never let a compaction window cross a logical tag block.
+// The last missing slot in an aligned span can arrive anywhere in it.
+// Only propose spans touched by new saves, within one logical tag block.
 export function windows(entries: Entry[]) {
-  const groups: { writer: string; base: number; edits: Range[]; adjacent: Range[] }[] = [];
+  const groups: { writer: string; base: number; edits: Range[]; adjacent: Range[]; parents: Set<string> }[] = [];
   for (const { writer, seq } of entries) {
     const base = block(seq) * SLOTS;
     let group = groups.at(-1);
     if (!group || group.writer !== writer || group.base !== base) {
-      group = { writer, base, edits: [], adjacent: [] };
+      group = { writer, base, edits: [], adjacent: [], parents: new Set() };
       groups.push(group);
     }
-    const slot = seq - base;
-    const span = Math.max(8, slot & -slot);
-    const lo = base + Math.floor((slot - 1) / span) * span;
     group.edits.push([seq, seq]);
-    group.adjacent.push([lo + 1, Math.min(lo + span, base + SLOTS, Number.MAX_SAFE_INTEGER)]);
+    for (let span = 8; span < SLOTS; span *= 2) {
+      const lo = base + Math.floor((seq - base - 1) / span) * span;
+      const hi = Math.min(lo + span, base + SLOTS, Number.MAX_SAFE_INTEGER);
+      if (span === 8) group.adjacent.push([lo + 1, hi]);
+      else group.parents.add(`[${lo + 1},${hi}]`);
+    }
   }
-  return groups.map(({ writer, base, edits, adjacent }) =>
-    ({ writer, base, edits: pgRanges(edits), adjacent: pgRanges(adjacent) }));
+  return groups.map(({ writer, base, edits, adjacent, parents }) =>
+    ({ writer, base, edits: pgRanges(edits), adjacent: pgRanges(adjacent), parents: [...parents] }));
 }
