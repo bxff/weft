@@ -84,10 +84,11 @@ jobs:
               esac
             done
           }
-          # Metadata and bytes propagate independently. If the version takes
-          # four minutes to appear, the archive still gets a full check.
+          # npm listed 0.1.20 and 0.1.21 about 310 seconds after accepting
+          # them. Allow seven minutes for metadata, then check the archive
+          # on its own clock. Both checks return as soon as the file appears.
           wait_for_npm() {
-            local deadline=$((SECONDS + 300)) status
+            local deadline=$((SECONDS + $3)) status
             while (( SECONDS < deadline )); do
               if status=$(fetch_npm "$1" "$2"); then
                 case "$status" in
@@ -104,7 +105,7 @@ jobs:
           status=$(fetch_npm "$registry" version.json)
           case "$status" in
             200) ;;
-            404) publish; wait_for_npm "$registry" version.json ;;
+            404) publish; wait_for_npm "$registry" version.json 420 ;;
             *) echo "Registry lookup returned HTTP $status." >&2; exit 1 ;;
           esac
           if ! jq -e --arg integrity "$integrity" --arg tarball "$tarball" \
@@ -112,6 +113,6 @@ jobs:
             echo "The registry metadata does not match the tested release." >&2
             exit 1
           fi
-          wait_for_npm "$tarball" published.tgz
+          wait_for_npm "$tarball" published.tgz 300
           cmp weft-cli.tgz published.tgz
           echo "Verified @bxff/weft@$version on npm."
