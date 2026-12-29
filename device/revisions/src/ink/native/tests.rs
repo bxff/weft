@@ -615,10 +615,26 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
                 ])
             );
             let erased = erased.write(&table, &table, 0).unwrap();
-            for observed in [false, true] {
-                for (a, b) in [(&twice, &erased), (&erased, &twice)] {
-                    let merged = merge(&bytes, a, b, observed, &[]).unwrap();
-                    assert!(live_lines(&merged).unwrap().is_empty());
+            // Erasing placements 16 and 17 cannot erase the independently
+            // moved 18 and 19, even when both moves name the first pens.
+            let edits = [
+                changes::native_changes(None, &bytes).unwrap(),
+                changes::native_changes(Some(&bytes), &twice).unwrap(),
+                changes::native_changes(Some(&bytes), &erased).unwrap(),
+            ];
+            let signed = changes::native_apply(None, &edits).unwrap();
+            assert_eq!(live_lines(signed.page()), live_lines(&twice));
+            for (a, b) in [(&twice, &erased), (&erased, &twice)] {
+                for merged in [
+                    merge(&bytes, a, b, false, &[]).unwrap(),
+                    merge(&bytes, a, b, true, &[]).unwrap(),
+                    crate::ink::desktop_merge(&bytes, a, b).unwrap(),
+                ] {
+                    assert_eq!(live_lines(&merged), live_lines(signed.page()));
+                    assert_eq!(
+                        reconcile_overlay(&bytes, &merged, &result),
+                        reconcile_overlay(&bytes, &twice, &result)
+                    );
                 }
             }
             let mut linked: serde_json::Value = serde_json::from_slice(overlay).unwrap();
@@ -1890,6 +1906,42 @@ fn desktop_preserves_existing_photos_and_merges_explicit_line_erasures() {
 }
 
 #[test]
+fn desktop_keeps_an_unseen_pen_move_beside_a_photo() {
+    use crate::ink::{desktop_merge, desktop_photos_unchanged, images};
+    let mut base = Writer {
+        data: photo(),
+        ..Writer::default()
+    };
+    let (from, to) = ((1, 16), (2, 17));
+    stroke(&mut base, from, (2, 15), 0, false);
+    let base = base.data;
+    let table = authors(&base).unwrap();
+    let mut page = read(&base);
+    let mut pen = page.items[&from];
+    page.items.insert(from, pen.erase(pen.header));
+    let erased = page.write(&table, &table, 0).unwrap();
+    let Value::Line((data, None), _, None) = pen.value else {
+        unreachable!()
+    };
+    let mut shifted = data.to_vec();
+    shifted[30..34].copy_from_slice(&60f32.to_le_bytes());
+    pen.links.id = to;
+    pen.links.left = from;
+    pen.value = Value::Line((&shifted, None), to, Some(from));
+    page.items.insert(to, pen);
+    page.order.push(Record::Item(to));
+    let moved = page.write(&table, &table, 0).unwrap();
+    for (a, b) in [(&moved, &erased), (&erased, &moved)] {
+        let result = desktop_merge(&base, a, b).unwrap();
+        assert!(desktop_photos_unchanged(&base, &result));
+        assert_eq!(images(&result), images(&base));
+        let joined = read(&result);
+        assert!(joined.items[&from].value == Value::Empty);
+        assert!(joined.items[&to] == pen);
+    }
+}
+
+#[test]
 fn only_active_image_placements_require_a_bound_asset() {
     use crate::ink::images_bound;
     let assets = ["de000000-0000-4000-a000-000000000001.png".to_owned()];
@@ -2342,7 +2394,9 @@ fn first_pen_save_can_reanchor_delivered_ink_before_the_receipt() {
     for (a, b) in [(&save.data, &erased), (&erased, &save.data)] {
         let merged = merge(&target, a, b, true, &[]).unwrap();
         let scene = read(&merged);
-        assert!(scene.items[&to].value == Value::Empty);
+        // The eraser saw the original pen, not its new anchor.
+        assert!(scene.items[&from].value == Value::Empty);
+        assert!(scene.items[&to] == pen);
         assert!(matches!(scene.items[&(2, 38)].value, Value::Line(..)));
     }
 }

@@ -436,8 +436,8 @@ pub(super) fn merge<'a>(
 }
 
 impl<'a> Page<'a> {
-    // A move and a deletion both retire the old ID. When only one side
-    // kept the pen, apply the other side's explicit erase to its successor.
+    // A move and a deletion both retire the old ID. Verify the successor
+    // against that exact predecessor before deciding which erase applies.
     fn follow_erases(
         &mut self,
         base: &Self,
@@ -474,6 +474,11 @@ impl<'a> Page<'a> {
                             && *mark == old.erase(mark.header)
                             && moves.verified.get(&from)?.0 == id,
                     )?;
+                    // The eraser never saw this concurrent placement. Only
+                    // a recheck of an earlier undo can extend the retirement.
+                    if origin != Origin::Recheck {
+                        continue;
+                    }
                 }
                 // A later checkpoint can already contain either retirement.
                 // Only a match against a live predecessor can authorize it.

@@ -129,16 +129,39 @@ test('a changed photo register requires a new stamp and must come from stock', (
     expect(pens(joined)).toEqual(pens(draft))
 })
 
-test('competing moves or a move against an erase cannot silently retire the other edit', () => {
+test('competing pen moves beside a photo stay separate for review', () => {
     for (const base of [page(), move(page(), false, 3)]) {
-        const left = move(base, false, 2), doc = RmDocument.parse(base)
+        const left = move(base, false, 2), right = move(base, false, 1)
+        expect(desktop_edit(base, left)).toBeTrue()
+        expect(desktop_edit(base, right)).toBeTrue()
+        expect(desktop_merge(base, left, right)).toBeUndefined()
+        expect(desktop_merge(base, right, left)).toBeUndefined()
+    }
+})
+
+test('an offline erase of the old pen preserves the exact move until its new placement is erased', () => {
+    for (const base of [page(), move(page(), false, 3)]) {
+        const moved = move(base, false, 2), doc = RmDocument.parse(base)
         const pen = doc.blocks.filter(b => b.type === 'sceneLineItem').find(b => b.line)!
         expect(doc.tombstone(pen.itemId)).toBeTrue()
-        for (const right of [move(base, false, 1), doc.serialize()]) {
-            expect(desktop_edit(base, left)).toBeTrue()
-            expect(desktop_edit(base, right)).toBeTrue()
-            expect(desktop_merge(base, left, right)).toBeUndefined()
-            expect(desktop_merge(base, right, left)).toBeUndefined()
+        const erased = doc.serialize()
+        expect(desktop_edit(base, moved)).toBeTrue()
+        expect(desktop_edit(base, erased)).toBeTrue()
+        for (const [draft, stock] of [[erased, moved], [moved, erased]] as const) {
+            const joined = desktop_merge(base, draft, stock)!
+            expect(joined).toEqual(moved)
+            expect(pens(joined)).toEqual(pens(moved))
+            expect(desktop_photos_unchanged(stock, joined)).toBeTrue()
+            expect(desktop_edit(stock, joined)).toBeTrue()
         }
+
+        const later = RmDocument.parse(moved)
+        const successor = later.blocks.filter(b => b.type === 'sceneLineItem')
+            .find(b => b.line && later.authorTable().get(b.itemId.part1) === id(2))!
+        expect(later.tombstone(successor.itemId)).toBeTrue()
+        const removed = later.serialize()
+        expect(pens(removed)).toEqual(pens(erased))
+        expect(desktop_merge(moved, removed, moved)).toEqual(removed)
+        expect(desktop_merge(moved, moved, removed)).toEqual(removed)
     }
 })

@@ -3,7 +3,7 @@ import { typedPageFlow } from '../../packages/rm-format/test/typed-page-flow'
 import { nativePage, widthPage } from '../../packages/rm-format/test/column-fixtures'
 import { beforeAll, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import init, { Blobs, ClientLog, EditSet, guest_ink, merge_scene, new_catalogue, Vault } from '../target/revisions/weft_revisions.js'
+import init, { Blobs, ClientLog, desktop_merge, EditSet, guest_ink, merge_scene, new_catalogue, Vault } from '../target/revisions/weft_revisions.js'
 import {
     createRootText, crdtId, deleteText, insertFormatCode, insertText, planFormatEdits, linearizeRootText, lww, Pen, PenColor, RmDocument, rootTextCharPositions,
     setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
@@ -1062,4 +1062,47 @@ test('typed width registers agree across writers and preserve incompatible exten
         expect(replay(base, [first, other]).pending.length).toBeGreaterThan(0)
         expect(other.serialize()).toEqual(before)
     }
+})
+
+test('an erase only removes the placement it saw across replay, direct sync and Try Weft', () => {
+    const initial = RmDocument.empty(owner)
+    const old = initial.appendLine(line(10), { authorUuid: owner })
+    const { base, local, head } = branches(initial)
+    local.tombstone(old.itemId)
+    head.tombstone(old.itemId)
+    const moved = head.appendLine({ ...line(30), moveId: old.itemId }, { authorUuid: relay })
+
+    const compare = (before: Uint8Array, a: RmDocument, b: RmDocument, observedMove: boolean) => {
+        // After the move has been seen, only the erasing peer has a new save.
+        const result = replay(before, observedMove ? [a] : [a, b], undefined, true)
+        expect(result.pending).toEqual([])
+        const check = (page: RmDocument) => {
+            const strokes = live(page)
+            expect(strokes.map(s => s.line!.points[0]!.x)).toEqual(observedMove ? [] : [30])
+            if (!observedMove) {
+                const pen = strokes[0]!
+                expect(page.authorTable().get(pen.itemId.part1)).toBe(relay)
+                expect(pen.itemId.part2).toBe(moved.itemId.part2)
+                expect(pen.line!.moveId!.part2).toBe(old.itemId.part2)
+                expect(page.authorTable().get(pen.line!.moveId!.part1)).toBe(owner)
+            }
+        }
+        check(result.page!)
+        check(RmDocument.parse(result.checkpoint!))
+        for (const [left, right] of [[a, b], [b, a]] as const) {
+            for (const observed of [true, false])
+                check(RmDocument.parse(resolve(before, left, right, observed)!))
+            check(RmDocument.parse(desktop_merge(before, left.serialize(), right.serialize())!))
+        }
+    }
+    compare(base, local, head, false)
+    const afterMove = head.serialize()
+    const later = RmDocument.parse(afterMove)
+    later.tombstone(moved.itemId)
+    compare(afterMove, later, head, true)
+
+    // A move link cannot make a different pen into a translation.
+    moved.line!.color = PenColor.RED
+    for (const observed of [true, false]) expect(resolve(base, local, head, observed)).toBeUndefined()
+    expect(desktop_merge(base, local.serialize(), head.serialize())).toBeUndefined()
 })
