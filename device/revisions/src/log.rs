@@ -17,6 +17,8 @@ mod inventory;
 mod restore;
 mod timeline;
 pub use agreement::{Agreement, Comparison};
+#[cfg(all(unix, feature = "relay"))]
+pub(crate) use checkpoint::PublicationSummary;
 pub use timeline::{PageHistory, PageSave};
 mod paper;
 mod shapes;

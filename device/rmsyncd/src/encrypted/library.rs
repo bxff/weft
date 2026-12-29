@@ -1002,12 +1002,8 @@ impl Directory {
                 }
                 let delay = if pull {
                     retry_at.saturating_duration_since(tokio::time::Instant::now())
-                } else if self.retry_listing || self.enrolling() != 0 || !self.renewing.is_empty() {
-                    Duration::from_secs(1)
-                } else if self.relay.window_enabled() {
-                    Duration::from_secs(10)
                 } else {
-                    Duration::from_secs(30)
+                    self.scan_interval(self.relay.window_enabled())
                 };
                 tokio::select! {
                     _ = signal.wake.notified() => {
@@ -1020,6 +1016,16 @@ impl Directory {
                 }
             }
         });
+    }
+
+    fn scan_interval(&self, window: bool) -> Duration {
+        if self.retry_listing || self.enrollment_due() || !self.renewing.is_empty() {
+            Duration::from_secs(1)
+        } else if window {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(30)
+        }
     }
 
     // Poll the pull in this task, never concurrently with a local pass.
@@ -1519,12 +1525,20 @@ impl Directory {
             if entry.book.is_none() || !self.opened.contains_key(&entry.document) {
                 match self.enroll(entry, sync, state, registry).await {
                     Ok(open) => {
-                        if self
+                        if let Some(pending) = self
                             .local
                             .books
                             .get(&entry.document)
-                            .is_some_and(|p| p.joined.is_none())
+                            .filter(|p| p.joined.is_none())
                         {
+                            // Use the confirmed listing, including after a lost
+                            // publication reply. Staging a child is not enough.
+                            if open
+                                .as_ref()
+                                .is_some_and(|book| book.key.library == pending.library)
+                            {
+                                self.window.registered(&pending.library);
+                            }
                             self.local.books.remove(&entry.document);
                             self.dirty = true;
                         }
@@ -1767,6 +1781,16 @@ impl Directory {
                     // reply can coincide with another client's key change.
                     local.stop().await;
                 } else if let Some(log) = &local.log {
+                    // Promotion reuses the worker. A later Free hold must
+                    // not inherit a failed first-publication wake.
+                    if let Some((_, signal)) = registry
+                        .lock()
+                        .unwrap()
+                        .get(doc)
+                        .filter(|(scope, _)| *scope == book.library)
+                    {
+                        signal.wait_for_capture(None);
+                    }
                     let mut open = OpenBook::new(book, log);
                     open.task = local.task.take();
                     return Ok(Some(open));

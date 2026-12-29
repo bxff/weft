@@ -131,19 +131,19 @@ impl Worker {
         book: &mut Notebook,
         copy: Local<'_>,
         signal: &relay::Signal,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         if signal.hidden() || self.pin.is_some() && !signal.ready() {
             signal.reader_update.store(false, Release);
             signal.recording.store(false, Release);
             self.failure = None;
-            return Ok(());
+            return Ok(false);
         }
         let input = {
             let _permit = relay::SCANS.acquire().await.unwrap();
             tokio::task::block_in_place(|| Inputs::read(book, copy, self.pin.is_some()))
         };
         if self.failure.as_ref().is_some_and(|f| f.unchanged(&input)) {
-            return Ok(());
+            return Ok(false);
         }
         let result = async {
             let mut observed = input.files.as_ref();
@@ -174,12 +174,15 @@ impl Worker {
             self.pin.is_none() && result.is_ok() && !signal.hidden(),
             Release,
         );
+        let mut new_capture = false;
         if result.is_ok() {
             // An offline editor can preserve an opaque file before the
             // first exchange. It must already be visible as pending.
-            signal
-                .held
-                .store(relay::held(&book.journal.lock().unwrap()), Release);
+            let log = book.journal.lock().unwrap();
+            signal.held.store(relay::held(&log), Release);
+            // A newly captured dependency can unblock enrollment without a
+            // visible state transition or another change to the directory.
+            new_capture = signal.registration_changed(&log, &book.library);
         }
         self.failure = match &result {
             Ok(_) => None,
@@ -195,7 +198,25 @@ impl Worker {
                 ))
             }
         };
-        result
+        result.map(|_| new_capture)
+    }
+
+    async fn poll(
+        &mut self,
+        book: &mut Notebook,
+        copy: Local<'_>,
+        signal: &relay::Signal,
+        root: Option<&relay::Signal>,
+    ) -> io::Result<()> {
+        let before = signal.report_state();
+        let result = self.advance(book, copy, signal).await;
+        // An existing receipt can predate the first local scan. A blocked
+        // publication can also change without a visible status transition.
+        if let Some(root) = root.filter(|_| signal.report_due(before) || matches!(result, Ok(true)))
+        {
+            root.received.notify_one();
+        }
+        result.map(drop)
     }
 
     async fn wait(&self, signal: &relay::Signal) {
@@ -218,8 +239,7 @@ pub(super) async fn run(
 ) {
     let mut worker = Worker { pin, failure: None };
     loop {
-        let before = signal.report_state();
-        if let Err(error) = worker.advance(book, copy, signal).await {
+        if let Err(error) = worker.poll(book, copy, signal, root).await {
             if error.kind() != io::ErrorKind::WouldBlock {
                 let operation = if worker.pin.is_some() {
                     "enrollment"
@@ -232,11 +252,6 @@ pub(super) async fn run(
                     pending_reason(&error)
                 );
             }
-        }
-        // A newly registered notebook can already have a relay receipt.
-        // Finishing its first local scan then changes status without a pull.
-        if let Some(root) = root.filter(|_| signal.report_due(before)) {
-            root.received.notify_one();
         }
         worker.wait(signal).await;
     }

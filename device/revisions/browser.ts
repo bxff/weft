@@ -570,8 +570,35 @@ export class LocalLog {
         }, { evict: false })
     }
 
+    // Snapshot pieces can be shared with the other generation. Legacy
+    // objects live alongside original saves and are only pruned separately.
+    private retire(prior: Checkpoint[], next: Checkpoint[], writes: Write[]) {
+        const retired = new Set(prior.filter(row => row.isolated).flatMap(row => [row.id, ...row.objects]))
+        for (const row of next) {
+            retired.delete(row.id)
+            for (const ref of row.objects) retired.delete(ref)
+        }
+        for (const ref of retired) writes.push([this.objectKey(ref, true), null])
+    }
+
+    async forgetCheckpoint(id: string, expected: Uint8Array | null, repair: Uint8Array | null) {
+        const key = this.root + 'checkpoints'
+        return this.store.update([key, this.epoch, this.holdKey, this.repairKey, this.verifierKey, this.readyKey],
+            ([bytes, epoch, held, repaired, seed, ready]) => {
+                if (held || !sameBytes(expected, epoch!) || !sameBytes(repair, repaired!) || seed && !ready)
+                    return { result: undefined }
+                const prior = this.manifests(bytes!)
+                const next = prior.filter(row => row.id !== id)
+                if (next.length === prior.length) return { result: expected }
+                const updated = random()
+                const writes: Write[] = [[this.epoch, updated], [key, next.length ? encode(next) : null]]
+                this.retire(prior, next, writes)
+                return { result: updated, writes }
+            }, { evict: false })
+    }
+
     async checkpoint(id: string, data: Uint8Array, objects?: ReadonlyMap<string, Uint8Array>,
-        repair: Uint8Array | null = null, expected?: Uint8Array | null) {
+        repair: Uint8Array | null = null, expected?: Uint8Array | null, superseded?: string) {
         const key = this.root + 'checkpoints'
         if (!data.length || data.length > 4 << 20) throw Error('Invalid checkpoint manifest')
         const keys = [key, this.holdKey, this.repairKey, this.verifierKey, this.readyKey, this.epoch]
@@ -584,7 +611,7 @@ export class LocalLog {
                 throw Error('Invalid checkpoint references')
             // Keep one verified fallback. Publish, pin and retire together.
             const next: Checkpoint[] = [{ id, objects: refs, isolated: true }]
-            const fallback = prior.find(row => row.id !== id)
+            const fallback = prior.find(row => row.id !== id && row.id !== superseded)
             if (fallback) next.push(fallback)
             const writes: Write[] = [[this.epoch, random()], [this.objectKey(id, true), data], [key, encode(next)]]
             if (objects) for (const ref of refs) {
@@ -592,12 +619,7 @@ export class LocalLog {
                 if (!bytes.length || bytes.length > 4 << 20) throw Error('Invalid checkpoint object')
                 writes.push([this.objectKey(ref, true), bytes])
             }
-            const retired = new Set(prior.filter(row => row.isolated).flatMap(row => [row.id, ...row.objects]))
-            for (const row of next) {
-                retired.delete(row.id)
-                for (const ref of row.objects) retired.delete(ref)
-            }
-            for (const ref of retired) writes.push([this.objectKey(ref, true), null])
+            this.retire(prior, next, writes)
             return { result: undefined, writes }
         }, { evict: false })
     }

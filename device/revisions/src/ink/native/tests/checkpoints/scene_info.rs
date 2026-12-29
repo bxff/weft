@@ -3,7 +3,7 @@ use super::*;
 // Independent 3.29 reader/writer controls for layer selection, background,
 // root visibility, camera, sheet dimensions and orientation. The two older
 // size fields must track the selected field 8, including fractional sizes.
-fn scene(stamps: [Key; 6], values: [u8; 6]) -> Vec<u8> {
+pub(in crate::ink::native::tests) fn scene(stamps: [Key; 6], values: [u8; 6]) -> Vec<u8> {
     let mut w = Writer::default();
     w.frame(&[0, 0, 1, 13], |w| {
         w.sub(0x1c, |w| {

@@ -909,12 +909,15 @@ test('a visible peer refreshes a verified download even when its live feed misse
         await unlock(peer, code)
         await openNotebook(peer, 'Shared')
         await Promise.all([quiet(page), quiet(unrelated)])
-        // Start a fresh interval so the unrelated follower's five-second
-        // fallback does not land inside this notification check.
-        const prior = await count(unrelated, 'pulls')
-        await unrelated.evaluate(() => window.dispatchEvent(new Event('pageshow')))
-        await expect.poll(() => count(unrelated, 'pulls')).toBeGreaterThan(prior)
-        await expect(unrelated.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+        // A previous refresh may still be finishing on either tab. Counting
+        // between its directory and child reads makes the child look like an echo.
+        // Finish both warm-up reads on both tabs before the measured edit.
+        await Promise.all([page, unrelated].map(async tab => {
+            const prior = await count(tab, 'pulls')
+            await tab.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+            await expect.poll(() => count(tab, 'pulls')).toBeGreaterThanOrEqual(prior + 2)
+            await expect(tab.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+        }))
         const otherReads = await count(unrelated, 'pulls')
         const before = await count(page, 'pulls')
         await label(peer, 'Received elsewhere')

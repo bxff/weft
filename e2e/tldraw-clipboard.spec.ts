@@ -326,13 +326,17 @@ test('a remote image rejects the whole selection without loading it or falling b
     const requests: string[] = []
     await page.route(url, route => { requests.push(route.request().url()); return route.abort() })
     await paste(page, officeDrawing.replace('data:image/png;base64,' + png, url), true)
-    await expect(page.getByText(/Couldn’t paste this tldraw selection/)).toBeVisible()
+    await expect(page.getByText(/^Couldn’t paste this tldraw selection/)).toBeVisible()
     await expect(page.locator('.tl-shape')).toHaveCount(0)
     expect(requests).toEqual([])
 })
 
-test('an undecodable embedded file leaves the existing page and its undo history alone', async ({ page }) => {
+for (const offline of [false, true]) test('an undecodable embedded file leaves the existing page and its undo history alone' +
+    (offline ? ' through an offline save' : ''), async ({ page, context }) => {
     await openDiagram(page)
+    // The first paste can still be committing when the second one fails.
+    // Its save acknowledgement and the second command's error must coexist.
+    if (offline) await context.setOffline(true)
     await paste(page, browserDrawing)
     await checkDrawing(page, false)
     // Keep a genuine PNG header and trailer. Passing the notebook's file
@@ -340,7 +344,12 @@ test('an undecodable embedded file leaves the existing page and its undo history
     const input = Buffer.from(png, 'base64')
     const broken = Buffer.concat([input.subarray(0, 40), input.subarray(-12)]).toString('base64')
     await paste(page, officeDrawing.replace(png, broken))
-    await expect(page.getByText(/Couldn’t paste this tldraw selection/)).toBeVisible()
+    const warning = page.getByText(/^Couldn’t paste this tldraw selection/)
+    await expect(warning).toBeVisible()
+    if (offline) {
+        await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+        await expect(warning).toBeVisible()
+    }
     await checkDrawing(page, false)
     await page.keyboard.press('ControlOrMeta+z')
     await expect(page.locator('.tl-shape')).toHaveCount(0)
@@ -359,7 +368,7 @@ test('a malformed image record cannot crash the canvas or partially paste', asyn
         return '<div data-tldraw>' + JSON.stringify({ type: 'application/tldraw', kind: 'content', version: 2, data }) + '</div>'
     })
     await paste(page, bad)
-    await expect(page.getByText(/Couldn’t paste this tldraw selection/)).toBeVisible()
+    await expect(page.getByText(/^Couldn’t paste this tldraw selection/)).toBeVisible()
     await expect(canvas(page)).toBeVisible()
     await checkDrawing(page, true)
     await page.keyboard.press('ControlOrMeta+z')
@@ -369,6 +378,6 @@ test('a malformed image record cannot crash the canvas or partially paste', asyn
 test('a broken tldraw envelope does not flatten to the bitmap preview', async ({ page }) => {
     await openDiagram(page)
     await paste(page, '<div data-tldraw>{"type":"application/tldraw","data":"broken"}</div>', true)
-    await expect(page.getByText(/Couldn’t paste this tldraw selection/)).toBeVisible()
+    await expect(page.getByText(/^Couldn’t paste this tldraw selection/)).toBeVisible()
     await expect(page.locator('.tl-shape')).toHaveCount(0)
 })

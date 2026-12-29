@@ -1,5 +1,8 @@
 """Exercise the real history exporter and installation worker offline."""
 
+import base64
+import gzip
+import hashlib
 import json
 import os
 import runpy
@@ -12,7 +15,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from record_oracle import RECORDS, check_observations, records, replay_requests, summary
+
 RUNNER = Path(__file__).with_name("history-batches.py").resolve()
+CORPUS = RUNNER.parents[1] / "fixtures" / "format-columns.jsonl.gz"
 
 # Exercise the comparator protocol independently of any external reader.
 HOOK = """#!/usr/bin/env python3
@@ -40,6 +46,59 @@ if mode in ("pause", "observe") and first == "341":
 count = len(rows) - int(mode == "partial")
 digest = hashlib.sha256(data).hexdigest()
 print(json.dumps(dict(status="equal", first=first, count=count, sha256=digest)))
+"""
+
+
+# A protocol double only. Use the archived responses as content, reproducing
+# the count increments for single input saves and two-input merges. A bad
+# adapter can give consistently wrong answers across *all* merge schedules.
+READER = r"""#!/usr/bin/env python3
+import base64, gzip, json, os, sys
+from pathlib import Path
+from record_oracle import HEADER, page
+
+assert all(not k.startswith("WEFT_") for k in os.environ)
+mode = os.environ["MODE"]
+corpus = {s["seed"]: s for s in map(json.loads, gzip.decompress(Path(CORPUS_PATH).read_bytes()).splitlines())}
+with open(sys.argv[2], "x") as dst:
+    for line in Path(sys.argv[1]).read_text().splitlines():
+        r = json.loads(line)
+        key, pages = r["id"], r["pages"]
+        seed, name = key.split("/")
+        if mode == "missing" or (mode == "truncated" and name == "merged"):
+            break
+        reference = corpus[seed]
+        entries = ("forward", "reverse", "joined", "merged_again", "merged")
+        merged = name in entries
+        counts = page(pages[0], key)[1]
+        saved = bytearray(base64.b64decode(reference["merged" if merged else "first"]))
+        i = len(HEADER)
+        while i < len(saved):
+            pos = i + 8 + saved[i + 4]
+            end = pos + int.from_bytes(saved[i:i + 4], "little")
+            if saved[i + 7] == 10:
+                saved[pos+1:pos+5] = (counts[0] + int(mode != "unchanged")).to_bytes(4, "little")
+                saved[pos+6:pos+10] = (counts[1] + len(pages) - 1).to_bytes(4, "little")
+            if mode == "pen" and merged and saved[i + 7] == 5:
+                saved[end-1] ^= 1
+            if mode == "tombstone" and saved[i + 7] == 7:
+                marker = bytes.fromhex("2f028080013f010e4f010f54")
+                saved[saved.index(marker, pos, end) + len(marker)] = 2
+            if mode == "erase" and saved[i + 7] == 7:
+                # Seed 14 spells AB. Report the same valid deletion of A on
+                # every route, even though all requests were saves or pen edits.
+                a = bytes.fromhex("0c160000002f010e3f00004f000054000000006c03000000010141")
+                assert saved.count(a) == 1
+                saved = saved.replace(a, bytes.fromhex("0c0e0000002f010e3f00004f00005401000000"))
+                for start in (i, pos + 4, pos + 9, pos + 14):
+                    size = int.from_bytes(saved[start:start+4], "little")
+                    saved[start:start+4] = (size - 8).to_bytes(4, "little")
+                end -= 8
+            i = end
+        ans = {"id": "other" if mode == "wrong" else key, "page": base64.b64encode(saved).decode()}
+        print(json.dumps(ans), file=dst)
+        if mode == "duplicate":
+            print(json.dumps(ans), file=dst)
 """
 
 
@@ -91,6 +150,124 @@ class HistoryBatches(unittest.TestCase):
         article = RUNNER.parents[1] / "apps/web/src/lib/docs/content/posts/fuzzing-weft-against-xochitl.md"
         self.assertIn("```text\n" + tree + "\n```", article.read_text(encoding="utf-8"))
 
+    def test_archived_native_saves_and_exact_return_pages(self):
+        # These are synthetic inputs and three independently recorded
+        # Paper Pro 3.29 saves per seed. A shared mistake in the editor
+        # and its reader cannot change the recorded answers on CI.
+        runner = runpy.run_path(str(RUNNER))
+        binary = runner["build"]("weft-revisions", False)
+        folder = self.work.parent
+        rows, _ = records(binary, folder / "columns", 0, 32,
+                          lambda cmd, env: runner["invoke"](cmd, folder, env=env), runner["rust_cases"])
+        data = gzip.decompress(CORPUS.read_bytes())
+        check_observations(rows, data)
+        # Pin the observed saves themselves. The replay can normalize away
+        # changes to a counter and still produce identical outgoing pages.
+        self.assertEqual(hashlib.sha256(data).hexdigest(),
+                         "d4b974c4f635c2bf2c7782a18522ff1010ac1656e65f43af7136829da9f72d92")
+        observed = folder / "observed"
+        observed.write_bytes(data)
+        digest = hashlib.sha256()
+        for row in rows:
+            for key in ("raw", "checkpoint", "left", "right", "joined"):
+                digest.update(base64.b64decode(row[key], validate=True))
+        self.assertEqual(digest.hexdigest(), "fc396f909bbedd6c4bdb5a081c3ca06ffa4994ac784d0233d74ffa37f77875fb")
+        returned = folder / "returned"
+        report = runner["rust_cases"](binary, RECORDS, 0, len(rows),
+                                      lambda cmd, env: runner["invoke"](cmd, folder, env=env),
+                                      WEFT_RECORD_OBSERVATIONS=str(observed), WEFT_AFTER_REWRITE=str(returned))
+        summary(report, "checked 32 native rewrites, first seed 0", "rewrite")
+        # Hash the actual pages fed back to the independent writer,
+        # in order. Updating this requires another reference run.
+        output = replay_requests(rows, returned.read_bytes())
+        digest = hashlib.sha256()
+        for entry in output:
+            digest.update(base64.b64decode(entry["pages"][0], validate=True))
+        self.assertEqual(digest.hexdigest(), "a1f8b00aeb0c6bd7a000e3f71265d3c8a69c057b1993b6aea996558596a7574b")
+
+        # A missing second observation can be hidden by repeating the first.
+        first = json.loads(data.splitlines()[0])
+        first["again"] = first["first"]
+        with self.assertRaisesRegex(ValueError, "save or merge count"):
+            check_observations(rows[:1], (json.dumps(first) + "\n").encode())
+
+        for requests in (output[:2], output[1::-1] + output[2:3], [output[0]] * 3,
+                         [dict(output[0], pages=output[0]["pages"] * 2), *output[1:3]]):
+            with self.assertRaises(ValueError):
+                replay_requests(rows[:1], b"".join((json.dumps(r) + "\n").encode() for r in requests))
+
+    def test_typed_exports_reject_partial_pages_and_repeated_writers(self):
+        runner = runpy.run_path(str(RUNNER))
+        binary = runner["build"]("weft-revisions", False)
+        folder = self.work.parent
+        def invoke(cmd, env):
+            return runner["invoke"](cmd, folder, env=env)
+
+        rows, _ = records(binary, folder / "columns", 0, 1, invoke, runner["rust_cases"])
+        row = rows[0]
+        malformed = [
+            {**row, "raw": "x"}, {**row, "left": row["right"]}, {**row, "joined": row["left"]},
+            {**row, "checkpoint": row["raw"][:-8]}, {**row, "column": {**row["column"], "pen": 1}},
+        ]
+        path = folder / "malformed"
+        for item in malformed:
+            path.write_text(json.dumps(item) + "\n")
+            with self.assertRaises(ValueError):
+                records("unused", path, 0, 1, None, lambda *a, **kw:
+                        ["checked 1 native record histories, first seed 0"])
+
+        path = folder / "ordinary"
+        runner["generate"](binary, path, 0, 1, invoke)
+        row = json.loads(path.read_bytes())
+        left, right = row["history"]
+        for item in (dict(row, joined=row["left"]), dict(row, fileHash="00"),
+                     dict(row, left=True), dict(row, history=[left, []]),
+                     dict(row, history=[[{"Move": [True, "Upper"]}, *left[1:]], right])):
+            with self.assertRaises(ValueError):
+                runner["check_history"](item, 0)
+        with self.assertRaisesRegex(ValueError, "Duplicate JSON field"):
+            runner["load_json"]('{"count":0,"count":1}')
+
+    def test_no_credit_for_a_wrong_or_partial_native_reference(self):
+        hook = self.work.parent / "record reader"
+        hook.write_text(READER.replace("CORPUS_PATH", repr(str(CORPUS))).replace(
+            "from record_oracle", f"sys.path.insert(0, {str(RUNNER.parent)!r})\nfrom record_oracle"))
+        hook.chmod(0o700)
+        args = ["--seed", "14", "--count", "1", "--record-reader", str(hook)]
+        for mode, expected in (("missing", "missing reply"), ("wrong", "wrong reply"),
+                               ("unchanged", "wrong save or merge count"),
+                               ("pen", "Changed merged drawing"), ("truncated", "missing reply"),
+                               ("duplicate", "wrong reply"), ("erase", "literal"),
+                               ("tombstone", "Changed style or tombstone")):
+            result = self.call(*args, mode=mode, failed=True)
+            self.assertIn(expected, result.stderr)
+            state = self.progress()
+            self.assertEqual((state["next"], state["pending"], state["checked"]), ("14", 1, 0))
+            self.assertEqual((state["recordHistories"], state["referenceHistories"]), (0, 0))
+        self.assertIn("same record reader", self.call("--count", "1", failed=True).stderr)
+        bad = {**state, "recordDigest": "0" * 64}
+        (self.work / "progress.json").write_text(json.dumps(bad))
+        self.assertIn("column export changed", self.call(*args, failed=True).stderr)
+        (self.work / "progress.json").write_text(json.dumps(state))
+        retry = json.loads(self.call(*args).stdout)
+        self.assertEqual((retry["next"], retry["recordHistories"], retry["referenceHistories"]),
+                         ("15", 1, 1))
+        self.assertEqual(retry["recordSha256"], state["recordDigest"])
+
+    def test_export_summary_cannot_replace_page_data(self):
+        runner = runpy.run_path(str(RUNNER))
+        export = self.work.parent / "export"
+        export.write_text('{"seed":"8","history":[[],[]]}\n')
+        summaries = ["checked 1 histories, 0 edits, first seed 8"]
+        with patch.dict(runner["generate"].__globals__, rust_cases=lambda *a, **kw: summaries):
+            with self.assertRaises(ValueError):
+                runner["generate"]("unused", export, 8, 1, None)
+        bad = dict.fromkeys(("raw", "checkpoint", "left", "right", "joined"), "x")
+        export.write_text(json.dumps(dict(seed="8", **bad)) + "\n")
+        with self.assertRaises(ValueError):
+            records("unused", export, 8, 1, None, lambda *a, **kw:
+                    ["checked 1 native record histories, first seed 8"])
+
     def test_range_limits_wrap_and_resume(self):
         first = str(2**64 - 2)
         result = self.call("--seed", first, "--batch-size", "3", "--count", "6")
@@ -102,6 +279,7 @@ class HistoryBatches(unittest.TestCase):
         self.assertEqual(rows[-1]["handoffs"], 6)
         self.assertEqual(rows[-1]["pairedRestarts"], 6)
         self.assertFalse(rows[-1]["compared"])
+        self.assertEqual((rows[-1]["recordHistories"], rows[-1]["referenceHistories"]), (6, 0))
         self.call("--seed", "340", "--count", "1", failed=True)
         resumed = json.loads(self.call("--count", "1").stdout)
         self.assertEqual((resumed["first"], resumed["checked"]), ("4", 7))
@@ -109,6 +287,8 @@ class HistoryBatches(unittest.TestCase):
     def test_older_progress_does_not_claim_installs(self):
         self.call("--seed", "732", "--count", "1")
         state = self.progress()
+        for key in ("recordHistories", "referenceHistories", "recordReader"):
+            del state[key]
         del state["installs"]
         del state["exits"]
         del state["handoffs"]
@@ -116,6 +296,7 @@ class HistoryBatches(unittest.TestCase):
         (self.work / "progress.json").write_text(json.dumps(state))
         resumed = json.loads(self.call("--count", "1").stdout)
         self.assertEqual((resumed["checked"], resumed["installs"]), (2, 1))
+        self.assertEqual((resumed["recordHistories"], resumed["referenceHistories"]), (1, 0))
 
     def test_reconstructed_installs_are_not_counted_as_process_exits(self):
         self.call("--seed", "41", "--count", "2")
@@ -149,7 +330,8 @@ class HistoryBatches(unittest.TestCase):
         installs = ["checked 2 tablet installs and 2 worker exits, first seed 7"]
         handoffs = ["checked 2 stopped handoffs, first seed 7"]
         ok = "checked 2 paired restarts, first seed 7"
-        for summary in ([], [ok, ok], [ok.replace("seed 7", "seed 8")], [ok.replace("2 ", "1 ")]):
+        for summary in ([], [ok, ok], [ok, ok.replace("2 ", "1 ")],
+                        [ok.replace("seed 7", "seed 8")], [ok.replace("2 ", "1 ")]):
             results = {runner["INSTALL"]: installs, runner["HANDOFF"]: handoffs, runner["PAIRED"]: summary}
             with patch.dict(runner["install"].__globals__, rust_cases=lambda _, case, *a, **kw: results[case]):
                 with self.assertRaisesRegex(ValueError, "Missing paired restart"):

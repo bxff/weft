@@ -293,6 +293,36 @@ test("a delayed import index cannot pass an edit or another checkpoint", async (
   expect((await json("inventory")).checkpoints).toEqual([first.id, second.id]);
 });
 
+test("a rebuilt index can replace only the current checkpoint of the agreed history", async () => {
+  await append([save(a, stream, 1)]);
+  const first = manifest(a, stream, await put(randomBytes(128)), []);
+  await json("checkpoints", first);
+  const view = await json("inventory");
+  const guard = view.tag + ":" + first.id;
+  const indices = [manifest(a, stream, await put(randomBytes(129)), []), manifest(b, stream, await put(randomBytes(130)), [])];
+  const submit = (item: typeof first) => route(new Request(api(stream, "checkpoints"), {
+    method: "POST", body: JSON.stringify(item), headers: { "if-match": guard },
+  }));
+  const answers = await Promise.all(indices.map(submit));
+  expect(answers.map(r => r.status).sort()).toEqual([200, 412]);
+  const winner = answers.findIndex(r => r.ok);
+  const latest = await json("inventory");
+  expect(latest).toEqual({ ...view, checkpoints: [indices[winner]!.id, first.id] });
+  const paid = await charge();
+  expect((await submit(indices[winner]!)).status).toBe(200); // lost response
+  expect((await submit(indices[1 - winner]!)).status).toBe(412);
+  expect(await charge()).toBe(paid);
+  await append([save(a, stream, 2)]);
+  const current = await json("inventory");
+  await json("checkpoints", indices[1 - winner], 412, alice, stream, view.tag + ":" + latest.checkpoints[0]);
+  for (const key of [current.tag, current.tag + ":", current.tag + ":" + first.id, latest.checkpoints[0]]) {
+    await json("checkpoints", indices[1 - winner], 412, alice, stream, key);
+  }
+  expect(await json("inventory")).toEqual(current);
+  await json("checkpoints", indices[1 - winner], 200, alice, stream, current.tag + ":" + latest.checkpoints[0]);
+  expect((await json("inventory")).tag).toBe(current.tag);
+});
+
 test("checkpoint signatures, manifest pinning and discoverability stay outside the logical log", async () => {
   const manifestBytes = randomBytes(256), second = randomBytes(256), body = randomBytes(512);
   const root = save(a, stream, 1);

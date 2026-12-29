@@ -16,7 +16,9 @@ use std::{
     io::{BufWriter, Write},
 };
 
+mod columns;
 mod exchange;
+mod late;
 pub(super) use exchange::retired;
 mod overlap;
 mod scene;
@@ -163,16 +165,24 @@ struct Case {
 }
 
 fn check(history: &History) -> Result<Case, String> {
+    checked(|| compare(history))
+}
+
+fn checked<T, E: Into<String>>(
+    run: impl FnOnce() -> Result<T, E> + std::panic::UnwindSafe,
+) -> Result<T, String> {
     // Assertion failures in either the model or the implementation must
     // carry the same reproduction as an ordinary disagreement.
-    std::panic::catch_unwind(|| compare(history)).unwrap_or_else(|panic| {
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("no message");
-        Err(format!("panic: {message}"))
-    })
+    std::panic::catch_unwind(run)
+        .map_err(|panic| {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("no message");
+            format!("panic: {message}")
+        })?
+        .map_err(Into::into)
 }
 
 fn compare(history: &History) -> Result<Case, String> {
