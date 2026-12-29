@@ -503,12 +503,12 @@ async function liveNotebook(page: Page, link: Link, run: (context: {
     })
 }
 
-function penDocument(doc: RmDocument, authorUuid: string = crypto.randomUUID()) {
+function penDocument(doc: RmDocument, authorUuid: string = crypto.randomUUID(), dy = 0) {
     doc.appendLine({
         kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLUE, timestamp: crdtId(0, 0), moveId: null,
         thicknessScale: 2, startingLength: 0,
         points: Array.from({ length: 30 }, (_, i) => ({
-            x: 240 + i * 8, y: 310 + i * 6, speed: 0, width: 20, direction: 0, pressure: 160,
+            x: 240 + i * 8, y: 310 + dy + i * 6, speed: 0, width: 20, direction: 0, pressure: 160,
         })),
     }, { authorUuid })
     return Buffer.from(doc.serialize())
@@ -581,13 +581,47 @@ timed('a finished native pen save reaches the browser during an unrelated burst'
             const start = performance.now()
             renameSync(staging, file)
             index(edited)
-            await page.waitForFunction(() => document.querySelectorAll('.tl-shape[data-shape-type=draw]').length === 1)
+            const painted = '[data-weft-ink-ready] canvas[data-weft-paper-pro-ink][data-camera]'
+            await page.waitForFunction(selector =>
+                document.querySelectorAll('.tl-shape[data-shape-type=draw]').length === 1 &&
+                document.querySelector(selector)?.checkVisibility(), painted)
             await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
             const elapsed = Math.round(performance.now() - start)
             console.log('native save during sibling writes to browser paint', elapsed, 'ms')
             expect(writes).toBeGreaterThan(1)
             expect(elapsed).toBeLessThan(500)
+            const ink = page.locator(painted)
+            expect(await ink.evaluate((canvas: HTMLCanvasElement) => {
+                const ctx = canvas.getContext('2d')!
+                const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+                return pixels.some((value, i) => i % 4 === 3 && value > 0 && pixels[i - 1]! > pixels[i - 3]!)
+            })).toBe(true)
             expect(pens(await exported(page))).toEqual(pens(edited))
+            clearInterval(copying)
+            // A longer scene must take over the same layer, once, with
+            // the original mark and all eight subsequent marks intact.
+            let grown = edited
+            for (let i = 1; i <= 8; i++) grown = penDocument(RmDocument.parse(grown), crypto.randomUUID(), 120 * i)
+            writeFileSync(staging, grown)
+            renameSync(staging, file)
+            index(grown)
+            await page.waitForFunction(() => document.querySelectorAll('.tl-shape[data-shape-type=draw]').length === 9)
+            await expect(ink).toHaveCount(1)
+            const centers = pens(grown).map(line => line.points[15]!)
+            await expect.poll(() => ink.evaluate((canvas: HTMLCanvasElement, points) => {
+                const gl = canvas.getContext('webgl2')
+                if (!gl) return 0
+                const view = JSON.parse(canvas.dataset.camera!)
+                const pixels = new Uint8Array(9 * 9 * 4)
+                return points.filter(p => {
+                    const x = Math.round(view.x + view.scale * p.x)
+                    const y = Math.round(view.y + view.scale * p.y)
+                    pixels.fill(0)
+                    gl.readPixels(x - 4, canvas.height - y - 5, 9, 9, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+                    return pixels.some((v, i) => i % 4 === 3 && v > 0 && pixels[i - 1]! > pixels[i - 3]!)
+                }).length
+            }, centers)).toBe(9)
+            expect(pens(await exported(page))).toEqual(pens(grown))
         } finally {
             clearInterval(copying)
             rmSync(sibling, { force: true })

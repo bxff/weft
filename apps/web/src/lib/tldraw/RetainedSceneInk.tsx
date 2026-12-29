@@ -1,8 +1,9 @@
 import { Pen } from '@weft/rm-format'
-import type { NativeStroke } from '@weft/rm-ink/paper-pro'
+import { rasterizePaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
 import { useLayoutEffect, useRef } from 'react'
 import { react, useEditor } from 'tldraw'
 import type { StudioController } from './controller'
+import { presentOnSheet } from './ink-bitmap'
 import { inkPlacement, viewportCamera } from './ink-camera-placement'
 import { paperProOpeningReservation, paperProPaint } from './ink-ownership'
 import { meshSurface } from './scene-mesh'
@@ -41,7 +42,7 @@ export function RetainedSceneInk({
         const owner = paperProPaint(editor)
         const openingReservation = paperProOpeningReservation(editor)
         const container = editor.getContainer()
-        const surface = document.createElement('canvas')
+        let surface = document.createElement('canvas')
         surface.setAttribute('data-weft-paper-pro-ink', '')
         Object.assign(surface.style, {
             position: 'absolute',
@@ -65,6 +66,8 @@ export function RetainedSceneInk({
         let published = false
         let paints = 0
         let previous = ''
+        let openedBlank = false
+        let raster: CanvasRenderingContext2D | undefined
 
         function reserve(value: boolean) {
             if (reserved === value) return
@@ -92,6 +95,18 @@ export function RetainedSceneInk({
         }
 
         function prepare() {
+            if (raster) {
+                // A canvas cannot change its context type. Replace the
+                // small surface and publish the full scene in this task.
+                const next = surface.cloneNode(false) as HTMLCanvasElement
+                surface.removeEventListener('webglcontextlost', fallback)
+                surface.removeEventListener('contextlost', fallback)
+                surface.replaceWith(next)
+                surface = next
+                surface.addEventListener('webglcontextlost', fallback)
+                raster = undefined
+                loaded = undefined
+            }
             mesh ??= meshSurface(surface)
             if (loaded !== strokes) {
                 mesh.load(strokes)
@@ -102,6 +117,31 @@ export function RetainedSceneInk({
 
         function fitsViewport({ width, height }: ReturnType<typeof viewportCamera>) {
             return width > 0 && height > 0 && width * height <= 16_777_216
+        }
+
+        // Starting a WebGL pipeline for one incoming pen mark can block
+        // display for several hundred ms on a software compositor. Use
+        // the same Paper Pro raster as the worker for this bounded case.
+        function shortBurst(view: ReturnType<typeof viewportCamera>) {
+            if (mesh || !openedBlank || reserved || strokes.length > 8 ||
+                view.width * view.height > 4_194_304 || view.scale > 3) return false
+            let left = 256
+            let length = 4096
+            for (const { line } of strokes) {
+                left -= line.points.length
+                if (left < 0 || Math.abs(line.thicknessScale) > 8) return false
+                let last = line.points[0]
+                for (const p of line.points) {
+                    // Limit both the join area at reversals and the
+                    // distance swept in device pixels, even when zoomed.
+                    if (Math.abs(p.width) > 256 || !(Math.abs(p.width) * view.scale / 4 <= 10) ||
+                        Math.abs(p.x) > 4096 || Math.abs(p.y) > 4096) return false
+                    length -= (Math.abs(p.x - last!.x) + Math.abs(p.y - last!.y)) * view.scale
+                    if (!(length >= 0)) return false
+                    last = p
+                }
+            }
+            return true
         }
 
         function prepareForOpening() {
@@ -134,12 +174,20 @@ export function RetainedSceneInk({
             if (loaded === strokes && previous === camera) return
             const resized = surface.width !== view.width || surface.height !== view.height
             try {
-                const currentMesh = prepare()
                 if (resized) {
                     surface.width = view.width
                     surface.height = view.height
                 }
-                currentMesh.paint(view)
+                if (!raster && shortBurst(view)) {
+                    raster = surface.getContext('2d')!
+                    if (raster.isContextLost?.()) throw Error('Lost the ink surface')
+                    const image = raster.createImageData(view.width, view.height)
+                    image.data.fill(255)
+                    rasterizePaperProInk(strokes, view, image.data)
+                    presentOnSheet(image.data)
+                    raster.putImageData(image, 0, 0)
+                    loaded = strokes
+                } else prepare().paint(view)
                 place(surface, view, view, !resized)
             } catch {
                 fallback()
@@ -183,6 +231,7 @@ export function RetainedSceneInk({
 
         controller.onPaperProInkImported = reload
         surface.addEventListener('webglcontextlost', fallback)
+        surface.addEventListener('contextlost', fallback)
         const stopDoc = editor.store.listen(({ changes }) => {
             if (Object.keys(changes.added).length || Object.keys(changes.removed).length ||
                 Object.values(changes.updated).some(([before, after]) =>
@@ -190,17 +239,21 @@ export function RetainedSceneInk({
                     (before.meta.rmPointData || after.meta.rmPointData || before.type === 'device-text' ||
                      before.index !== after.index || before.opacity !== after.opacity || before.parentId !== after.parentId))) reload()
         }, { scope: 'document' })
+        reload()
         const stopCamera = react('Current ink camera', () => {
             editor.getCamera()
             editor.getViewportScreenBounds()
-            if (!controller.initialCameraReady.get() || !strokes.length) return
+            if (!controller.initialCameraReady.get()) return
+            if (!strokes.length) {
+                openedBlank = true
+                return
+            }
             // The opening signal follows SDK camera restoration. Publish the
             // prepared scene in the same task before releasing its reservation.
             if (reserved) draw()
             else schedule()
         })
         window.addEventListener('resize', schedule)
-        reload()
         return () => {
             active = false
             stopCamera()
@@ -208,6 +261,7 @@ export function RetainedSceneInk({
             if (controller.onPaperProInkImported === reload) controller.onPaperProInkImported = undefined
             window.removeEventListener('resize', schedule)
             surface.removeEventListener('webglcontextlost', fallback)
+            surface.removeEventListener('contextlost', fallback)
             hide()
             surface.remove()
             mesh?.dispose()
