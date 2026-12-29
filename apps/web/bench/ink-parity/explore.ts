@@ -102,12 +102,22 @@ if (textMode && (values.gpu || input?.gpu))
 const replay = values.replay === undefined || textMode ? undefined : readCase(input);
 // Install before loading either implementation. Replay skips the transform.
 if (values.replay === undefined) instrument(textMode);
-const { Pen } = await import("@weft/rm-format");
+const { Pen, RmDocument } = await import("@weft/rm-format");
 const { canRetainStroke } = await import("../../src/lib/tldraw/retained-pens");
 const { explorer, shrink } = await import("./scenes");
 const { snapshotEntries } = await import("../../../../packages/rm-ink/src/paper-pro/eraser-stroke");
 const { beginPaperProLayer, isSavedEditTool, paperProTileSize, rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProStroke } = await import("@weft/rm-ink/paper-pro");
 const { paintReturnedInk, returnSurface } = await import("../../src/lib/tldraw/return-ink");
+if (replay?.backdrop !== undefined) {
+  // Regenerate bounds from the saved tree. Replaying already-flattened
+  // strokes would keep the old bug even after the traversal was fixed.
+  const b = replay.backdrop;
+  if (!b || !uint(b.start, 1) || typeof b.page !== "string" || b.page.length > 65536)
+    throw Error("Invalid backdrop probe");
+  const { strokesFor } = await import("./strokes");
+  replay.strokes = strokesFor(RmDocument.parse(Buffer.from(b.page, "base64")));
+  readCase(replay);
+}
 if (replay?.strokes.some(({ line, argb }) => !supportsPaperProStroke(line, argb)))
   throw Error("Unsupported replay stroke");
 const erasing = values.erasers || replay?.strokes.some(s => isSavedEditTool(s.line.tool));
@@ -121,7 +131,7 @@ const paint = compiledInk(
   ),
 );
 
-function check({ strokes, camera, pan }: Scene, frame?: TextFrame) {
+function check({ strokes, camera, pan, backdrop }: Scene, frame?: TextFrame) {
   const { width, height } = camera;
   const expected = rasterizePaperProInk(strokes, camera);
   const middle = height >> 1;
@@ -140,7 +150,7 @@ function check({ strokes, camera, pan }: Scene, frame?: TextFrame) {
       }
     }
   }
-  const probe = erasers?.restoredPixel({ strokes, camera });
+  const probe = erasers?.restoredPixel({ strokes, camera, backdrop });
   if (probe) {
     restored++;
     const { start, left, top } = probe;
@@ -317,7 +327,9 @@ async function run() {
       const same = (issue: typeof failure | undefined) =>
         issue?.mode === failure.mode &&
         (!("step" in failure) || ("step" in issue && issue.step === failure.step));
-      const small = replay ?? (await shrink(scene, async (candidate) => same(await inspect(candidate))));
+      // Keep the entire visibility probe. Its hidden lines have no
+      // flattened counterpart and a point deletion would change the oracle.
+      const small = replay ?? (scene.backdrop ? scene : await shrink(scene, async (candidate) => same(await inspect(candidate))));
       const result = await inspect(small);
       if (!same(result)) throw Error("Mismatch did not reproduce: " + JSON.stringify(failure));
       const origin = replay

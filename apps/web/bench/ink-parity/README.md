@@ -168,6 +168,8 @@ A saved Eraser (6) can uncover ink from a lower layer. Run `--erasers` to genera
 
 Half the pages end with a straight eraser across the centre. For these, the explorer paints the page up to the point where the group began and checks that the centre pixel came back. The report counts these checks under `restored`. They can catch a missed erase even when two renderers share the same mistake.
 
+On some of these pages the only nearby mark in a group is hidden. It still counts towards the group's bounds. When the group reaches the tile, its eraser saves the blue line underneath. Hide the entire group or delete the nearby mark and the later erase restores white. The explorer predicts the colour from those edits before it computes any bounds. If this check fails, the replay file includes the whole saved page so that reopening it exercises the tree walk again.
+
 Three older pens can switch from solid ink to a texture halfway through a stroke. The public tests keep the original Paintbrush at speed 80 or below, Ballpoint at pressure 204 or above and Marker at speed 40 or below with pressure at least 230. The textured segments and both first-generation pencils require the device’s patterns. They are tested separately with local resources. The recorded tablet sheets retain their original pen choices.
 
 `--coverage` records file, line and column for each instrumented function and decision. The `functions` list shows which bodies ran after setup. `locations` lists the outcomes taken and missed for conditions, loop tests, short circuits and switch cases, including fallthrough. For example, a missed `nullish` outcome means every sample supplied the value to the left of `??`. Try omitting that value in the generator.

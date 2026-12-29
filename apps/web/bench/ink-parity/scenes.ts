@@ -1,7 +1,12 @@
 import { END_MARKER, PaperProPen, Pen, PenColor, type Point } from "@weft/rm-format";
 import type { NativeCamera, NativeStroke } from "@weft/rm-ink/paper-pro";
 
-export type Scene = { strokes: NativeStroke[]; camera: NativeCamera; pan?: { x: number; y: number } };
+export type Scene = {
+  strokes: NativeStroke[];
+  camera: NativeCamera;
+  pan?: { x: number; y: number };
+  backdrop?: { page: string; start: number };
+};
 // All edits are immutable. Previously interesting scenes remain usable as parents.
 export function choices(seed: number) {
   function random() {

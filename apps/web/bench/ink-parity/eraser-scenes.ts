@@ -14,7 +14,7 @@ export function eraserExplorer(seed: number) {
   return (parents: readonly Scene[]): Scene => {
     const parent = parents.length && int(3) ? pick(parents) : undefined;
     const ink = parent?.strokes.filter(s => s.line.tool !== Pen.ERASER);
-    const next = draw(parent && ink?.length ? [{ ...parent, strokes: ink }] : []);
+    const next = draw(parent && ink?.length ? [{ camera: parent.camera, strokes: ink }] : []);
     const probe = turn++ % 2 === 0;
     const camera = probe ? { ...next.camera, scale: 1, rasterScale: 1 } : next.camera;
     const { x, y, width, height, scale } = camera;
@@ -39,6 +39,33 @@ export function eraserExplorer(seed: number) {
         block.extraValueData = stream.getBytes();
       }
       return block;
+    }
+    if (turn % 8 === 3) {
+      // A distant group with a local descendant. Its own eraser can only
+      // save the blue background if the group is visible and reaches this
+      // tile. A hidden mark contributes to its extent. A deleted one cannot.
+      // Decide this before flattening the tree or asking for layer bounds.
+      const outerVisible = turn === 3 || int(4) !== 0;
+      const nearby = turn === 3 || int(3) !== 0;
+      const deleted = turn !== 3 && int(4) === 0;
+      const far = paperProTileSize(camera).width * pick([2, 3, 4]) * pick([-1, 1]);
+      append(mark);
+      const outer = addInkGroup(doc, authorUuid).nodeId;
+      if (!outerVisible) doc.setLayerVisible(outer, false, { authorUuid });
+      append({ ...mark, color: PenColor.RED, points: [point(far - 12, 0, 32), point(far + 12, 0, 32)] }, outer);
+      let parentId = outer;
+      for (let i = 0, depth = 1 + int(4), hidden = int(depth); i < depth; i++) {
+        parentId = addInkGroup(doc, authorUuid, parentId).nodeId;
+        if (i === hidden) doc.setLayerVisible(parentId, false, { authorUuid });
+      }
+      const dx = nearby ? 0 : far;
+      const child = append({ ...mark, color: PenColor.RED, points: [point(dx - 12, 0, 32), point(dx + 12, 0, 32)] }, parentId);
+      if (deleted) doc.tombstone(child.itemId);
+      append({ ...erase, points: [point(far, -12, 48), point(far, 12, 48)] }, outer);
+      append(erase);
+      const bytes = doc.serialize();
+      const backdrop = { page: Buffer.from(bytes).toString("base64"), start: outerVisible && nearby && !deleted ? 1 : 0 };
+      return { camera, strokes: strokesFor(RmDocument.parse(bytes)), backdrop };
     }
     const split = turn === 1 || !!int(2);
     if (split) append({ ...mark, tool: Pen.MARKER_2, color: PenColor.HIGHLIGHT }, undefined,
@@ -72,10 +99,11 @@ export function eraserExplorer(seed: number) {
 // At 1x an upright eraser spanning the centre must uncover the pixel
 // already present at group entry. Resolve tile membership with integer
 // comparisons and paint just the prefix, bypassing the erase compositor.
-export function restoredPixel({ camera, strokes }: Scene) {
+export function restoredPixel({ camera, strokes, backdrop }: Scene) {
   const last = strokes.at(-1)?.line;
   if (camera.scale !== 1 || last?.tool !== Pen.ERASER || last.points.length !== 2) return;
   const left = camera.width >> 1, top = camera.height >> 1;
+  if (backdrop) return { start: backdrop.start, left, top };
   const x = left - camera.x, y = top - camera.y;
   const [a, b] = last.points;
   if (a!.x !== x || b!.x !== x || a!.y !== y - 12 || b!.y !== y + 12 || a!.width !== 48 || b!.width !== 48) return;

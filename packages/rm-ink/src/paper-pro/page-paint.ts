@@ -27,22 +27,29 @@ export function walkPagePaint(root: Group, paint: (
     const seen = new Set<Group>()
     let snapshot: Snapshot | undefined
     let pending = false
-    function visit(group: Group, depth: number, parent?: NativeRasterRegion) {
-        if (group.visible?.value === false || (depth && enter && !enter(group))) return
+    function visit(group: Group, depth: number, parent?: NativeRasterRegion, boundsOnly = false) {
+        // Group bounds are computed before checking a descendant's visibility.
+        // Hidden ink can admit an ancestor to a tile but never paints or takes a snapshot.
+        boundsOnly ||= group.visible?.value === false
+        if (boundsOnly ? !parent : depth && enter && !enter(group)) return
         if (depth > 128 || seen.has(group)) throw Error('Invalid preview group')
         seen.add(group)
         const children = group.children.entries()
         let bounds = parent
         // If a child starts before its parent's first mark, both snapshots
         // have identical contents. Keep the outermost group's wider bounds.
-        if (!pending && children.some(([, item]) => item.kind === 'line' && item.tool === Pen.ERASER)) {
+        if (!boundsOnly && !pending && children.some(([, item]) => item.kind === 'line' && item.tool === Pen.ERASER)) {
             bounds = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity }
             snapshot = { layer: crdtIdKey(group.nodeId), layerBounds: bounds }
             pending = true
         }
         for (const [id, item] of children) {
             if (item.kind === 'group') {
-                visit(item, depth + 1, bounds)
+                visit(item, depth + 1, bounds, boundsOnly)
+                continue
+            }
+            if (boundsOnly) {
+                if (bounds && item.kind === 'line' && item.points.length) include(bounds, paperProTileBounds(item))
                 continue
             }
             const mark = paint(group, id, item, snapshot)

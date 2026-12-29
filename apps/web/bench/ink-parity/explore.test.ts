@@ -413,3 +413,35 @@ test("a saved eraser catches a missing restore shared by the reference and worke
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30000);
+
+test("reopen a failing visibility tree with newly computed bounds", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ink-bounds-"));
+  const file = join(dir, "failure.json"), preload = join(dir, "hide.ts");
+  try {
+    await Bun.write(preload, `
+      Bun.plugin({
+        name: "discard-hidden-bounds",
+        setup(build) {
+          build.onLoad({ filter: /\\/paper-pro\\/page-paint\\.ts$/ }, async ({ path }) => ({
+            loader: "ts",
+            contents: (await Bun.file(path).text()).replace(
+              "boundsOnly ||= group.visible?.value === false",
+              "if (group.visible?.value === false) return"),
+          }));
+        },
+      });`);
+    const trial = Bun.spawnSync([process.execPath, "--preload", preload, command,
+      "--erasers", "--seed", "19", "--runs", "8", "--out", file]);
+    expect(trial.exitCode, trial.stderr.toString()).toBe(1);
+    expect(JSON.parse(trial.stderr.toString().split("\n")[0]!)).toMatchObject({ mode: "erased backdrop" });
+    const failure = await Bun.file(file).json();
+    const bytes = Buffer.from(failure.backdrop.page, "base64");
+    expect(Buffer.from(RmDocument.parse(bytes).serialize())).toEqual(bytes);
+    expect(run("--replay", file)).toMatchObject({ code: 0, out: "Replay matched" });
+    delete failure.backdrop.page;
+    await Bun.write(file, JSON.stringify(failure));
+    expect(run("--replay", file).err).toContain("Invalid backdrop probe");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);
