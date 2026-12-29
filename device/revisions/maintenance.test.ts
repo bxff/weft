@@ -4,11 +4,12 @@ import { Stream } from './stream'
 
 // No encrypted saves, local storage or network. Advance only the scheduler
 // and let the test decide when a peer check completes.
-function scheduler() {
+function scheduler(large = false) {
     const stop = new AbortController(), checks: string[] = [], checkpoints: string[] = []
     let release: (() => void) | undefined
     const timer = spyOn(offline, 'pause').mockImplementation((signal, ms) => new Promise(resolve => {
-        expect(ms).toBe(1200)
+        if (large) expect([1200, 3000]).toContain(ms)
+        else expect(ms).toBe(1200)
         expect(release).toBeUndefined()
         const finish = () => {
             signal.removeEventListener('abort', finish)
@@ -20,8 +21,9 @@ function scheduler() {
     }))
     const last = { tag: 'a' }
     const stream: Stream = Object.assign(Object.create(Stream.prototype), {
-        connection: {}, stop, signal: stop.signal, last,
-        state: { tag: () => last.tag, free() {} }, vault: { free() {} },
+        connection: large ? { editor: true } : {}, stop, signal: stop.signal, last,
+        checkpoints: 0, sealedSinceCheckpoint: large ? 1024 * 1024 : 0,
+        state: { tag: () => last.tag, count: () => 1, reduced: () => false, free() {} }, vault: { free() {} },
         async verifyPeers() { checks.push(last.tag) },
         async checkpoint() { checkpoints.push(last.tag) },
     })
@@ -155,4 +157,35 @@ test('a selection changed during the local repair check is never sealed', async 
     })
     await stream.checkpoint()
     expect(last.tag).toBe('b')
+})
+
+test('a new selection interrupts an optional large checkpoint, including during upload', async () => {
+    const s = scheduler(true)
+    try {
+        s.queue('a')
+        await s.tick()
+        expect(s.checks).toEqual(['a'])
+        expect(s.checkpoints).toEqual([])
+        s.queue('b')
+        await Bun.sleep(0)
+        await s.tick()
+        expect(s.checks).toEqual(['a', 'b'])
+        expect(s.checkpoints).toEqual([])
+
+        // No interrupt for an unchanged live notification.
+        s.queue('b')
+        const save = s.stream.checkpoint
+        let interrupted = false
+        s.stream.checkpoint = async signal => {
+            s.queue('c')
+            interrupted = !!signal?.aborted
+        }
+        await s.tick()
+        expect(interrupted).toBe(true)
+        s.stream.checkpoint = save
+        await s.tick()
+        await s.tick()
+        expect(s.checkpoints).toEqual(['c'])
+        expect(s.scheduled()).toBe(false)
+    } finally { s.close() }
 })

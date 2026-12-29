@@ -500,8 +500,12 @@ export class StudioController {
             // The editor filters palm events before emitting a pointer release.
             if ((info.name === 'pointer_up' || info.name === 'cancel' || info.name === 'complete') &&
                 !this.editor.inputs.getIsPointing()) notebook.pointerReleased?.()
-            if (info.type !== 'pointer' || info.name !== 'pointer_up' || info.button !== 0 ||
-                this.editor.getCurrentToolId() !== 'draw') return
+            if (info.type !== 'pointer' || info.name !== 'pointer_up' || info.button !== 0) return
+            if (this.editor.getCurrentToolId() === 'select') {
+                this.commitSelection()
+                return
+            }
+            if (this.editor.getCurrentToolId() !== 'draw') return
             // The post-event hook sees the settled draw. Process the SDK's
             // deferred store listeners now rather than a frame after release.
             this.editor.store._flushHistory()
@@ -1864,6 +1868,21 @@ export class StudioController {
         edit.projection = 'content'
     }
 
+    // An accepted paste or a completed drag is a transaction boundary.
+    // Keep batching while pointing, editing text or drawing an unfinished path.
+    private commitSelection(): void {
+        if (this.disposed || this.editor.inputs.getIsPointing() || this.editor.getEditingShapeId()) return
+        this.editor.store._flushHistory()
+        if (!this.pending.size || [...this.pending.values()].some(edit =>
+            edit.kind === 'overlay' && edit.projection === 'drawing')) return
+        if (this.debounce) clearTimeout(this.debounce)
+        this.debounce = setTimeout(() => {
+            if (this.disposed) return
+            if (this.editor.inputs.getIsPointing() || this.editor.getEditingShapeId()) return this.schedule()
+            void this.flush().catch(() => {})
+        }, 0)
+    }
+
     private schedule(): void {
         if (this.debounce) clearTimeout(this.debounce)
         // A previous save can still be visible during the debounce. Keep
@@ -2044,12 +2063,15 @@ export class StudioController {
 
     private async flushBatch(stageDraw: boolean): Promise<void> {
         if (this.disposed) return
-        // A pending refresh can fire between pointer-up and the next frame.
-        if (this.pendingAnchorReflow && !stageDraw) this.editor.store._flushHistory()
+        // A refresh or a delete can run after pointer-up and before the
+        // save task. Keep the original insertion attached to an undoable
+        // delete before detaching the batch, including after a font load.
+        if (!stageDraw) this.editor.store._flushHistory()
         const missing = this.missingProjectionFonts()
         if (missing.size) {
             await Promise.all([...missing].map(key => this.ensureFont(key)))
             if (this.disposed) return
+            if (!stageDraw) this.editor.store._flushHistory()
         }
         // Keep the group's overlay and a new image in the same write, even
         // if a drag starts before the paste debounce has elapsed.
@@ -3001,6 +3023,10 @@ export class StudioController {
                 if (op?.type !== 'insert-image' || !imageCorners(op.vertices, [0, 1, 2, 2, 3, 0]))
                     throw new CanvasPasteError('A photo can’t be saved at this position. The page was not pasted.')
             }
+            // The SDK can finish a shared asset or delete a placement on
+            // its first frame. Capture those changes in the same undo unit.
+            // Keep the normal timer as a fallback for a hidden tab.
+            requestAnimationFrame(() => { if (current()) this.commitSelection() })
             if ('notice' in prepared && prepared.notice) this.pasteNotice?.(prepared.notice)
         } catch (error) {
             if (!current()) return

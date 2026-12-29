@@ -282,6 +282,7 @@ export class Stream {
     private repairs = 0
     get repairCount() { return this.repairs }
     private requestedCheck: string | undefined
+    private idleCheckpoint: AbortController | undefined
     policy = false
 
     constructor(private readonly key: StreamKey, readonly connection: Connection, private readonly source?: Stream) {
@@ -528,6 +529,7 @@ export class Stream {
         const fresh = fast ?? this.replayStep(() => withBlobs(objects, blobs =>
             this.preparingPdf && objects.size ? this.log.receive_for_pdf(raw, blobs) : this.log.receive(raw, blobs)))
         if (fresh) {
+            this.idleCheckpoint?.abort()
             this.sealedSinceCheckpoint += byteLength(save.header) + byteLength(save.body)
             // A large PDF can have a very small signed manifest. The
             // checkpoint records its references, never another full PDF.
@@ -1155,6 +1157,7 @@ export class Stream {
         const tag = this.tag
         if (this.lastCheck?.tag === tag && Date.now() - this.lastCheck.at < 60_000) return
         const idle = this.requestedCheck === undefined
+        if (this.requestedCheck !== tag) this.idleCheckpoint?.abort()
         this.requestedCheck = tag
         if (idle) void this.runMaintenance()
     }
@@ -1172,7 +1175,18 @@ export class Stream {
             await this.checkBackups(signal)
             if (signal.aborted || tag !== this.tag || tag !== this.log.tag()) return
             if (await this.verifyPeers(signal) === 'conflict') return
-            if (!signal.aborted && tag === this.tag && !this.disagreement) await this.checkpoint(signal)
+            if (signal.aborted || tag !== this.tag || this.disagreement) return
+            // A checkpoint is optional. A multi-megabyte snapshot taken
+            // mid-drag can monopolize the same uplink as the next save.
+            // Check peers on the usual cadence, yield the upload to new work.
+            if (this.connection.editor) {
+                const idle = this.idleCheckpoint = new AbortController()
+                try {
+                    const background = AbortSignal.any([signal, idle.signal])
+                    if (this.checkpointDue()) await pause(background, 3000)
+                    if (!background.aborted && tag === this.tag && tag === this.log.tag()) await this.checkpoint(background)
+                } finally { this.idleCheckpoint = undefined }
+            } else await this.checkpoint(signal)
         } catch {
             // Optional work. Retry on an ordinary exchange, without polling.
         } finally {
@@ -1286,7 +1300,14 @@ export class Stream {
             signal?.throwIfAborted()
             this.signal.throwIfAborted()
             // Do not retry a missing or invalid manifest on each idle pass.
+        } finally {
+            // An interrupted read says nothing about the manifest.
+            if (signal?.aborted && this.inspectedIndex === id) delete this.inspectedIndex
         }
+    }
+
+    private checkpointDue() {
+        return this.log.count() >= this.checkpoints + 256 || this.sealedSinceCheckpoint >= 1024 * 1024
     }
 
     async checkpoint(signal?: AbortSignal) {
@@ -1294,7 +1315,7 @@ export class Stream {
             !this.log.can_checkpoint() ||
             this.disagreement || this.unsaved.size || !this.last || this.last.tag !== this.log.tag()) return
         const view = this.last, tag = view.tag, epoch = this.verifiedEpoch
-        const due = this.log.count() >= this.checkpoints + 256 || this.sealedSinceCheckpoint >= 1024 * 1024
+        const due = this.checkpointDue()
         if (!due && this.compared === view && epoch !== undefined) await this.inspectIndex(view, signal)
         const old = this.obsolete
         if (old) {

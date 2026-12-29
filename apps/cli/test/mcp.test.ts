@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { decode } from 'fast-png'
+import { relayLink } from '../../../e2e/relay-link'
 import { colorPagesPdf } from '../../../e2e/pdf-fixture'
 import { startCloud } from '../../cloud/src/server'
 import { testDatabase } from '../../cloud/test/postgres'
@@ -25,7 +26,20 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
     await init({ module_or_path: await Bun.file(new URL('../../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
     await using db = await testDatabase()
     const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
-    const url = 'http://127.0.0.1:' + relay.port
+    const link = await relayLink('http://127.0.0.1:' + relay.port)
+    const url = link.origin
+    async function timedMove<T>(kind: string, move: () => Promise<T>) {
+        const rtt = Number(process.env.WEFT_TEST_RTT_MS ?? 20)
+        link.shape(rtt, Number(process.env.WEFT_TEST_KBPS ?? 5000))
+        const started = performance.now()
+        try {
+            const result = await move()
+            const ms = Math.round(performance.now() - started)
+            console.log('MCP', kind, 'call to result', ms, 'ms at RTT', rtt)
+            expect(ms).toBeLessThan(500)
+            return result
+        } finally { link.shape(0, Infinity) }
+    }
     const account = await relay.store.mintApiKey('u', 'mcp')
     const root = mkdtempSync(join(tmpdir(), 'weft-mcp-'))
     const file = join(root, 'key')
@@ -131,7 +145,8 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         const beforeMove = await reviewedDirectory()
         expect(await move(document, child, folder, beforeMove, true)).toEqual(stale)
         await writer.call('move_item', { document, parent: folder }, true)
-        expect(await move(document, '', folder, beforeMove)).toEqual({ document, parent: folder })
+        expect(await timedMove('move_item', () => move(document, '', folder, beforeMove)))
+            .toEqual({ document, parent: folder })
         // If the reply never reaches the caller, a retry must not move it again.
         expect(await move(document, '', folder, beforeMove, true)).toEqual(stale)
         expect(await move(document, '', child, beforeMove, true)).toEqual(stale)
@@ -284,7 +299,8 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         } finally { book.close(); fresh.close() }
         const edit = (revision: string, operation: unknown, error = false) =>
             call('apply_ops', { ...target, revision, ops: [operation] }, error)
-        const moved = await edit(text.revision, { type: 'move', ids, dx: 2, dy: -3 })
+        const moved = await timedMove('apply_ops move', () =>
+            edit(text.revision, { type: 'move', ids, dx: 2, dy: -3 }))
         const after = (await call('read_page', target)).strokes.items[0]
         expect(after.bounds.left).toBe(22)
         expect(moved.moved).toEqual({ [ids[0]]: after.id })
@@ -551,6 +567,7 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
     } finally {
         await Promise.all(clients.map(c => c.close()))
         library.close()
+        await link.close()
         await relay.stop()
         rmSync(root, { recursive: true, force: true })
     }
