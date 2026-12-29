@@ -51,13 +51,24 @@ impl Library {
         })
     }
 
+    // An interrupted batch can leave an entirely new generation of files.
+    // Repeat startup's checks, without ever adopting different roots.
+    pub(super) async fn revalidate(&self) -> io::Result<()> {
+        self.check_roots()?;
+        let (path, live) = (self.working.clone(), self.live.clone());
+        let checked = tokio::task::spawn_blocking(move || Self::open(&path, &live)).await??;
+        checked.check_roots()?;
+        self.check_roots()
+    }
+
     pub(super) fn recovery_identity(&self) -> io::Result<(u64, u64)> {
         let metadata = self.source.metadata()?;
         Ok((metadata.dev(), metadata.ino()))
     }
 
     pub(super) fn sync_previous_index(&self) -> io::Result<()> {
-        let index = crate::native_capture::regular_file(&self.source, OsStr::new(".tree"), u64::MAX)?;
+        let index =
+            crate::native_capture::regular_file(&self.source, OsStr::new(".tree"), u64::MAX)?;
         if index.metadata()?.len() == 0 {
             return Err(io::Error::other("empty stock sync index"));
         }
@@ -219,18 +230,51 @@ impl Lease {
     }
 }
 
+pub(super) enum Shutdown {
+    Parked,
+    Interrupted,
+}
+
 pub(crate) struct Worker {
+    descendants: tokio::net::unix::pipe::Receiver,
     stock: Child,
     bus: Child,
     _runtime: tempfile::TempDir,
 }
 
 impl Worker {
+    // The supervisor owns a copy of the service lease too, so holding it
+    // alone cannot prove a forked writer is gone. EOF on this pipe requires
+    // every inherited writer to have closed its end.
+    pub(super) fn spawn(
+        mut command: Command,
+        bus: Child,
+        runtime: tempfile::TempDir,
+    ) -> io::Result<Self> {
+        let (writer, descendants) = tokio::net::unix::pipe::pipe()?;
+        let fd = writer.as_raw_fd();
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let stock = command.spawn()?;
+        Ok(Self {
+            stock,
+            bus,
+            descendants,
+            _runtime: runtime,
+        })
+    }
+
     pub(crate) async fn start(
         library: &Library,
         lease: &Lease,
         verified_binary: &File,
-    ) -> Result<(Self, Connection, OwnedUniqueName), StartError> {
+    ) -> Result<(Self, Connection), StartError> {
         let mount = library.mount()?;
         let runtime = tempfile::Builder::new()
             .prefix("weft-stock-")
@@ -286,7 +330,7 @@ impl Worker {
         let executable = format!("/proc/self/fd/{}", verified_binary.as_raw_fd());
         let mut command = child(&executable, Some((mount, lease.0.as_raw_fd())));
         command.as_std_mut().arg0(STOCK);
-        let stock = command
+        command
             .current_dir("/home/root")
             .env("HOME", "/home/root")
             .env("XDG_DATA_HOME", "/home/root/.local/share")
@@ -295,22 +339,26 @@ impl Worker {
             .env("DBUS_SYSTEM_BUS_ADDRESS", &address)
             .env("DBUS_SESSION_BUS_ADDRESS", &address)
             .env_remove("DBUS_STARTER_ADDRESS")
-            .env_remove("DBUS_STARTER_BUS_TYPE")
-            .spawn()?;
-        let mut worker = Self {
-            stock,
-            bus,
-            _runtime: runtime,
-        };
-        let ready = tokio::time::timeout(STARTUP, async {
-            let bus = fdo::DBusProxy::new(&upstream).await?;
-            let pid = worker
+            .env_remove("DBUS_STARTER_BUS_TYPE");
+        Ok((Self::spawn(command, bus, runtime)?, upstream))
+    }
+
+    pub(super) async fn owner(
+        &mut self,
+        upstream: &Connection,
+        library: &Library,
+        lease: &Lease,
+        verified_binary: &File,
+    ) -> Result<OwnedUniqueName, StartError> {
+        tokio::time::timeout(STARTUP, async {
+            let bus = fdo::DBusProxy::new(upstream).await?;
+            let pid = self
                 .stock
                 .id()
                 .ok_or_else(|| io::Error::other("no stock worker PID"))?;
             let name: zbus::names::BusName<'_> = SERVICE.try_into().expect("stock service name");
             loop {
-                if worker.stock.try_wait()?.is_some() || worker.bus.try_wait()?.is_some() {
+                if self.stock.try_wait()?.is_some() || self.bus.try_wait()?.is_some() {
                     return Err(io::Error::other("stock session exited during startup").into());
                 }
                 if bus.name_has_owner(name.clone()).await? {
@@ -334,21 +382,20 @@ impl Worker {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
-        .await;
-        match ready {
-            Ok(Ok(owner)) => Ok((worker, upstream, owner)),
-            failure => {
-                worker.stop(false).await?;
-                Err(failure?.expect_err("worker failed to start"))
-            }
-        }
+        .await?
     }
 
-    pub(crate) async fn stop(&mut self, batch_ended: bool) -> io::Result<()> {
+    pub(super) async fn stop(&mut self, batch_ended: bool) -> io::Result<Shutdown> {
         let stock = stop(&mut self.stock, Duration::from_secs(90)).await;
-        let bus = stop(&mut self.bus, Duration::from_secs(2)).await;
-        stock.and_then(|(status, signalled)| clean_stock_exit(status, batch_ended && signalled))
-            .and(bus.map(drop))
+        stop(&mut self.bus, Duration::from_secs(2)).await?;
+        let (status, signalled) = stock?;
+        use tokio::io::AsyncReadExt;
+        if tokio::time::timeout(Duration::from_secs(2), self.descendants.read(&mut [0])).await??
+            != 0
+        {
+            return Err(io::Error::other("unexpected stock descendant pipe data"));
+        }
+        classify_shutdown(status, signalled, batch_ended)
     }
 }
 
@@ -376,6 +423,19 @@ fn child(path: &str, writer: Option<(Mount, libc::c_int)>) -> Command {
         });
     }
     command
+}
+
+fn classify_shutdown(
+    status: ExitStatus,
+    signalled: bool,
+    batch_ended: bool,
+) -> io::Result<Shutdown> {
+    use std::os::unix::process::ExitStatusExt;
+    if !batch_ended && (status.success() || signalled && status.signal() == Some(libc::SIGTERM)) {
+        return Ok(Shutdown::Interrupted);
+    }
+    clean_stock_exit(status, batch_ended && signalled)?;
+    Ok(Shutdown::Parked)
 }
 
 fn clean_stock_exit(status: ExitStatus, parked_after_batch: bool) -> io::Result<()> {
@@ -429,6 +489,38 @@ mod tests {
         assert!(clean_stock_exit(terminated, false).is_err());
         assert!(clean_stock_exit(ExitStatus::from_raw(1 << 8), true).is_err());
         assert!(clean_stock_exit(ExitStatus::from_raw(libc::SIGKILL), true).is_err());
+        assert!(classify_shutdown(terminated, false, false).is_err());
+        assert!(classify_shutdown(ExitStatus::from_raw(libc::SIGKILL), true, false).is_err());
+        assert!(matches!(
+            classify_shutdown(terminated, true, false),
+            Ok(Shutdown::Interrupted)
+        ));
+        assert!(matches!(
+            classify_shutdown(ExitStatus::from_raw(0), false, false),
+            Ok(Shutdown::Interrupted)
+        ));
+        assert!(matches!(
+            classify_shutdown(terminated, true, true),
+            Ok(Shutdown::Parked)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_surviving_writer_cannot_earn_a_checkpoint() -> io::Result<()> {
+        // Simulate a descendant retaining the write end after the
+        // registered worker and bus exit. There is no writer in the test
+        // accessing the filesystem or global lease.
+        let mut stock = Command::new("sleep");
+        stock.arg("60").kill_on_drop(true);
+        let bus = Command::new("sleep").arg("60").kill_on_drop(true).spawn()?;
+        let mut worker = Worker::spawn(stock, bus, tempfile::tempdir()?)?;
+        let (_inherited, pipe) = tokio::net::unix::pipe::pipe()?;
+        worker.descendants = pipe;
+        assert_eq!(
+            worker.stop(true).await.err().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -457,7 +549,10 @@ mod tests {
         std::os::unix::fs::symlink("original.png", image).unwrap();
 
         let library = Library::open(&working, &live).unwrap();
-        assert_eq!(library.sync_previous_index().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            library.sync_previous_index().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         fs::write(working.join(".tree"), []).unwrap();
         assert!(library.sync_previous_index().is_err());
         fs::write(working.join(".tree"), b"previous index").unwrap();

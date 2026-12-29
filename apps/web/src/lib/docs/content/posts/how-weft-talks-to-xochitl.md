@@ -180,7 +180,11 @@ syncStatusChanged (i)s          (0,), …
 syncStatusChanged (i)s          (1,), …
 ```
 
-The empty reply just means the call returned. `0` means busy and `1` means success. Values from `2` through `9` end the batch with an error. We start listening before making the call and ignore statuses up to the reply, otherwise we can end up counting the previous sync’s success twice. After 90 seconds without a final status Weft stops the worker and checks the files before bringing changes back.
+The empty reply just means the call returned. `0` means busy and `1` means success. Values from `2` through `9` end the batch with an error. We start listening before making the call and ignore statuses up to the reply, otherwise we can end up counting the previous sync’s success twice.
+
+We used to give the whole batch 90 seconds. On one tablet, a minute into the transfer, the service reported 3.4 MB out of 10.7 MB. Thirty seconds later Weft stopped it. The service had done exactly what we asked. It had no way to report a completed sync after we’d stopped it.
+
+The [listener](https://github.com/bxff/weft/blob/main/device/rmsyncd/src/paired/batch.rs) now measures 90 seconds **without progress**. A document advancing buys it time. Repeating the same message doesn’t. If we interrupt a batch, we need to establish that the writer has exited and check the files again. We can then ask for another scan. We still need a successful reply and a saved index before installing anything into that copy.
 
 There’s a small catch to running two copies. After a download, `rm-sync` can leave an empty file called `D.dirty` next to the notebook. When `xochitl` gets the update or loads the entry, it looks for that file and removes it. On the side where you write, Weft waits.
 

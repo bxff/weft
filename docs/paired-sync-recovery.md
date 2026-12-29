@@ -66,3 +66,21 @@ LLVM branch coverage on one instrumented build of the revisions library showed t
 To repeat the measurement, build the library tests on Rust nightly with `RUSTFLAGS="-C instrument-coverage -Zcoverage-options=branch"`. Run the same executable with `ordinary_edit_histories`, then with both `ordinary_edit_histories native_record_histories`, then without filters. Use a separate `LLVM_PROFILE_FILE` directory per run and merge each set with the matching toolchain’s `llvm-profdata`. In `llvm-cov report --show-branch-summary` inspect `ink/native/text/order.rs`, `ink/native/text.rs` and `ink/native/changes/materialize.rs`. Compiler changes can change the denominators.
 
 Branch counts tell us which decisions ran. They don't say whether a test would have noticed a missing stroke. We also checked that the old reader failed the reduced case, that independent saves produced the expected text and pens, and that the second client got the whole notebook. Multiple simultaneous broken references, unknown future block semantics and the time a physical screen takes to repaint still require separate evidence.
+
+## Why a busy stock worker could remain stuck
+
+The isolated service started on a backlog of thousands of small files. At 60 seconds it reported 3.42 MB transferred out of 10.74 MB. At 90 seconds the supervisor stopped it. The old code used one deadline for the entire batch and treated the requested SIGTERM before confirmation as an unverified shutdown. It set a permanent failure flag and returned from the task that should have scheduled the next scan. Retrying a page upload could never clear that flag.
+
+Two questions need different answers. Did the process stop writing? Did the batch finish successfully? An interrupted transfer can answer yes to the first and no to the second.
+
+* [Watch the private owner](../device/rmsyncd/src/paired/batch.rs) while waiting for its reply. Drain early signals so the reply can get through. Check receive order before counting a completion. New progress extends the idle deadline. An alternating pair of old reports cannot keep a stalled writer alive.
+* [Verify shutdown](../device/rmsyncd/src/stock_worker.rs) of the child and bus. Check for inherited writer handles. A forced kill, unknown exit, failed reap or outstanding writer cannot authorize a handoff.
+* [Start observation again](../device/rmsyncd/src/paired.rs) after an interrupted, verified stop. Forget the old scan and baseline. Recheck both roots and the private files. A temporary validation failure can be retried on the ordinary poll. Require a fresh capture under current credentials. A successful batch and a durable index are required before writing into the private copy. No notebook, page or save receipt is cleared.
+
+The earlier tests checked exit codes with no running supervisor. The [new tests](../device/rmsyncd/src/paired/batch_tests.rs) use a private D-Bus, disposable directories and real child processes. No tablet or account is required. On Linux with dbus-daemon installed, run
+
+```sh
+WEFT_REQUIRE_DBUS=1 cargo test --manifest-path device/Cargo.toml --locked -p rmsyncd --bin rmsyncd paired:: stock_worker::
+```
+
+These tests check the handoff and the actual signal stream. They do not simulate the vendor’s cloud or establish that a specific remote upload completed. Confirm delivery separately by comparing the receiving page to the expected signed result.
