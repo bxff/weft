@@ -236,6 +236,53 @@ Ordinary text, sticky notes, geometric shapes and arrows keep their rich text in
 | Geometry label overflow | Cut the ink to the rectangular HTML container, including inside a rotated group. Clip a highlight's rectangle before converting it to a stroke. | The stock format has no general clip path. Round caps can extend by a nib radius. A geo's outline can differ from its rectangular clipping box. |
 | Plain CLI edits | Accept normalized TipTap defaults. Refuse edits that would discard direction, list structure, task state, inline formatting or clipped letters. Use the browser for tabs, carriage returns, invisible controls and fallback fonts. | Plain CLI layout uses font advances. A prior label revision can be read-only in the CLI. Empty shapes keep their previous revision. Opening a notebook does not rewrite it. |
 
+### How many pen marks does a label need?
+
+New labels trace a connected letter with one continuous, variable-width Fineliner path where its outline permits. A B or an 8 can have two holes and still be one stroke. Erasing that stroke removes the whole letter. A lowercase i keeps a separate dot. Erasing just the dot leaves the stem as native ink for review. A letter, its underline, a checkbox and a neighboring letter keep separate identities. Clipping may split paths. There is no hidden bitmap or white stroke across a counter.
+
+The [path builder](../packages/rm-ink/src/glyph-path.ts) samples a bundled font at 1,000 units per em, checks every contour constraint, then follows the interior between opposing edges. It retraces existing branches to reach forks. Separate components and overlapping accents may require more strokes. The first sample aims for a representative stem width because stock PDF output can use one width for a whole line. Finite sampling, quantized widths, pen feathering and uniform-width output can all change the result. A failed contour check retains the inset scan conversion. Missing fonts still use the measured browser fallback.
+
+The cache stores at most 256 unplaced glyphs per live font. First use can cost more CPU than scan conversion. Repeated edits reuse those paths at the new size, origin, rotation and color. Opening an existing page preserves accepted marks. A subsequent label edit can replace old scan rows. The CLI can still verify previous revisions and refuses a mismatched projection.
+
+Run `bun --no-env-file apps/web/bench/compact-glyphs.ts --outlines --timing` with the compiled ink module and Playwright Chromium installed. The test compares a fresh browser raster of each symbol to the local Paper Pro model at 112 pixels per em. It also tries a constant first width and a deliberately displaced image. Font parsing is outside the timings.
+
+| 94 visible ASCII symbols × 16 faces × 4 sizes | Previous scan rows | Connected paths |
+| --- | ---: | ---: |
+| One native line | 874 / 6,016 | 5,392 / 6,016 |
+| Native lines | 21,850 | 6,768 |
+| Pen samples | 433,594 | 290,576 |
+| Foreground intersection over union | 84.01% | 92.88% |
+| Lowest individual overlap | 45.37% | 77.07% |
+
+Constant-width replay reached 92.29% aggregate overlap and the displaced control reached 27.33%. All 14,184 distinct nonempty outlines across the bundled faces yielded finite paths. That last check tests construction only. The visual sweep covers ASCII. These measurements use an offline renderer, separate from physical stock evidence below.
+
+On a shared Mac, five interleaved trials of the benchmark sentence at size 24 measured median first projections of 61–215 ms across the four regular faces, compared with 50–203 ms before. Sans and Mono were slower on that first use. The next 25 projections together took 74–120 ms with the cache and 2,623–4,285 ms with scan rows. These are local CPU observations under load. They do not measure tablet performance.
+
+The production Chromium test exported 29 snapshots of nine editing workflows, including repeated downloads and deleted content. Summing the same steps at `522e142f` and after the change gives the following costs. Only the last row includes native document metadata and retained history.
+
+| Editor downloads | Scan rows | Connected paths |
+| --- | ---: | ---: |
+| Live native lines | 5,166 | 1,816 |
+| Live samples | 99,521 | 73,745 |
+| Total .rm bytes | 1,780,220 | 1,171,986 |
+
+A saved 3.29.1-1831 ARM stock reader and writer reopened all 29 new downloads offline. Each load advanced the counter once without a merge, preserving all 1,816 ordered live identifiers, line payloads and color tags. This checks serialization. There was no new physical capture of these letters.
+
+Both sets of downloads were rendered against the **original** Chromium crops at the original cameras, using the same offline foreground test described below. Seven of eight fresh reference images were byte-identical. The nested group crop differed on repeat, so the comparison kept the original. Neither the rasterizer nor the references were changed.
+
+| Scene | Scan rows | Connected paths | New misses / extras beyond 2 px |
+| --- | ---: | ---: | ---: |
+| Headings and styled runs | 81.66% | 89.73% | 0 / 0 |
+| Tasks and lists | 82.76% | 90.48% | 0 / 0 |
+| Direction and link edit | 61.33% | 72.28% | 0 / 0 |
+| Rotated nested labels | 82.15% | 87.68% | 8 / 0 |
+| Geometry cropping | 81.98% | 87.80% | 11 / 0 |
+| Mixed fallback | 77.38% | 87.09% | 0 / 0 |
+| Blank arrow labels | 97.62% | 97.62% | 0 / 0 |
+| Cleared arrow labels | 97.72% | 97.72% | 0 / 0 |
+
+The [partial erase control](../e2e/editor-bindings.spec.ts) edits a downloaded revision through a simulated tablet client. Deleting the final B shortens the editable text. Removing just one mark from the i requires review, and choosing **Keep as ink** retains every surviving mark on reopen. Newly projected CLI geometry also checks the whole stored pen radius against the rotated box. It refuses to write a letter that only fits by its centerline.
+
 ### Checking text
 
 Run the [layout comparison](../apps/web/bench/label-layout.ts) after the production web build. It mounts the installed SDK and the production stylesheet in separate contexts. It compares positions and dimensions for each character with the visible SDK DOM. Missing shapes or changed character counts fail the run. [Browser tests](../e2e/shape-typography.spec.ts) separately create a library and notebook, use the File menu, check native marks, edit in another browser profile and reload again.
@@ -251,7 +298,7 @@ done
 
 Each engine measured 6,694 characters in 298 cases. The rendered coordinates and dimensions matched the installed SDK. Maximum absolute error in projection was 0.012 CSS pixels in Chromium and WebKit and 0.022 in Firefox, rounded up. The suite crosses font, size, shape family, scaling, script and mark choices, with additional alignment and heading cases. It does not enumerate every possible document or gesture.
 
-The next table compares actual Chromium crops with the **offline Paper Pro model** rendering the downloaded page. Foreground uses green below 170. Overlap is intersection over union at the recorded camera. Misses and extras count pixels with no corresponding foreground within two pixels on either axis. The displaced control samples the native image 16 pixels right and 12 down.
+The next table records the earlier scanline baseline. It compares actual Chromium crops with the **offline Paper Pro model** rendering the downloaded page. Foreground uses green below 170. Overlap is intersection over union at the recorded camera. Misses and extras count pixels with no corresponding foreground within two pixels on either axis. The displaced control samples the native image 16 pixels right and 12 down.
 
 | Scene | Regions | Overlap | Misses | Extras | Displaced misses |
 | --- | ---: | ---: | ---: | ---: | ---: |

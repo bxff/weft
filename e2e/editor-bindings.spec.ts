@@ -334,6 +334,34 @@ async function labelEditor(page: Page, origin: string, name: string, options: {
     return { open, close, text, actions, snapshot, erase }
 }
 
+test('a connected letter erases in one stroke while a detached dot still requires review', async ({ page, baseURL }) => {
+    const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, 'Counters', { generated: true })
+    await createItem(page, 'Counters')
+    await open()
+    await addText(page, 'BiO8B')
+    const initial = await snapshot()
+    const lines = initial.layers[0]!.lines
+    // B O 8 B each have one editable stroke. The i has a stem and a dot.
+    expect(lines).toHaveLength(6)
+    expect(lines.every(s => s.tool === Pen.FINELINER_2)).toBe(true)
+    const { partial: shortened, erased } = await erase(initial, 'erase-glyphs', 4)
+    expect(erased[4]).toHaveLength(1)
+    expect(shortened.layers[0]!.lines).toHaveLength(5)
+    await expect(text).toHaveText('BiO8')
+    await expect(actions).toHaveCount(0)
+    const { partial, erased: pierced } = await erase(shortened, 'pierce-label')
+    expect(pierced[1]).toHaveLength(1)
+    expect(partial.layers[0]!.lines).toHaveLength(4)
+    await expect(actions).toContainText('BiO8')
+    await expect(text).toHaveCount(0)
+    await button(page, 'Keep as ink').click()
+    await expect(actions).toHaveCount(0)
+    await close()
+    await open()
+    expect(await snapshot()).toEqual(partial)
+    await expect(text).toHaveCount(0)
+})
+
 test('shorten a suffix, review a hole, re-attach once and then keep a later erase', async ({ page, baseURL }) => {
     const { open, close, text, actions, snapshot, erase } = await labelEditor(page, baseURL!, 'Label', { generated: true })
     await createItem(page, 'Label')

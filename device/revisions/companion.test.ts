@@ -361,11 +361,11 @@ test('a browser batch stays one save across a lost reply, tablet echo and restar
         try {
             const saved: string[] = []
             const session = new OfflineSession(await browser.editorPage(page), () => {}, id => saved.push(id))
-            // A single editor flush can project over a thousand native pens.
-            const edits = Array.from({ length: 96 }, (_, i) => {
+            // Even at one pen per letter this flush must exceed a thousand pens.
+            const edits = Array.from({ length: 240 }, (_, i) => {
                 const text = i % 2 === 0 ? 'BATCH' : 'ECHO'
                 const op = shapeEdit({ type: 'create_shape', kind: 'text', layer: 'Layer 1',
-                    x: 50 + (i % 8) * 150, y: 50 + Math.floor(i / 8) * 100, text, font: 'sans' }, undefined, { points: 10000 })
+                    x: 50 + (i % 8) * 150, y: 50 + Math.floor(i / 8) * 55, text, font: 'sans' }, undefined, { points: 10000 })
                 if (op.type !== 'upsert-shape') throw Error('Expected a projected label')
                 return op
             })

@@ -4,7 +4,7 @@ import {
     Vec, ZERO_INDEX_KEY, type Geometry2d, type TLShape, type TLShapeId, type TLPageId,
 } from 'tldraw'
 import type { LocalOp } from '@weft/sync-engine'
-import { glyphClusters, measureText, textToGlyphParts, wrappedLineCount } from '@weft/rm-ink'
+import { glyphClusters, measureText, RM_SCALE, textToGlyphParts, wrappedLineCount } from '@weft/rm-ink'
 import { legacyProjections, projectionFamily, projectionRevision, ShapeInkProjector, STROKE_SIZES } from './shape-projection'
 import type { ProjectionFamily } from './projection-fonts'
 
@@ -52,7 +52,7 @@ function bodyGeometry(shape: TLShape): Geometry2d {
 
 // Plain paragraphs use the regular font's advances. Browsers still measure
 // the actual DOM. Edits to existing shapes require an exact native match.
-function plainLabel(shape: TLShape, text: string, font: Font, t: Mat) {
+function plainLabel(shape: TLShape, text: string, font: Font, t: Mat, legacyScanlines: boolean) {
     if (shape.type !== 'text' && shape.type !== 'geo' && shape.type !== 'arrow' && shape.type !== 'note')
         throw Error('Unsupported label')
     // A missing glyph can have a perfectly valid rectangular outline.
@@ -107,7 +107,21 @@ function plainLabel(shape: TLShape, text: string, font: Font, t: Mat) {
     const parts = textToGlyphParts(font, layout, {
         x: shape.x, y: shape.y, rotation: shape.rotation,
         m: [t.a, t.b, t.c, t.d, t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f],
-    }, color, { nib: 'fineliner', align, ...(width !== undefined && { width }) })
+    }, color, { nib: 'fineliner', legacyScanlines, align, ...(width !== undefined && { width }) })
+    // A compact centerline can clear a box while its broad nib sticks out.
+    // Test the stored centers in the box's own axes. Linear interpolation
+    // of both position and radius keeps the spans between them inside too.
+    // Earlier accepted scanline pages must still use their old clip checks.
+    if (shape.type === 'geo' && !legacyScanlines) {
+        const inverse = Mat.Inverse(t)
+        const { w, h, growY } = shape.props
+        const stored = (v: number) => Math.fround(Math.round(v * 100) / 100) * RM_SCALE
+        for (const part of parts) for (const stroke of part.strokes) for (const p of stroke.points) {
+            const q = Mat.applyToPoint(inverse, { x: stored(p.x), y: stored(p.y) })
+            if (Math.min(q.x, w - q.x, q.y, h + growY - q.y) < p.width * RM_SCALE / 8 - 1e-8)
+                throw new RangeError('The label would be clipped. Enlarge the shape or use the browser.')
+        }
+    }
     if (ranges.length !== offset) for (const part of parts) {
         const range = ranges[Number(part.partKey.slice('glyph:'.length))]!
         part.partKey = 'glyph:' + range.start
@@ -148,8 +162,8 @@ export function createHeadlessProjector(readFont: (family: ProjectionFamily) => 
         let geometry: Geometry2d | undefined
         let label: ReturnType<typeof plainLabel> | undefined
         const projector = new ShapeInkProjector(transform, () => geometry ??= bodyGeometry(shape), {
-            legacyProjection: legacyProjection ?? false,
-            label: (s, text) => label ??= plainLabel(s, text, fonts.get(projectionFamily(s)), transform),
+            legacyProjection: legacyProjection === 'scanlines' ? false : legacyProjection ?? false,
+            label: (s, text) => label ??= plainLabel(s, text, fonts.get(projectionFamily(s)), transform, !!legacyProjection),
         })
         const parts = projector.project(shape)
         if (!Array.isArray(parts)) throw Error('Cannot project this shape as native ink')

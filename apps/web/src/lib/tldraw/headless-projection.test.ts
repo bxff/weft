@@ -40,9 +40,32 @@ test('plain text uses the regular face once, with stable glyph keys across TipTa
     const shape = { ...origin, type: 'text' as const, props }
     const result = project(shape)
     expect(result.parts.map(p => p.partKey)).toEqual(['glyph:0', 'glyph:1', 'glyph:3'])
+    expect(result.parts.map(p => p.strokes.length)).toEqual([1, 2, 1])
+    // Accepted scanline geometry from 522e142f must still verify, including
+    // the separate dot. A forged revision must not select the old writer.
+    const old = project(shape, '769d6a00')
+    expect(old.renderRevision).toBe('769d6a00')
+    expect(old.parts.map(p => hashStrokes(p.strokes))).toEqual(['2:8acda574', '2:a4720612', '2:c11b2f64'])
+    expect(result.renderRevision).not.toBe(old.renderRevision)
+    expect(project(shape, '769d6a01')).toEqual(result)
     const richText = { ...props.richText, attrs: { dir: 'auto' } }
     expect(project({ ...shape, props: { ...props, richText } })).toEqual(result)
     expect(reads).toEqual(['sans'])
+})
+
+test('CLI geometry checks full letter width, including side bearings after rotation', () => {
+    const project = createHeadlessProjector(() => Uint8Array.from(readFileSync(
+        new URL('../../../static/fonts/projection/WeftOverlaySans.woff', import.meta.url),
+    )).buffer)
+    for (const rotation of [0, 0.91, Math.PI / 2]) for (const [letter, height] of [['O', 34], ['!', 33]] as const) {
+        const shape = (h: number) => ({
+            ...origin, rotation, type: 'geo' as const, props: { ...GeoShapeUtil.prototype.getDefaultProps(),
+                geo: 'rectangle', font: 'sans', size: 'xl', dash: 'solid', fill: 'none', w: 120, h, richText: toRichText(letter) },
+        })
+        // The entire center path fits the shorter box. Its ink does not.
+        expect(() => project(shape(height * RM_SCALE))).toThrow(/clipped/)
+        expect(project(shape(60)).parts.map(p => p.partKey)).toContain('label:glyph:0')
+    }
 })
 
 test('note, outline and label paint keep the SDK colors even where the old pen palette collided', () => {
@@ -84,7 +107,7 @@ test('note, outline and label paint keep the SDK colors even where the old pen p
     }
 })
 
-test('labeled arrows verify the old shaft, while edits change only its cut ends', () => {
+test('labeled arrows reproduce past shaft and glyph revisions while compacting new text', () => {
     const project = createHeadlessProjector(() =>
         Uint8Array.from(readFileSync(new URL('../../../static/fonts/ShantellSans.ttf', import.meta.url))).buffer)
     const input = { id: 'shape:cap', type: 'arrow' as const, x: -42, y: 16, rotation: 0.31, props: {
@@ -99,7 +122,12 @@ test('labeled arrows verify the old shaft, while edits change only its cut ends'
     expect(revised.renderRevision).not.toBe(previous.renderRevision)
     expect(project(input, 'unrelated')).toEqual(revised)
     expect(project(input, revised.renderRevision)).toEqual(revised)
-    expect(revised.parts.slice(2)).toEqual(previous.parts.slice(2))
+    const capped = project(input, 'f8014133')
+    expect(capped.renderRevision).toBe('f8014133')
+    expect(capped.parts.slice(2)).toEqual(previous.parts.slice(2))
+    expect(revised.parts.slice(0, 3)).toEqual(capped.parts.slice(0, 3))
+    expect(revised.parts.slice(3).map(p => p.partKey)).toEqual(previous.parts.slice(3).map(p => p.partKey))
+    expect(revised.parts.slice(3).every(p => p.strokes.length === 1)).toBe(true)
     expect(revised.parts[2]!.strokes[0]!.argb).toBe(0xff4465e9)
     expect(revised.parts[3]!.strokes[0]!.argb).toBe(0xffe03131)
     for (let i = 0; i < 2; i++) {
@@ -115,11 +143,16 @@ test('labeled arrows verify the old shaft, while edits change only its cut ends'
     const filled = { ...input, props: { ...input.props, arrowheadStart: 'triangle', arrowheadEnd: 'diamond', fill: 'pattern' } }
     const oldKey = projectionRevision('arrow', transform, filled.props, undefined, true)
     const unmasked = (ink: ReturnType<typeof project>) => ink.parts.filter(p => !['contour:0', 'contour:1'].includes(p.partKey))
-    expect(unmasked(project(filled))).toEqual(unmasked(project(filled, oldKey)))
+    const scanlines = project(filled, '931b5dab')
+    expect(scanlines.renderRevision).toBe('931b5dab')
+    expect(unmasked(scanlines)).toEqual(unmasked(project(filled, oldKey)))
+    const body = (ink: ReturnType<typeof project>) => ink.parts.filter(p => !p.partKey.startsWith('label:'))
+    expect(body(project(filled))).toEqual(body(scanlines))
     const noShaft = { ...filled, props: { ...filled.props, dash: 'none' } }
-    // The shaftless version stays on its filtered-fill revision. Pages
-    // created before the detail filter still verify with the earlier key.
-    expect(project(noShaft).renderRevision).toBe('d8cfc9ac')
+    // Verify both earlier detail passes even when there is no shaft.
+    const filtered = project(noShaft, 'd8cfc9ac')
+    expect(filtered.renderRevision).toBe('d8cfc9ac')
+    expect(body(project(noShaft))).toEqual(body(filtered))
     expect(project(noShaft, 'd726728d').renderRevision).toBe('d726728d')
 })
 
@@ -135,10 +168,11 @@ test('old head details and label cuts are independently reproducible when both a
         ['54668937', '2:f5f7ab34', '2:b17c7fea'],
         ['3baf2b95', '2:f5f7ab34', '2:15cb2749'],
         ['aa94d53c', '2:10310e14', '2:b17c7fea'],
-        [undefined, '2:10310e14', '2:15cb2749'],
+        ['9156e4de', '2:10310e14', '2:15cb2749'],
     ] as const) {
         const verified = project(input, key)
-        expect(verified.renderRevision).toBe(key ?? '9156e4de')
+        expect(verified.renderRevision).toBe(key)
+        expect(verified.parts.slice(-2).map(p => hashStrokes(p.strokes))).toEqual(['2:1c9846cb', '2:dab2e7b2'])
         const hash = (part: string) => hashStrokes(verified.parts.find(p => p.partKey === part)!.strokes)
         expect(hash('fill:1')).toBe(detail)
         expect(hash('contour:0')).toBe(shaft)
@@ -184,7 +218,12 @@ test('a pattern clipped to the rims of two heads keeps earlier fill, shaft and l
         const hatches = current.parts.filter(part => part.strokes.some(s => s.argb === 0xff6681ee))
         expect(hatches).toHaveLength(2)
         // Check old and new paint independently of consecutive fill part numbers.
-        expect(current.parts.filter(p => !hatches.includes(p)).map(p => hashStrokes(p.strokes)))
+        const prior = project(input, label ? 'c199b660' : '38dca7e6')
+        expect(prior.renderRevision).toBe(label ? 'c199b660' : '38dca7e6')
+        expect(prior.parts.filter(p => !p.strokes.some(s => s.argb === 0xff6681ee)).map(p => hashStrokes(p.strokes)))
             .toEqual(previous.parts.map(p => hashStrokes(p.strokes)))
+        const body = (ink: typeof current) => ink.parts.filter(p => !p.partKey.startsWith('label:'))
+        expect(body(current)).toEqual(body(prior))
+        if (label) expect(current.parts.slice(-2).map(p => p.strokes.length)).toEqual([1, 1])
     }
 })
