@@ -266,6 +266,45 @@ impl List {
         self.link(after, i)
     }
 
+    // A native pen erase can leave a new singleton after the final clock
+    // of a compact erase, with its right origin pointing BACK to an older
+    // erased pen. The forward scan cannot reach it. Preserve both links
+    // for later siblings. Both origins and everything between them must
+    // be erased pens. A concurrent live sibling *after* the left origin
+    // is outside this interval and must remain in the result.
+    fn pen_bounds(&mut self, order: &[usize], erased: &dyn Fn(usize) -> bool) {
+        let mut start = 0;
+        let mut erased_from = vec![END; self.nodes.len()];
+        for (position, &i) in order.iter().enumerate() {
+            if !erased(i) {
+                start = position + 1;
+                continue;
+            }
+            erased_from[i] = start;
+            let item = self.nodes[i].item;
+            let (Some(left), Some(right)) = (item.left, item.right) else {
+                continue;
+            };
+            let anchor = self.find(Some(left));
+            let (Some(range), Some(older)) = (
+                self.nodes.get(anchor),
+                self.nodes.get(self.find(Some(right))),
+            ) else {
+                continue;
+            };
+            if item.len == 1
+                && range.item.id.1 + (range.item.len - 1) == left.1
+                && older.item.id == right
+                && older.item.len == 1
+                && erased_from[anchor] <= older.seen
+                && older.seen < range.seen
+                && range.seen < position
+            {
+                self.nodes[i].right_before_left = true;
+            }
+        }
+    }
+
     fn validate(&self, skip: impl Fn(Id) -> bool) -> Result<(), &'static str> {
         for node in self
             .nodes
@@ -351,6 +390,7 @@ fn replay(
     expanded: Option<&BTreeMap<Id, usize>>,
     strict: bool,
     native_text: bool,
+    erased_pen: Option<&dyn Fn(usize) -> bool>,
 ) -> Result<Vec<usize>, &'static str> {
     let count = items.len();
     let mut list = integrate(items, order, &[], native_text, None)?;
@@ -375,7 +415,14 @@ fn replay(
         return Err("Overlapping native sequence ranges");
     }
     if strict {
-        list.validate(|_| false)?;
+        if let Err(error) = list.validate(|_| false) {
+            // A split introduces nodes without their own typed source.
+            let erased = erased_pen
+                .filter(|_| list.nodes.len() == count)
+                .ok_or(error)?;
+            list.pen_bounds(&out, erased);
+            list.validate(|_| false)?;
+        }
     }
     Ok(out)
 }
@@ -388,20 +435,37 @@ fn replay(
 )]
 pub(crate) fn file_sequence(items: Vec<Item>) -> Result<Vec<usize>, &'static str> {
     let mut indices: Vec<_> = (0..items.len()).collect();
-    replay(items, &mut indices, None, false, true)
+    replay(items, &mut indices, None, false, true, None)
 }
 
 /// Ordered input indices, tombstones included. Valid native operations have
 /// strictly older origins. Replay by clock then mapped UUID so a divergent
 /// native arrival order cannot change the result after sync or reopening.
 pub fn sequence(source: &[Item], reject_cycles: bool) -> Result<Vec<usize>, &'static str> {
-    sequence_with_bounds(source, reject_cycles, false)
+    sequence_with_bounds(source, reject_cycles, false, None)
+}
+
+/// The native page reader can identify real pen tombstones, unlike the
+/// generic scene and text ordering APIs.
+#[cfg_attr(
+    target_arch = "wasm32",
+    allow(
+        dead_code,
+        reason = "The standalone page codec has no typed erase evidence"
+    )
+)]
+pub(crate) fn native_scene_order(
+    source: &[Item],
+    erased_pen: impl Fn(usize) -> bool,
+) -> Result<Vec<usize>, &'static str> {
+    sequence_with_bounds(source, true, false, Some(&erased_pen))
 }
 
 fn sequence_with_bounds(
     source: &[Item],
     reject_cycles: bool,
     native_text: bool,
+    erased_pen: Option<&dyn Fn(usize) -> bool>,
 ) -> Result<Vec<usize>, &'static str> {
     let mut items = source.to_vec();
     let mut chronological: Vec<_> = (0..items.len()).collect();
@@ -431,9 +495,17 @@ fn sequence_with_bounds(
             Some(&by_id),
             reject_cycles,
             native_text,
+            None,
         );
     }
-    replay(items, &mut chronological, None, reject_cycles, native_text)
+    replay(
+        items,
+        &mut chronological,
+        None,
+        reject_cycles,
+        native_text,
+        erased_pen,
+    )
 }
 
 fn forward(item: &Item) -> bool {
@@ -832,7 +904,7 @@ pub fn sequence_order(
     } else if scene {
         scene_sequence(&rows, reject_cycles)?
     } else {
-        sequence_with_bounds(&rows, reject_cycles, !reject_cycles)?
+        sequence_with_bounds(&rows, reject_cycles, !reject_cycles, None)?
     };
     Ok(order.into_iter().map(|i| i as u32).collect())
 }
@@ -877,11 +949,11 @@ mod tests {
         // The 3.26 and 3.29 insertion routines give ABDC for ABCD delivery,
         // but ABCD for BCDA. Weft always replays the same chronological set.
         assert_eq!(
-            replay(items.clone(), &mut [0, 1, 2, 3], None, true, false).unwrap(),
+            replay(items.clone(), &mut [0, 1, 2, 3], None, true, false, None).unwrap(),
             [0, 1, 3, 2]
         );
         assert_eq!(
-            replay(items.clone(), &mut [1, 2, 3, 0], None, true, false).unwrap(),
+            replay(items.clone(), &mut [1, 2, 3, 0], None, true, false, None).unwrap(),
             [0, 1, 2, 3]
         );
         // D's left origin is permanent only when B has already arrived.

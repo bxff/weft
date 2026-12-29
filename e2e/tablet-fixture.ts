@@ -127,6 +127,33 @@ async function photoArrow() {
     } finally { book.close() }
 }
 
+// A tablet can compress a whole label and its pen strokes into one
+// erase, then write a separate tombstone after the range and before an
+// older, already erased pen. Preserve those two native origins verbatim.
+async function erasePage() {
+    const { book, tip, library } = await owner.open(owner.list().find(i => i.kind === 'notebook')!.document)
+    try {
+        const [page] = await book.pages(tip)
+        const { doc, overlay } = await book.page(tip, page!)
+        const lines = doc.blocks.filter(b => b.type === 'sceneLineItem')
+        const old = lines.find(line => line.deletedLength === 1)
+        const marks = lines.filter(line => line.line)
+        const first = marks[0], last = marks.at(-1)
+        if (!old || !first || !last || !overlay.shapes.some(s => s.kind === 'text') ||
+            !marks.every((mark, i) => mark.itemId.part1 === first.itemId.part1 &&
+                mark.itemId.part2 === first.itemId.part2 + i)) throw Error('Expected a single run of browser ink')
+        const itemId = doc.nextId(doc.authorTable().get(old.itemId.part1)!)
+        if (!doc.tombstone(first.itemId)) throw Error('Missing label stroke')
+        first.deletedLength = marks.length
+        first.rightId = last.rightId
+        for (const mark of marks.slice(1)) doc.blocks.splice(doc.blocks.indexOf(mark), 1)
+        doc.blocks.push({ ...old, itemId, leftId: last.itemId, rightId: old.itemId })
+        const changes = new Changes(), key = page + '/ink'
+        changes.put(key, await book.read(tip, key), doc.serialize())
+        await book.publish(await book.stage(library, tip, changes))
+    } finally { book.close() }
+}
+
 async function eraseLabel() {
     const { book, tip, library } = await owner.open(owner.list().find(i => i.kind === 'notebook')!.document)
     try {
@@ -327,6 +354,7 @@ try {
         case 'photo-arrow-target':
         case 'erase-photo-arrow': await photoArrow(); break
         case 'edit-pasted-diagram': await editPastedDiagram(); break
+        case 'erase-page': await erasePage(); break
         case 'erase-glyphs':
         case 'pierce-label': await eraseLabel(); break
         case 'untag': await removeTag(); break
