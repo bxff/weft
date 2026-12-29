@@ -653,3 +653,103 @@ fn archived_label_cannot_claim_a_main_stroke() {
         assert_eq!(derive(false, erase), derive(true, erase));
     }
 }
+
+// A v3 writer that could not materialize the native page still signed the
+// native delta. It never reached the derived overlay update in follow_lines.
+#[test]
+fn signed_tablet_erase_without_an_overlay_delta_replays_in_both_orders() {
+    let blank = ink::empty_page(AUTHOR).unwrap();
+    let old_live = page(&blank, &[], &[(14, None)]);
+    let before_live = page(&blank, &[], &[(14, None), (15, None), (16, None)]);
+    let before = page(&before_live, &[14], &[]);
+    let append = |mut out: Vec<u8>| {
+        for (id, left, right, len) in [(15, 14, 0, 2), (17, 16, 14, 1)] {
+            out.extend([17, 0, 0, 0, 0, 0, 2, 5]);
+            out.extend([0x1f, 0, 11, 0x2f, 1, id, 0x3f, 1, left]);
+            out.extend([0x4f, u8::from(right != 0), right, 0x54, len, 0, 0, 0]);
+        }
+        out
+    };
+    let after = append(page(&old_live, &[14], &[]));
+    let mut base = log();
+    let original = drawing("ab", &[15, 16], 10);
+    let mut first = Batch::default();
+    put(&mut first, INK, None, &before);
+    put(&mut first, OVERLAY, None, original.to_string().as_bytes());
+    let seed = save(&base, 1, 10, first);
+    accept(&mut base, &seed);
+    assert!(base.pending().is_empty());
+    let delta = ink::native_changes(Some(&before), &after).unwrap();
+    // The browser fixture makes the same unchanged predecessor live on
+    // both sides of the capture to exercise the legacy writer path.
+    // Projection fails locally but that row is not in the signed delta.
+    assert_eq!(
+        ink::native_changes(Some(&before_live), &append(old_live)),
+        Some(delta.clone())
+    );
+    let mut native_only = Batch::default();
+    native_only
+        .captured_ink
+        .insert(INK.into(), Change::Native(delta));
+    // An explicit simultaneous overlay edit cannot become a missing
+    // update just because the native part also contains an erase.
+    let mut paired = native_only.clone();
+    let mut edited = original.clone();
+    edited["shapes"][0]["opacity"] = json!(0.5);
+    edited["shapes"][0]["opacityVersion"] = json!({"ts":20,"actor":"web"});
+    put(
+        &mut paired,
+        OVERLAY,
+        Some(original.to_string().as_bytes()),
+        edited.to_string().as_bytes(),
+    );
+    let mut ambiguous = base.clone();
+    accept(&mut ambiguous, &save(&base, 7, 20, paired));
+    assert_eq!(
+        ambiguous.read("", OVERLAY, |_| Err("missing")),
+        Err(UNREADABLE)
+    );
+    let stale = save(&log(), 8, 20, native_only.clone());
+    let old_writer = save(&base, 2, 20, native_only);
+    let current = concurrent(&base, 3, 21, &before, Some(&after), &original, None);
+    let reference = converges(&seed, &[&current], &[]);
+    let replay = converges(&seed, &[&old_writer], &[]);
+    assert_eq!(reference, replay);
+    assert_eq!(replay["shapes"], json!([]));
+    let offline = page(&before, &[], &[(25, None)]);
+    let unrelated = concurrent(&base, 4, 22, &before, Some(&offline), &original, None);
+    assert_eq!(converges(&seed, &[&old_writer, &unrelated], &[25]), replay);
+
+    // A signature on that exact same delta is insufficient if the writer
+    // never saw the binding. A missing receipt also cannot be guessed.
+    let mut blind = base.clone();
+    accept(&mut blind, &stale);
+    assert_eq!(blind.read("", OVERLAY, |_| Err("missing")), Err(UNREADABLE));
+    let mut later = log();
+    accept(&mut later, &old_writer);
+    assert!(!later.waiting.is_empty());
+    accept(&mut later, &seed);
+    assert!(later.waiting.is_empty());
+    assert_eq!(
+        later
+            .read(&seed.save.commitment, OVERLAY, |_| Err("missing"))
+            .unwrap()
+            .unwrap(),
+        read(&base, OVERLAY)
+    );
+    assert_eq!(
+        later
+            .read(&seed.save.commitment, INK, |_| Err("missing"))
+            .unwrap()
+            .unwrap(),
+        read(&base, INK)
+    );
+
+    // A fresh redraw can reuse the browser ID with a new native placement.
+    let erased = read(&later, INK);
+    let redrawn = page(&erased, &[], &[(26, None)]);
+    let mut next = drawing("c", &[26], 30);
+    next["tombstones"] = replay["tombstones"].clone();
+    let recreate = concurrent(&later, 5, 30, &erased, Some(&redrawn), &replay, Some(&next));
+    assert_eq!(converges(&seed, &[&old_writer, &recreate], &[26]), next);
+}

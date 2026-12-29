@@ -562,7 +562,8 @@ for (const restore of [true, false]) test('review pasted diagrams from a physica
     expect(await records()).toEqual({ ...connected, tall: 2 })
 })
 
-test('a compact tablet erase clears a web label and pen strokes while History keeps both', async ({ page, baseURL, browser }) => {
+for (const receipt of ['erase-page', 'erase-page-native-only'] as const) test('a compact tablet erase clears ' +
+    'a web label and pen strokes while History keeps both, ' + receipt, async ({ page, baseURL, browser }) => {
     const { open, close, text, tablet, snapshot, recovery } = await labelEditor(page, baseURL!, 'Erase')
     const authorUuid = crypto.randomUUID()
     const doc = RmDocument.empty(authorUuid)
@@ -591,7 +592,7 @@ test('a compact tablet erase clears a web label and pen strokes while History ke
     const before = await snapshot()
     expect(before.layers[0]!.lines.length).toBeGreaterThan(3)
     await close()
-    await tablet('erase-page')
+    await tablet(receipt)
     // A cold reader must reconstruct the erased page from signed saves;
     // a warm reader must update its existing page to exactly that state.
     const fresh = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })

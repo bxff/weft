@@ -143,14 +143,29 @@ async function erasePage() {
             !marks.every((mark, i) => mark.itemId.part1 === first.itemId.part1 &&
                 mark.itemId.part2 === first.itemId.part2 + i)) throw Error('Expected a single run of browser ink')
         const itemId = doc.nextId(doc.authorTable().get(old.itemId.part1)!)
+        // Emulate an older writer that could encode the native erase but
+        // could not project it into the overlay. In both capture inputs
+        // only, make the unchanged predecessor live. This leaves the
+        // native delta identical while making local projection fail.
+        // The real signed parent still has its original deleted row.
+        const prior = { ...old }
+        if (action === 'erase-page-native-only') {
+            old.line = first.line
+            old.deletedLength = 0
+        }
+        const before = doc.serialize()
         if (!doc.tombstone(first.itemId)) throw Error('Missing label stroke')
         first.deletedLength = marks.length
         first.rightId = last.rightId
         for (const mark of marks.slice(1)) doc.blocks.splice(doc.blocks.indexOf(mark), 1)
-        doc.blocks.push({ ...old, itemId, leftId: last.itemId, rightId: old.itemId })
+        doc.blocks.push({ ...prior, itemId, leftId: last.itemId, rightId: old.itemId })
         const changes = new Changes(), key = page + '/ink'
-        changes.put(key, await book.read(tip, key), doc.serialize())
-        await book.publish(await book.stage(library, tip, changes))
+        changes.put(key, before, doc.serialize())
+        const revision = await book.stage(library, tip, changes)
+        const changed = book.main.log.changed(revision)
+        if (!changed.includes(key) || changed.includes(page + '/overlay') !== (action === 'erase-page'))
+            throw Error('Unexpected tablet erase receipt')
+        await book.publish(revision)
     } finally { book.close() }
 }
 
@@ -354,6 +369,7 @@ try {
         case 'photo-arrow-target':
         case 'erase-photo-arrow': await photoArrow(); break
         case 'edit-pasted-diagram': await editPastedDiagram(); break
+        case 'erase-page-native-only':
         case 'erase-page': await erasePage(); break
         case 'erase-glyphs':
         case 'pierce-label': await eraseLabel(); break

@@ -82,7 +82,7 @@ impl Update {
         self.edits.is_empty()
     }
 
-    // An archived tablet erase can supply a derived deletion stamp.
+    // A verified tablet erase can supply a derived deletion stamp.
     // When a new redraw carries that stamp forward, record the actual
     // signed predecessor. Otherwise a merge sees an unknown lifetime
     // and discards the new strokes as stale.
@@ -96,11 +96,7 @@ impl Update {
         if self.force || !self.edits.values().any(recreation) {
             return Ok(());
         }
-        let Some(path) = log
-            .paths
-            .get(key)
-            .filter(|path| path.values().any(|v| v.imported.is_some()))
-        else {
+        let Some(path) = log.paths.get(key) else {
             return Ok(());
         };
         let main = missing(observed, &log.archived)?;
@@ -174,9 +170,9 @@ impl Projection {
         Ok(())
     }
 
-    // v2 could save a tablet erase without writing the browser file.
-    // Reconstruct only the failed view. The signed updates stay intact.
-    pub(super) fn archived_erases(
+    // v2 and older v3 writers could save a tablet erase without writing
+    // the browser file. Reconstruct only a failed view, never a signed row.
+    pub(super) fn witnessed_erases(
         &self,
         log: &Log,
         shapes: &Path,
@@ -207,12 +203,15 @@ impl Projection {
                 *layer.get_or_insert(parent) == parent
             })?;
             if affected {
-                original_bindings(shapes, have, shape, &mut sources)?;
+                original_bindings(log, shapes, have, shape, &mut sources)?;
             }
         }
         let successors: HashSet<_> = ink::live_line_origins(page)?.into_values().collect();
         for (source, bindings) in sources {
-            let seen = shapes.get(source)?.imported.as_deref()?;
+            let assignment = shapes.get(source)?;
+            // A v2 binding still requires its original migration receipts.
+            let direct = assignment.imported.is_none();
+            let seen = observations(log, source, assignment, direct)?;
             let observed =
                 |at: &Rank| at.stream == source.stream && (at == source || at.in_set(seen));
             let mut inputs = Vec::new();
@@ -226,7 +225,7 @@ impl Projection {
             // include synthetic erasures of losing browser redraws.
             for (at, entry) in ink.iter().filter(|(_, v)| v.visible(have)) {
                 if observed(at) {
-                    let prior = entry.imported.as_deref()?;
+                    let prior = observations(log, at, entry, direct)?;
                     // Native observations can be concurrent. A replacement
                     // must account for every input in this page lifetime.
                     if matches!(entry.data, Change::Native(_)) {
@@ -246,9 +245,10 @@ impl Projection {
                     return None;
                 } else if !pending.is_empty()
                     && at.stream == source.stream
-                    && entry
-                        .imported
-                        .as_deref()
+                    // v3 can supply only an omitted update, never
+                    // override an explicit simultaneous overlay edit.
+                    && (!direct || entry.imported.is_none() && !shapes.contains_key(at))
+                    && observations(log, at, entry, direct)
                         .is_some_and(|later| observed_assignment(source, seen, later))
                 {
                     let Change::Native(edit) = &entry.data else {
@@ -287,7 +287,30 @@ impl Projection {
     }
 }
 
-// The v2 importer carries its parent's entire inventory forward.
+// Native-only saves from older v3 writers did not carry the importer
+// marker. Use only this stream's own complete, signed observation, never
+// a relayed contribution, named draft or a migration lacking its proof.
+fn observations<'a>(
+    log: &'a Log,
+    at: &Rank,
+    entry: &'a Located,
+    direct: bool,
+) -> Option<&'a [Have]> {
+    if let Some(seen) = &entry.imported {
+        return Some(seen);
+    }
+    let receipt = log.timeline.get(at)?;
+    (direct
+        && !entry.archive
+        && entry.publications.contains(at)
+        && at.stream == log.scope()
+        && !log.waiting.contains(at)
+        && receipt.owner.is_none()
+        && receipt.legacy.is_empty()
+        && receipt.named_draft.is_none())
+    .then_some(&receipt.seen)
+}
+
 // A repeat or erase cannot cite just the last assignment and omit
 // the original binding or its native page.
 fn observed_assignment(source: &Rank, before: &[Have], later: &[Have]) -> bool {
@@ -317,6 +340,7 @@ fn same_slots(old: &Shape, mut next: Shape) -> Option<()> {
 }
 
 fn original_bindings<'a>(
+    log: &'a Log,
     path: &'a Path,
     have: Option<&[Have]>,
     shape: &Shape,
@@ -344,7 +368,7 @@ fn original_bindings<'a>(
         {
             continue;
         }
-        let seen = entry.imported.as_deref()?;
+        let seen = observations(log, at, entry, !update.force && republished.is_none())?;
         if !expected.as_ref().unwrap_or(shape).same_source(&current)
             || republished.is_some_and(|(later, observations, expected)| {
                 at.stream != later.stream
