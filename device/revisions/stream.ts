@@ -1179,11 +1179,11 @@ export class Stream {
             // A checkpoint is optional. A multi-megabyte snapshot taken
             // mid-drag can monopolize the same uplink as the next save.
             // Check peers on the usual cadence, yield the upload to new work.
-            if (this.connection.editor && this.checkpointDue()) {
+            if (this.connection.editor) {
                 const idle = this.idleCheckpoint = new AbortController()
                 try {
                     const background = AbortSignal.any([signal, idle.signal])
-                    await pause(background, 3000)
+                    if (this.checkpointDue()) await pause(background, 3000)
                     if (!background.aborted && tag === this.tag && tag === this.log.tag()) await this.checkpoint(background)
                 } finally { this.idleCheckpoint = undefined }
             } else await this.checkpoint(signal)
@@ -1300,6 +1300,9 @@ export class Stream {
             signal?.throwIfAborted()
             this.signal.throwIfAborted()
             // Do not retry a missing or invalid manifest on each idle pass.
+        } finally {
+            // An interrupted read says nothing about the manifest.
+            if (signal?.aborted && this.inspectedIndex === id) delete this.inspectedIndex
         }
     }
 

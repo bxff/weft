@@ -11,6 +11,7 @@ import { applyOps } from '../packages/sync-engine/src/apply-ops'
 import { place } from '../apps/web/src/lib/library-link'
 import { flowSeeds } from '../scripts/flow-seeds'
 import { type CrdtId, crdtId, Pen, PenColor, RmDocument, uuidToBytesLE, writeBlocks } from '../packages/rm-format/src/index'
+import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 import { notebookAppend } from './v3'
@@ -585,7 +586,9 @@ timed('large paste and four real moves reach the native editor with every stroke
         const ink = page.locator('.tl-shape[data-shape-type="draw"]')
         await page.mouse.move(canvas.x + canvas.width / 2, canvas.y + canvas.height / 2)
         const samples: number[] = []
-        let priorX: number | undefined
+        let original: ReturnType<typeof pens> | undefined
+        const zoom = await page.locator('.tl-canvas').evaluate(el => Number(getComputedStyle(el).getPropertyValue('--tl-zoom')))
+        expect(zoom).toBeGreaterThan(0)
         for (let i = 0; i < 5; i++) {
             const count = refreshes().length
             if (i) {
@@ -606,9 +609,27 @@ timed('large paste and four real moves reach the native editor with every stroke
             samples.push(Math.round(performance.now() - at))
             const lines = pens(readFileSync(file))
             expect(lines).toHaveLength(748)
-            const x = Math.min(...lines.map(line => line.points[0]!.x))
-            if (priorX !== undefined) expect(x).toBeGreaterThan(priorX)
-            priorX = x
+            original ??= lines
+            if (i) {
+                // The drag uses screen pixels. Predict the native translation
+                // from camera zoom and pen DPI, independently of either save.
+                const dx = i * 18 / (zoom * RM_SCALE), dy = i * 6 / (zoom * RM_SCALE)
+                let maxError = 0
+                for (const [j, line] of lines.entries()) {
+                    const first = original[j]!
+                    if (line.color !== first.color || line.tool !== first.tool || line.width !== first.width ||
+                        line.points.length !== first.points.length) throw Error('Pen changed at line ' + j)
+                    for (const [k, point] of line.points.entries()) {
+                        const base = first.points[k]!
+                        if (point.width !== base.width || point.pressure !== base.pressure ||
+                            point.speed !== base.speed || point.direction !== base.direction)
+                            throw Error('Sample changed at ' + j + '/' + k)
+                        maxError = Math.max(maxError, Math.abs(point.x - base.x - dx), Math.abs(point.y - base.y - dy))
+                    }
+                }
+                // Native coordinates are saved as 32-bit floats.
+                expect(maxError).toBeLessThan(0.01)
+            }
             await delivered(health, i + 1)
         }
         console.log('paste and move ms', samples, 'append bytes', bytes, 'object bytes', snapshots)

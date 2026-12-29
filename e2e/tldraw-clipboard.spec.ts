@@ -264,24 +264,28 @@ test('re-attach restores the exact arrow target when two pasted photos share byt
     expect(Math.abs(await arrowHeight() - before)).toBeGreaterThan(40)
 })
 
-test('undo restores a shared image deleted before the first save, even after reopening', async ({ page }) => {
+for (const order of ['before', 'after'] as const) test('undo restores a shared image deleted before the first save, even after reopening, ' + order + ' the paste callback', async ({ page }) => {
     await openDiagram(page)
     await enableDebug(page)
     const directory = directoryId(page)
     const saved = () => page.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok())
     // Delete in the first frame, before the journal debounce, without
     // depending on the round-trip time of a second Playwright command.
-    await page.evaluate(() => {
+    await page.evaluate(order => {
         const editor = (window as unknown as { editor: Editor }).editor
         const stop = editor.sideEffects.registerAfterCreateHandler('shape', s => {
             if (s.type !== 'image' || s.parentId !== editor.getCurrentPageId()) return
             stop()
-            requestAnimationFrame(() => {
+            const remove = () => requestAnimationFrame(() => {
                 editor.markHistoryStoppingPoint('delete')
                 editor.deleteShape(s.id)
             })
+            // Queuing after the paste handler puts the delete in the same
+            // display frame between selection capture and the save task.
+            if (order === 'before') remove()
+            else queueMicrotask(() => queueMicrotask(remove))
         })
-    })
+    }, order)
     await Promise.all([saved(), paste(page, nestedDrawing)])
     await expect(page.locator('.tl-shape')).toHaveCount(10)
     await expect(shape(page, 'image')).toHaveCount(1)

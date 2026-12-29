@@ -32,7 +32,7 @@ function fixture(source = previous.saves, store = new MemoryStorage(), scope = k
     }
     source.forEach(append)
     const checkpoints = [old], published: string[] = [], reads: string[] = []
-    const control = { witness: true, onStage: async () => {}, onPublish: () => {}, guards: [] as (string | null)[] }
+    const control = { witness: true, onStage: async (_signal?: AbortSignal | null) => {}, onPublish: () => {}, guards: [] as (string | null)[] }
     const open = (budget?: PreviewBudget) => {
         const tab = new Stream(scope, { store, token, generation, budget })
         tabs.push(tab)
@@ -45,7 +45,7 @@ function fixture(source = previous.saves, store = new MemoryStorage(), scope = k
                 const id = op.slice('objects/'.length)
                 if (init?.method === 'PUT') {
                     objects.set(id, new Uint8Array(init.body as Uint8Array))
-                    await control.onStage()
+                    await control.onStage(init.signal)
                     return new Response(null)
                 }
                 reads.push(id)
@@ -495,3 +495,31 @@ test('idle maintenance can replace the same signed selection sealed with a prior
     expect(reopened.log.state_hash()).not.toBe(prior.peer.log.state_hash())
     expect(f.rows).toEqual(prior.rows)
 })
+
+test('a pen interrupts an obsolete index upload and the next idle pass publishes only its verified replacement', async () => {
+    using f = fixture()
+    const tab = f.open()
+    tab.connection.editor = true
+    await tab.pull()
+    const started = Promise.withResolvers<AbortSignal>()
+    f.control.onStage = async signal => {
+        if (!signal) throw Error('Missing upload signal')
+        started.resolve(signal)
+        if (!signal.aborted) await new Promise<void>(done => signal.addEventListener('abort', () => done(), { once: true }))
+        signal.throwIfAborted()
+    }
+    tab.maintain()
+    const active = await started.promise
+    await draw(tab)
+    expect(active.aborted).toBe(true)
+    expect(f.published).toBeEmpty()
+    expect(await tab.cache.pending()).toHaveLength(1)
+    f.control.onStage = async () => {}
+    await tab.sync()
+    tab.maintain()
+    for (let i = 0; i < 150 && !f.published.length; i++) await Bun.sleep(20)
+    expect(f.published).toHaveLength(1)
+    expect(f.control.guards).toEqual([f.peer.log.tag() + ':' + old])
+    expect(await marks(f.peer)).toContain(77)
+    expect(f.rows.slice(0, 2)).toEqual(previous.saves)
+}, 8000)

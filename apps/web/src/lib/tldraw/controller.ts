@@ -1876,7 +1876,11 @@ export class StudioController {
         if (!this.pending.size || [...this.pending.values()].some(edit =>
             edit.kind === 'overlay' && edit.projection === 'drawing')) return
         if (this.debounce) clearTimeout(this.debounce)
-        this.debounce = setTimeout(() => void this.flush().catch(() => {}), 0)
+        this.debounce = setTimeout(() => {
+            if (this.disposed) return
+            if (this.editor.inputs.getIsPointing() || this.editor.getEditingShapeId()) return this.schedule()
+            void this.flush().catch(() => {})
+        }, 0)
     }
 
     private schedule(): void {
@@ -2059,12 +2063,15 @@ export class StudioController {
 
     private async flushBatch(stageDraw: boolean): Promise<void> {
         if (this.disposed) return
-        // A pending refresh can fire between pointer-up and the next frame.
-        if (this.pendingAnchorReflow && !stageDraw) this.editor.store._flushHistory()
+        // A refresh or a delete can run after pointer-up and before the
+        // save task. Keep the original insertion attached to an undoable
+        // delete before detaching the batch, including after a font load.
+        if (!stageDraw) this.editor.store._flushHistory()
         const missing = this.missingProjectionFonts()
         if (missing.size) {
             await Promise.all([...missing].map(key => this.ensureFont(key)))
             if (this.disposed) return
+            if (!stageDraw) this.editor.store._flushHistory()
         }
         // Keep the group's overlay and a new image in the same write, even
         // if a drag starts before the paste debounce has elapsed.
