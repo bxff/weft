@@ -78,6 +78,9 @@ test('a moving directory admits one verified foreground read per poll, never an 
     const signal = new AbortController().signal
     const probes: boolean[] = []
     const foreground = { ...f.active, async onRead(changed: boolean) {
+        // A peer check from the foreground callback cannot wait for
+        // this same policy refresh to complete.
+        expect(await f.library.browserDirectoryChanged()).toBe(false)
         probes.push(changed)
         if (!changed) return
         const target = book.editorUpdate()!

@@ -1,4 +1,4 @@
-import { expect, type Browser, type Page } from '@playwright/test'
+import { expect, type Browser, type Page, type Route } from '@playwright/test'
 import { flowSeeds } from '../scripts/flow-seeds'
 import { directoryId, notebookAppend } from './v3'
 import { button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
@@ -89,6 +89,20 @@ async function quiet(page: Page) {
 // The previous response can still be held when the next hold is armed.
 async function held(page: Page) {
     await expect.poll(() => page.evaluate(() => window.weftWatch.held && !window.weftWatch.hold)).toBe(true)
+}
+
+async function holdUntilDeadline(page: Page) {
+    await page.evaluate(() => {
+        const timeout = AbortSignal.timeout.bind(AbortSignal)
+        AbortSignal.timeout = ms => {
+            if (ms !== 20_000) return timeout(ms)
+            AbortSignal.timeout = timeout
+            const pass = new AbortController()
+            window.weftWatch.expire = () => pass.abort(new DOMException('Expired', 'TimeoutError'))
+            return pass.signal
+        }
+        window.weftWatch.hold = 'directory'
+    })
 }
 
 async function show(page: Page, visible: boolean) {
@@ -495,17 +509,7 @@ test('a single change survives an expired directory check on a live connection',
         const before = await count(page, 'notebookChanges')
         // Expire the next real refresh exactly when its directory response
         // is held. Leave both event feeds running without a second hint.
-        await page.evaluate(() => {
-            const timeout = AbortSignal.timeout.bind(AbortSignal)
-            AbortSignal.timeout = ms => {
-                if (ms !== 20_000) return timeout(ms)
-                AbortSignal.timeout = timeout
-                const pass = new AbortController()
-                window.weftWatch.expire = () => pass.abort(new DOMException('Expired', 'TimeoutError'))
-                return pass.signal
-            }
-            window.weftWatch.hold = 'directory'
-        })
+        await holdUntilDeadline(page)
         await label(peer, 'One notification')
         await expect.poll(() => count(page, 'notebookChanges')).toBeGreaterThan(before)
         await held(page)
@@ -922,20 +926,34 @@ test('a visible peer refreshes a verified download even when its live feed misse
     try {
         await login(peer)
         await unlock(peer, code)
+        // The independent profile publishes lastOpened asynchronously.
+        // A first pull that sees that directory save must wake every editor.
+        const visit = peer.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit'))
         await openNotebook(peer, 'Shared')
+        await visit
         await Promise.all([quiet(page), quiet(unrelated)])
-        // A previous refresh may still be finishing on either tab. Counting
-        // between its directory and child reads makes the child look like an echo.
-        // Finish both warm-up reads on both tabs before the measured edit.
-        await Promise.all([page, unrelated].map(async tab => {
-            const prior = await count(tab, 'pulls')
-            await tab.evaluate(() => window.dispatchEvent(new Event('pageshow')))
-            await expect.poll(() => count(tab, 'pulls')).toBeGreaterThanOrEqual(prior + 2)
-            await expect(tab.getByText('Synced with Weft.', { exact: true })).toBeVisible()
-        }))
-        const otherReads = await count(unrelated, 'pulls')
-        const before = await count(page, 'pulls')
-        await label(peer, 'Received elsewhere')
+
+        // Hold the actual notebook append so typing and projection cannot
+        // consume the follower's five-second fallback interval. Both tabs
+        // must finish reading the directory and child before publication.
+        const pending = Promise.withResolvers<Route>()
+        await peer.route('**/api/encrypted/v3/*/append', route => pending.resolve(route), { times: 1 })
+        const publish = async () => {
+            const append = await pending.promise
+            expect(notebookAppend(append.request(), directoryId(peer))).toBe(true)
+            await Promise.all([page, unrelated].map(async tab => {
+                const prior = await count(tab, 'pulls')
+                await tab.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+                await expect.poll(() => count(tab, 'pulls')).toBeGreaterThanOrEqual(prior + 2)
+                await expect(tab.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+            }))
+            const otherReads = await count(unrelated, 'pulls')
+            const before = await count(page, 'pulls')
+            await append.continue()
+            expect((await append.request().response())?.ok()).toBe(true)
+            return { otherReads, before }
+        }
+        const [{ otherReads, before }] = await Promise.all([publish(), label(peer, 'Received elsewhere')])
         await sibling.evaluate(() => window.dispatchEvent(new Event('pageshow')))
         const shape = '.tl-shape[data-shape-type=text]'
         await expect(sibling.locator(shape)).toHaveText('Received elsewhere')
@@ -988,5 +1006,41 @@ test('a peer adopting a directory-only move wakes the visible editor after a mis
         expect(await count(page, 'pulls') - before).toBe(1)
         expect(await count(sibling, 'pulls') - own).toBe(1)
         expect(await count(hidden, 'pulls')).toBe(hiddenReads)
+    } finally { await peer.close() }
+})
+
+test('a directory broadcast repeats only an outdated or expired pull', async ({ page, context, browser }) => {
+    await observe(page, 'wire')
+    const code = await createLibrary(page)
+    await createItem(page, 'Inbox', 'folder')
+    await button(page, 'Inbox').click()
+    const sibling = await context.newPage()
+    await observe(sibling, 'wire')
+    await sibling.goto(page.url())
+    await expect(button(sibling, 'Back to Library')).toBeVisible()
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await button(peer, 'Inbox').click()
+        await Promise.all([quiet(page), quiet(sibling)])
+        for (const name of ['Same listing', 'Newer listing', 'Expired pull']) {
+            const before = await count(page, 'pulls')
+            if (name === 'Same listing') await createItem(peer, name, 'folder')
+            if (name === 'Expired pull') await holdUntilDeadline(page)
+            else await page.evaluate(() => { window.weftWatch.hold = 'directory' })
+            await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+            await held(page)
+            // The receiving tab has the relay reply but has not read it.
+            // Let a sibling install and broadcast its verified copy first.
+            if (name !== 'Same listing') await createItem(peer, name, 'folder')
+            await sibling.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+            await expect(button(sibling, name)).toBeVisible()
+            if (name === 'Expired pull') await page.evaluate(() => window.weftWatch.expire!())
+            else await page.evaluate(() => window.weftWatch.release!())
+            await expect(button(page, name)).toBeVisible({ timeout: 3500 })
+            await quiet(page)
+            expect(await count(page, 'pulls') - before).toBe(name === 'Same listing' ? 1 : 2)
+        }
     } finally { await peer.close() }
 })
