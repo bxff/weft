@@ -562,6 +562,15 @@
         waitingForIdle = undefined
         hint()
     }
+    // Adoption briefly disables or replaces header buttons. Keep the
+    // pressed control alive through pointer-up, even on a slow download.
+    const headerPointers = new Set<number>()
+    function releaseHeader(event?: PointerEvent) {
+        if (!headerPointers.size) return
+        if (event) headerPointers.delete(event.pointerId)
+        else headerPointers.clear()
+        if (!headerPointers.size) resumeHandoff()
+    }
     // Dismissing the page picker or finishing a rename has no canvas
     // release event. An offline tab might get no further notifications.
     $effect(() => {
@@ -688,7 +697,7 @@
             const data = next < 0 ? undefined : await book.page(target, page, true)
             const idle = editor?.idleNotebook()
             if (!current()) return
-            if (!idle || header?.picking()) {
+            if (!idle || header?.picking() || headerPointers.size) {
                 waitingForIdle = view
                 return
             }
@@ -867,6 +876,7 @@
         preview?.original?.book.close()
         session?.book.close()
         inspecting = branchDialog = false
+        headerPointers.clear()
         branches = branch = undefined
         receiptView = waitingForIdle = undefined
         drainFirst = false
@@ -1745,6 +1755,7 @@
 {/snippet}
 
 <svelte:window onhashchange={() => { pendingLink = true; opening?.stop.abort(cancelledOpen) }}
+    onpointerupcapture={releaseHeader} onpointercancelcapture={releaseHeader} onblur={() => releaseHeader()}
     onfocus={wake} onpageshow={wake} onpagehide={() => visiblePage = false}
     ononline={wake} onoffline={() => { connected = false; hint() }}
     ondragover={drop} ondrop={drop} ondragleave={e => { if (!e.relatedTarget) fileTarget = '' }} />
@@ -1833,7 +1844,8 @@
 
 {#if canvas && session}
     <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0 max-sm:[--wf-dock-width:48px]!" style:--wf-dock-width={canvas.templates ? '90px' : '48px'}>
-        <header class="wf-notebook-header max-sm:gap-0!" aria-label="Encrypted notebook">
+        <header class="wf-notebook-header max-sm:gap-0!" aria-label="Encrypted notebook"
+            onpointerdowncapture={event => { if (event.button === 0) headerPointers.add(event.pointerId) }}>
             <span bind:this={menuTarget} inert={excluded || archivedBranch} class="wf-header-menu"></span>
             {#if library && !inspecting && !excluded && !active?.availability &&
                 (branchDialog || !preview || !branch && preview.position >= 0 && !preview.original && !preview.pending &&
