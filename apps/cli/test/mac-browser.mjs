@@ -255,6 +255,7 @@ async function printed(page, id, color) {
     await expect(canvas(page)).toBeVisible()
     const underlay = editor(page).getByTestId('pdf-underlay')
     await expect(underlay).toBeVisible()
+    await checkPatternFills(page)
     const rgb = await underlay.evaluate(async image => {
         await image.decode()
         const ctx = new OffscreenCanvas(1, 1).getContext('2d')
@@ -711,10 +712,13 @@ async function reviewDesktop(page, asset, warning) {
     await expect(page.getByRole('alert')).toContainText(warning)
     await expect(button(page, 'Refresh page')).toBeEnabled()
     await expect(keep).toBeDisabled()
+    await checkPatternFills(page)
     await button(page, 'View Mac draft').click()
     await expect(label(page)).toBeVisible()
+    await checkPatternFills(page)
     await button(page, 'View desktop copy').click()
     await expect(keep).toBeEnabled()
+    await checkPatternFills(page)
     await keep.click()
     if (asset.endsWith('.pdf')) await expect(page.getByRole('dialog')).toContainText('no native drawing')
     const parked = join(home, randomUUID())
@@ -763,6 +767,7 @@ async function reviewLegacyDraft(page, _url, restart) {
             await expect(editor(page).getByTestId('tools.draw')).toHaveCount(0)
             await expect(button(page, 'Send page')).toHaveCount(0)
             await expect(button(page, 'Keep desktop copy')).toHaveCount(0)
+            await checkPatternFills(page)
         }
         await openBook(page)
         await local()
@@ -790,6 +795,7 @@ async function reviewLegacyDraft(page, _url, restart) {
         await expect(button(page, 'Send page')).toHaveCount(0)
         await expect(editor(page).getByTestId('tools.draw')).toHaveCount(0)
         assert.equal(await download(page, 'Download draft'), ink)
+        await checkPatternFills(page)
         await index(library, files)
         await button(page, 'Refresh page').click()
         await local()
@@ -856,6 +862,7 @@ async function recoverPages(page, url) {
     page.on('request', req => { if (req.url() === asset && req.postDataJSON().name === 'pdf') reads++ })
     await button(page, /Sketchbook/).click()
     await expect(canvas(page)).toBeVisible()
+    await checkPatternFills(page)
     await button(page, 'Next page').click()
     await printed(page, print, [0, 1, 0])
     await button(page, 'Next page').click()
@@ -949,6 +956,7 @@ async function incompletePages(page, url) {
         if (pdf) {
             await expect(label(page)).toHaveText('I')
             await expect(editor(page).getByTestId('tools.draw')).toHaveCount(0)
+            await checkPatternFills(page)
         } else await expect(page.locator('.mac-canvas iframe')).toHaveCount(0)
         assert.equal(await download(page, 'Download draft'), view.ink)
         if (mode !== 'capacity') {
@@ -956,6 +964,7 @@ async function incompletePages(page, url) {
             await expect(label(page)).toHaveText('I')
             await expect(button(page, 'Send page')).toBeEnabled()
             await expect(editor(page).getByTestId('tools.draw')).toBeVisible()
+            await checkPatternFills(page)
         }
         await button(page, 'Back to library').click()
         await expect(button(page, name)).toBeVisible()
@@ -995,6 +1004,7 @@ async function incompletePages(page, url) {
                 await expect(label(page)).toHaveText('I')
                 await expect(editor(page).getByTestId('tools.draw')).toHaveCount(0)
                 await expect(page.getByRole('alert')).toHaveCount(0)
+                await checkPatternFills(page)
             }
             page.off('request', track)
             assert.equal(loads.length, 0)
@@ -1022,6 +1032,7 @@ async function incompletePages(page, url) {
                     assert.equal(await readFile(path, 'utf8'), legacy)
                 }
                 await button(page, 'Keep desktop copy').click()
+                await checkPatternFills(page)
                 await page.route(origin + '/api/archive', route => route.continue(), { times: 1 })
                 await button(page, 'Archive draft').click()
                 await expect(page.getByRole('status')).toHaveText('On this Mac')
