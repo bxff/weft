@@ -518,6 +518,11 @@ test('signed saves keep peer insertions and formatting on the same side of a spl
             }
             const { base, local, head } = branches(initial)
             const expected = display(local)
+            if (reciprocal) {
+                // The prefix was already a separate wire record naming
+                // its future neighbor. The tablet suppresses that record.
+                expect(expected.ids.every(([, clock]) => clock !== start.part2)).toBeTrue()
+            }
             local.appendLine(line(20), { authorUuid: owner })
             head.appendLine(line(40), { authorUuid: relay })
             for (const overlay of [undefined, new TextEncoder().encode('{"shapes":[]}')]) {
@@ -535,6 +540,15 @@ test('signed saves keep peer insertions and formatting on the same side of a spl
                 const wanted = display(edited)
                 for (const docs of [[edited], [edited, head]]) {
                     const result = replay(base, docs, undefined, true)
+                    if (reciprocal) {
+                        for (const saved of [result.page!, RmDocument.parse(result.checkpoint!)]) {
+                            const block = saved.rootTextBlock!
+                            expect(block.storedTextOrder).toBeFalsy()
+                            const original = block.textItems.find(row => row.itemId.part2 === start.part2)!
+                            expect(original.value).toBe(prefix)
+                            expect(original.rightId.part2).toBe(suffix.part2)
+                        }
+                    }
                     expect(display(result.page!), mode + op).toEqual(wanted)
                     expect(display(RmDocument.parse(result.checkpoint!)), mode + op).toEqual(wanted)
                 }
@@ -585,6 +599,9 @@ test('a peer first seen in the signed edit stays after a split newline', () => {
             const { page, checkpoint } = replay(base, [local], overlay, true)
             for (const saved of [page!, RmDocument.parse(checkpoint!)]) {
                 const text = saved.rootTextBlock!.text
+                // A signed continuation can use reciprocal links internally.
+                // A saved chronological page cannot expose those links.
+                expect(saved.rootTextBlock!.textItems.every(row => row.rightId.part2 < row.itemId.part2)).toBeTrue()
                 expect(linearizeRootText(text).map(p => p.spans.map(s => s.text).join(''))).toEqual(['A', 'CDX'])
                 const mark = live(saved)[0]!
                 const node = saved.blocks.find(b => b.type === 'treeNode' && b.anchorId)
@@ -740,6 +757,7 @@ test('two offline deletions can split the same native text at different characte
     deleteText(head, [ids[4]!])
     const check = (saved: RmDocument) => {
         const text = saved.rootTextBlock!.text
+        expect(saved.rootTextBlock!.textItems.every(row => row.rightId.part2 === 0)).toBeTrue()
         expect(linearizeRootText(text)[0]!.spans.map(s => s.text).join('')).toBe('a🖋df')
         expect(rootTextCharPositions(text).map(c => c.id)).toEqual(ids)
         expect(rootTextCharPositions(text).filter(c => c.deleted).map(c => c.id)).toEqual([ids[1]!, ids[4]!])

@@ -298,6 +298,16 @@ impl TextOrder {
         }
         self.split = splits;
         require(runs.0.is_empty())?;
+        // An original forward reference in a chronological file suppresses
+        // the row. A new display snapshot would revive that payload.
+        if pinned.is_empty()
+            && sorted.values().any(|r| {
+                r.format.is_none()
+                    && (r.links.left.1 >= r.links.id.1 || r.links.right.1 >= r.links.id.1)
+            })
+        {
+            sorted.sort_by_cached_key(|&(slot, clock), _| (clock, table[&slot]));
+        }
         Some(Runs(sorted))
     }
 }

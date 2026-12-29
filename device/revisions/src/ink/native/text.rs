@@ -477,8 +477,11 @@ impl Runs<'_> {
             })
             .collect();
         let spans: Ranges = old.0.iter().map(|(&id, r)| (id, r.end())).collect();
-        let mut result = head.partition(&cuts, stored)?;
-        let mut edits = self.partition(&cuts, stored)?;
+        // Partitioning here produces wire records directly. Save left-only
+        // splits even in clock order. Reciprocal links are internal replay
+        // evidence, and would hide the front fragment on the next read.
+        let mut result = head.partition(&cuts, true)?;
+        let mut edits = self.partition(&cuts, true)?;
         // Splitting a prefix can put a page in physical display order.
         // Preserve it. If both editors use display order, their shared
         // runs must occur in the same order before any peer additions.
@@ -1067,11 +1070,13 @@ impl<'a> Text<'a> {
         // proves a split. A new suffix has no such observation. Keep its
         // contiguous literals as one insertion so a mixture of links
         // cannot break that same word again on reopen.
-        if let Some(old) = prior {
+        {
             let mut absorbed = BTreeSet::new();
             let mut chain = None;
             for (&end, l) in &links {
-                if old.runs.0.contains_key(&l.id) || old.runs.0.contains_key(&end) {
+                if prior.is_some_and(|old| {
+                    old.runs.0.contains_key(&l.id) || old.runs.0.contains_key(&end)
+                }) {
                     continue;
                 }
                 let first = edit.runs.0.get(&l.id)?;
