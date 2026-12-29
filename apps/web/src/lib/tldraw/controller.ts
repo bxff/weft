@@ -5,7 +5,7 @@
 
 import { needsTextPaint, sheetScaleOverText } from './ink-over-text'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
-import { placeNativeLine, readViewerInkArgb, paperProMaskColor, supportsPaperProStroke, type NativeStroke } from '@weft/rm-ink/paper-pro'
+import { walkPagePaint, placeNativeLine, readViewerInkArgb, paperProMaskColor, supportsPaperProStroke, type NativeStroke } from '@weft/rm-ink/paper-pro'
 
 import {
     AssetRecordType,
@@ -1283,14 +1283,17 @@ export class StudioController {
         document: OfflineSession['document']
         values: Map<string, number | undefined>
         opaqueImages: Set<string>
+        erasers?: { resolver: RefResolver; root: ReturnType<RmDocument['tree']>['root'] }
     }
 
     private nativeColors(document: OfflineSession['document']) {
         if (this.paintColors?.document !== document) {
             const values = new Map<string, number | undefined>()
             const opaqueImages = new Set<string>()
+            let hasEraser = false
             const resolver = new RefResolver(document)
             for (const b of document.blocks) {
+                if (b.type === 'sceneLineItem' && b.line?.tool === Pen.ERASER && !b.deletedLength) hasEraser = true
                 if (b.type === 'sceneImageItem' && b.image) {
                     // Undo cannot recover unknown inner fields from a tombstone.
                     // Some older photos also have two unbound stamps. A new
@@ -1302,7 +1305,8 @@ export class StudioController {
                 const ref = resolver.toRef(b.itemId)
                 if (ref) values.set(itemRefKey(ref), readViewerInkArgb(b.extraValueData, b.type === 'sceneGlyphItem' ? 10 : 8))
             }
-            this.paintColors = { document, values, opaqueImages }
+            const erasers = hasEraser ? { resolver, root: document.tree('display').root } : undefined
+            this.paintColors = { document, values, opaqueImages, erasers }
         }
         return this.paintColors.values
     }
@@ -1368,6 +1372,8 @@ export class StudioController {
         const document = this.session.document
         const colors = this.nativeColors(document)
         const strokes: PaintStroke[] = []
+        const erasers = this.paintColors?.erasers
+        const byKey = erasers && new Map<string, PaintStroke>()
         let aboveInk = false
         let textBelow: DeviceTextShape | undefined
         let firstInk: TLShapeId | undefined
@@ -1415,7 +1421,43 @@ export class StudioController {
                 }
                 placed = placement.line
             }
-            strokes.push({ line: placed, argb, source: this.dragSources.get(line) ?? line })
+            const stroke = { line: placed, argb, source: this.dragSources.get(line) ?? line }
+            if (byKey) byKey.set(key, stroke)
+            else strokes.push(stroke)
+        }
+        if (erasers && byKey) {
+            // Saved erasers have no editable SDK shape. Interleave them with
+            // the live placements before the worker applies its viewport.
+            const offsets = this.anchorOffsetByItem()
+            let unsupported = false
+            walkPagePaint(erasers.root, (_, id, item, snapshot) => {
+                if (item.kind !== 'line') return
+                const ref = erasers.resolver.toRef(id)
+                if (item.tool === Pen.ERASER) {
+                    if (!ref || !supportsPaperProStroke(item, colors.get(itemRefKey(ref)))) {
+                        unsupported = true
+                        return
+                    }
+                    const anchor = offsets.get(crdtIdKey(id)) ?? NO_ANCHOR
+                    let placement = this.nativePlacements.get(item)
+                    if (placement?.anchor.dx !== anchor.dx || placement.anchor.dy !== anchor.dy) {
+                        placement = { dx: 0, dy: 0, anchor, line: placeNativeLine(item, anchor.dx, anchor.dy) }
+                        this.nativePlacements.set(item, placement)
+                    }
+                    strokes.push({ line: placement.line, source: item, ...snapshot })
+                    return placement.line
+                }
+                if (!ref) return
+                const key = itemRefKey(ref)
+                const stroke = byKey.get(key)
+                if (!stroke) return
+                byKey.delete(key)
+                strokes.push(Object.assign(stroke, snapshot))
+                return stroke.line
+            })
+            if (unsupported) return
+            // An in-flight write may already have a shape and a provisional ID.
+            for (const stroke of byKey.values()) strokes.push(stroke)
         }
         if (withTextPaint) {
             if (!textBelow) return
@@ -1428,6 +1470,7 @@ export class StudioController {
         if (!slot) return
         let rgb: number | undefined
         for (const { line, argb } of strokes) {
+            if (line.tool === Pen.ERASER) continue
             const color = paperProMaskColor(line.tool, line.color, argb)
             if (color === undefined || (rgb !== undefined && color !== rgb)) {
                 if (this.editor.getEditingShapeId() === textBelow.id) return

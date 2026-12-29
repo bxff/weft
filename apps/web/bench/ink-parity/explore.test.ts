@@ -255,7 +255,7 @@ test("replay checks the saved scene and rejects empty input or budgets", async (
     await Bun.write(file, JSON.stringify({ ...scene, pan: { x: -0.125, y: 0.75 } }));
     expect(run("--replay", file).err).toContain("Expected a camera");
     const unsupported = structuredClone(scene);
-    unsupported.strokes[0]!.line.tool = Pen.ERASER;
+    unsupported.strokes[0]!.line.tool = Pen.ERASER_AREA;
     await Bun.write(file, JSON.stringify(unsupported));
     expect(run("--replay", file).err).toContain("Unsupported replay stroke");
     scene.strokes[0]!.line.points[0]!.width = -1;

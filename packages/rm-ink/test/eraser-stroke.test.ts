@@ -30,10 +30,20 @@ const worker = compiledInk(new WebAssembly.Module(
 test("a saved eraser can be displayed without allowing new eraser strokes", () => {
   expect(supportsPaperProInk(Pen.ERASER, PenColor.BLACK)).toBe(false);
   expect(supportsPaperProStroke(eraser)).toBe(true);
-  const foreign = { line: eraser, argb: 0xff224466 };
-  expect(supportsPaperProStroke(foreign.line, foreign.argb)).toBe(false);
-  expect(() => rasterizePaperProInk([foreign], camera)).toThrow();
-  expect(worker([foreign], camera)).toBeUndefined();
+  const original = rasterizePaperProInk([{ line: ink }, { line: eraser }], camera);
+  for (const color of [PenColor.BLACK, PenColor.RED, PenColor.HIGHLIGHT, PenColor.HIGHLIGHTER_GRAY]) {
+    for (const argb of [0, 0x8040a1e3, 0xff224466, 0xffffffff]) {
+      const line = { ...eraser, color };
+      expect(supportsPaperProStroke(line, argb)).toBe(true);
+      const all = [{ line: ink }, { line, argb }];
+      expect(rasterizePaperProInk(all, camera)).toEqual(original);
+      expect(worker(all, camera)).toEqual(original);
+    }
+  }
+  const unsupported = { line: { ...eraser, color: PenColor.LAST_COLOR } };
+  expect(supportsPaperProStroke(unsupported.line)).toBe(false);
+  expect(() => rasterizePaperProInk([unsupported], camera)).toThrow();
+  expect(worker([unsupported], camera)).toBeUndefined();
 });
 
 test("progressive erasure across an intervening canvas paint restores stored alpha", () => {
@@ -113,8 +123,9 @@ test("freehand erasure requires a supported saved line and at least one distinct
     expect(supportsSavedEraser({ ...eraser, tool })).toBe(false);
     expect(() => eraserStrokeSpans({ ...eraser, tool }, camera)).toThrow();
   }
-  expect(supportsSavedEraser(eraser, 0)).toBe(false);
-  expect(supportsSavedEraser({ ...eraser, color: PenColor.RED })).toBe(false);
+  expect(supportsSavedEraser(eraser, 0)).toBe(true);
+  expect(supportsSavedEraser(eraser, 0x100000000)).toBe(false);
+  expect(supportsSavedEraser({ ...eraser, color: PenColor.RED })).toBe(true);
   const p = eraser.points[0]!;
   for (const points of [[p], [p, p]]) {
     expect(eraserStrokeSpans({ ...eraser, points }, camera)).toEqual([]);

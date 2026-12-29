@@ -1,8 +1,8 @@
 import { Schema } from 'effect'
 import { encode } from 'fast-png'
 import type { Notebook } from '../../../device/revisions/client'
-import { crdtIdKey, END_MARKER, linearizeRootText, parseStyleExtra, PenColor, type SceneItem } from '../../../packages/rm-format/src/index'
-import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk, supportsPaperProStroke } from '../../../packages/rm-ink/src/paper-pro'
+import { crdtIdKey, END_MARKER, linearizeRootText, parseStyleExtra, PenColor, type CrdtId, type Line, type SceneItem } from '../../../packages/rm-format/src/index'
+import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk, supportsPaperProStroke, walkPagePaint, type NativeStroke } from '../../../packages/rm-ink/src/paper-pro'
 import { notebookPaper, notebookWidth } from '../../../packages/rm-ink/src/sheet'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
 import { requireTextLayout } from '../../../packages/sync-engine/src/page-text'
@@ -131,20 +131,36 @@ export function scene(page: Page) {
         else omit('Items outside native layers omitted.')
     }
     if (ambiguous) warnings.add('Duplicate author or item IDs. Ink is read-only on this page.')
-    const tree = doc.tree()
+    const tree = doc.tree('display')
     for (const [, group] of tree.root.children.entries()) {
         if (group.kind !== 'group') { skip(group); continue }
         const ref = refs.toLayerRef(group.nodeId)
         if (!ref) warnings.add('A layer has a missing or ambiguous author and is read-only. Reopen the page after syncing.')
         const layer = {
             id: ref?.authorUuid ? itemRefKey({ ...ref, authorUuid: ref.authorUuid }) : crdtIdKey(group.nodeId),
-            name: group.label?.value ?? '', visible: group.visible?.value ?? true,
+            name: group.label?.value ?? '', visible: tree.root.visible?.value !== false && group.visible?.value !== false,
             editable: !!ref && !ambiguous && !group.anchorId, ref,
         }
         layers.push(layer)
         if (group.anchorId) { if (layer.visible) skip(group); continue }
-        for (const [itemId, line] of group.children.entries()) {
-            if (line.kind !== 'line') { if (layer.visible) skip(line); continue }
+        // Portable layer references belong to editing. A saved eraser can
+        // start a separate paint group below that layer, even in a crop.
+        const marks: { itemId: CrdtId; line: Line; nested: boolean; snapshot?: Pick<NativeStroke, 'layer' | 'layerBounds'> }[] = []
+        if (layer.visible) {
+            walkPagePaint(group, (parent, itemId, line, snapshot) => {
+                if (line.kind !== 'line') { skip(line); return }
+                marks.push({ itemId, line, nested: parent !== group, snapshot })
+                return line
+            }, child => {
+                if (!child.anchorId) return true
+                skip(child)
+                return false
+            })
+        } else {
+            for (const [itemId, line] of group.children.entries())
+                if (line.kind === 'line') marks.push({ itemId, line, nested: false })
+        }
+        for (const { itemId, line, nested, snapshot } of marks) {
             const ref = refs.toRef(itemId)
             const id = ref ? itemRefKey(ref) : crdtIdKey(itemId)
             const block = lines.get(crdtIdKey(itemId))
@@ -159,7 +175,7 @@ export function scene(page: Page) {
                 block?.extraValueData.length === 6 && shapeId === undefined
             // A legacy nib can draw here but require a device mask after a move.
             // Only offer editing when support is independent of the samples.
-            const writable = layer.editable && layer.visible && !!ref && !linked.has(id) &&
+            const writable = !nested && layer.editable && layer.visible && !!ref && !linked.has(id) &&
                 supportsPaperProInk(line.tool, line.color, argb) &&
                 block?.version.current === 2 && !block.extraData.length &&
                 (line.color === PenColor.HIGHLIGHT ? custom : !block.extraValueData.length)
@@ -185,7 +201,7 @@ export function scene(page: Page) {
                 projection.bounds = union(projection.bounds, bounds)
                 projections.set(shapeId, projection)
             }
-            strokes.push({ id, layer: layer.id, ref, editable, visible: layer.visible, line, bounds, supported,
+            strokes.push({ id, layer: layer.id, ref, editable, visible: layer.visible, line, bounds, supported, snapshot,
                 shapeId, ...(argb !== undefined && { argb }) })
         }
     }
@@ -239,6 +255,7 @@ export function describeStroke({ id, layer, editable, visible, line, argb, shape
 export function render(page: Page, crop?: typeof viewport.Type) {
     const view = scene(page)
     const ink = view.strokes.filter(s => s.visible && s.supported)
+        .map(({ line, argb, snapshot }) => ({ line, argb, ...snapshot }))
     const selected = crop ?? view.geometry.defaultViewport
     const { width, height, scale, x, y } = selected
     // Shader spans address pixels on the tile grid, even for fractional pans.

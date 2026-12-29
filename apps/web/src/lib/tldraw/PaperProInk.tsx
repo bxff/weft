@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { react, useEditor, useValue, type TLShapeId } from 'tldraw'
-import type { NativeStroke, NativeRasterRegion } from '@weft/rm-ink/paper-pro'
+import { sameSnapshot, type NativeStroke, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import type { PaintStroke, StudioController } from './controller'
 import type { InkRequest, NotesCamera, PackedStroke } from './paper-pro.worker'
 import { paperProPaint } from './ink-ownership'
@@ -122,7 +122,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
         const sendScene = () => {
             const retained = new Map<NativeStroke['line'], number>()
             const insert: { id: number; stroke: PackedStroke }[] = []
-            const order = scene.map(({ line, argb }) => {
+            const order = scene.map(({ line, argb, layer, layerBounds }) => {
                 const id = ids.get(line) ?? ++nextId
                 retained.set(line, id)
                 if (!ids.has(line)) {
@@ -139,7 +139,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
                     }
                     insert.push({ id, stroke: { line: header, points: packed } })
                 }
-                return { id, argb }
+                return { id, argb, layer, layerBounds }
             })
             ids = retained
             worker!.postMessage({ revision, order, insert, foreground, notes } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
@@ -346,12 +346,12 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             const rgb = layer?.foreground?.rgb
             const limit = layer?.foreground?.minScale ?? 0
             if (limit === minScale && nextNotes === notes && rgb === foreground && scene.length === next.length &&
-                scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
+                scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb && sameSnapshot(s, next[i]!))) return
             // Only a drag of the same ordered strokes can present intermediate
             // bitmaps. An erase, layer switch or reorder invalidates them.
             const keepBatch = limit === minScale && !notes && !nextNotes && rgb === foreground && ownsPaint.get() === 'batch' &&
                 next.length >= 160 && scene.length === next.length &&
-                scene.every((s, i) => s.source === next[i]!.source && s.argb === next[i]!.argb)
+                scene.every((s, i) => s.source === next[i]!.source && s.argb === next[i]!.argb && sameSnapshot(s, next[i]!))
             if (!published || (!(notes && nextNotes) && !keepBatch)) hide()
             scene = next
             minScale = limit

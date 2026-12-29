@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Mat, TextShapeUtil, toRichText } from 'tldraw'
 import { itemRefKey, RefResolver, type OverlayShape } from '@weft/sync-engine'
-import { END_MARKER, Pen, PenColor, RmDocument, type Line } from '@weft/rm-format'
+import { crdtIdKey, END_MARKER, Pen, PenColor, RmDocument, type Line } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
 import { StudioController } from './controller'
 import { addInkGroup } from '../../../../../fixtures/text-group'
@@ -185,4 +185,49 @@ test('only a sequence of saved translations can reuse a pending stroke bitmap', 
     expect(save(line => line.points[1]!.x++)).toBe(block.line)
     expect(save(line => line.color = PenColor.RED)).toBe(block.line)
     expect(save(line => line.startingLength++)).toBe(block.line)
+})
+
+test('a saved eraser follows text offsets and stays out of the editable shape bindings', () => {
+    const authorUuid = '88d9ec19-979a-4d44-8056-bfd889d42f93'
+    const doc = RmDocument.empty(authorUuid)
+    const parentId = addInkGroup(doc, authorUuid).nodeId
+    const line: Line = {
+        kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLUE, thicknessScale: 2, startingLength: 0,
+        timestamp: END_MARKER, moveId: null,
+        points: [10, 70].map(x => ({ x, y: 50, speed: 0, width: 40, direction: 0, pressure: 128 })),
+    }
+    const mark = doc.appendLine(line, { authorUuid, parentId })
+    const erase = doc.appendLine({ ...line, tool: Pen.ERASER, color: PenColor.BLACK }, { authorUuid, parentId })
+    const key = itemRefKey(new RefResolver(doc).toRef(mark.itemId)!)
+    const shape = { id: 'shape:ink', type: 'draw', parentId: 'page:sheet', opacity: 1,
+        x: 0, y: 0, props: { scale: 1, scaleX: 1, scaleY: 1 }, meta: { weftAnchorY: 12 } }
+    const text = { id: 'shape:device-text', type: 'device-text', opacity: 1, props: { richText: toRichText('abc') }, meta: {} }
+    const controller = Object.assign(Object.create(StudioController.prototype), {
+        session: { document: doc }, editor: {
+            getCurrentPageShapesSorted: () => [text, shape],
+            getRenderingShapes: () => [{ id: text.id, index: 1 }, { id: shape.id, index: 2 }],
+        },
+        inkShapes: new Map([[key, shape.id]]), inkLineSources: new Map([[key, mark.line]]),
+        inkShapeOff: new Map([[key, { dx: 0, dy: 0, x: 0, y: 0 }]]),
+        nativePlacements: new WeakMap(), dragSources: new WeakMap(), isLayerHidden: () => false,
+        anchorOffsetByItem: () => new Map([[crdtIdKey(erase.itemId), { dx: 0, dy: shape.meta.weftAnchorY }]]),
+    })
+    const initial = controller.paperProInkScene()
+    expect(initial.foreground).toEqual({ rgb: 255, zIndex: 2 })
+    const [ink, mask] = initial.strokes
+    expect(mask.layer).toBe(crdtIdKey(parentId))
+    expect(mask.layer).toBe(ink.layer)
+    expect(mask.line.points[0].y).toBe(62)
+    expect(controller.paperProInkScene(true).strokes[1].line).toBe(mask.line)
+    shape.meta.weftAnchorY += 20
+    shape.x = RM_SCALE * 200
+    const moved = controller.paperProInkScene(true)
+    expect(moved.textZIndex).toBe(1)
+    expect(moved.strokes[1].line.points[0]).toMatchObject({ x: 10, y: 82 })
+    expect(moved.strokes[1].layerBounds.right).toBeGreaterThan(270)
+    expect(mask.layerBounds.right).toBeLessThan(100)
+    expect(controller.inkShapes.size).toBe(1)
+    doc.tombstone(erase.itemId)
+    controller.session.document = RmDocument.parse(doc.serialize())
+    expect(controller.paperProInkScene().strokes).toHaveLength(1)
 })

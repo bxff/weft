@@ -58,6 +58,7 @@ export function sheetScaleOverText(text: DeviceTextShape, strokes: readonly Nati
     if (!band) return
     let gap = Infinity
     for (const { line, argb } of strokes) {
+        if (line.tool === Pen.ERASER) continue
         if (line.tool === PaperProPen.PENCIL_2 || line.tool === PaperProPen.MECHANICAL_PENCIL_2 ||
             line.tool === Pen.MARKER_2 || line.tool === Pen.PAINTBRUSH_2) {
             const [r, g, b, a] = viewerInkColor(line.tool, line.color, argb)

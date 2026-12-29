@@ -1,6 +1,6 @@
 import { crdtIdKey, type Group, type Image as Photo, type Line, type RmDocument, type SceneItem } from '@weft/rm-format'
-import { placeNativeLine, progressivePaperProInk, readViewerInkArgb, supportsPaperProStroke, viewerGlyphColor,
-    type NativeStroke } from '@weft/rm-ink/paper-pro'
+import { walkPagePaint, beginPaperProLayer, placeNativeLine, progressivePaperProInk, readViewerInkArgb, supportsPaperProStroke, viewerGlyphColor,
+    type NativeRasterRegion, type NativeStroke } from '@weft/rm-ink/paper-pro'
 import { getStyleFn, penColorRgb, penToBrush } from '@weft/rm-ink/pure'
 import { requireTextLayout } from '@weft/sync-engine'
 import type { CoverRenderer } from '../../../../device/revisions/client'
@@ -130,18 +130,7 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
         }
 
         const tree = doc.tree('display')
-        const seen = new Set<Group>()
-        const items: { item: Exclude<SceneItem, Group>; dx: number; dy: number; argb: number | undefined }[] = []
-        function visit(group: Group, depth = 0) {
-            if (group.visible?.value === false) return
-            if (depth > 128 || seen.has(group)) throw Error('Invalid preview group')
-            seen.add(group)
-            const { dx, dy } = anchors.get(crdtIdKey(group.nodeId)) ?? { dx: 0, dy: 0 }
-            for (const [id, item] of group.children.entries()) {
-                if (item.kind === 'group') { visit(item, depth + 1); continue }
-                items.push({ item, dx, dy, argb: colors.get(crdtIdKey(id)) })
-            }
-        }
+        const items: { item: Exclude<SceneItem, Group>; dx: number; dy: number; argb?: number; layer?: string; layerBounds?: NativeRasterRegion }[] = []
         // Traversing a dense layer and the first brush pass each take
         // a frame on their own. Leave room for a click between them.
         async function pause() {
@@ -149,7 +138,31 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
             signal.throwIfAborted()
         }
         if (doc.blocks.length >= 512) await pause()
-        visit(tree.root)
+        walkPagePaint(tree.root, (group, id, item, snapshot) => {
+            const { dx, dy } = anchors.get(crdtIdKey(group.nodeId)) ?? { dx: 0, dy: 0 }
+            const argb = colors.get(crdtIdKey(id))
+            if (item.kind === 'line') {
+                const line = placeNativeLine(item, dx, dy)
+                items.push({ item: line, dx: 0, dy: 0, argb, ...snapshot })
+                return line
+            }
+            items.push({ item, dx, dy, argb, ...snapshot })
+            if (!snapshot) return
+            const box = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity }
+            function add(x: number, y: number) {
+                box.left = Math.min(box.left, x + dx)
+                box.top = Math.min(box.top, y + dy)
+                box.right = Math.max(box.right, x + dx)
+                box.bottom = Math.max(box.bottom, y + dy)
+            }
+            if (item.kind === 'image') {
+                const v = item.vertices
+                for (let i = 0; i + 1 < v.length; i += 4) add(v[i]!, v[i + 1]!)
+            } else if (item.kind === 'glyphRange') {
+                for (const { x, y, w, h } of item.rectangles) { add(x, y); add(x + w, y + h) }
+            }
+            return box
+        })
         if (fits && !await fits(items.flatMap(({ item }) =>
             item.kind === 'image' && item.filename && imageFrame(item) ? [item.filename] : []))) return
         const paper = source?.fileIndex != null
@@ -182,13 +195,17 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
         const camera = { x, y: 0, scale, landscape, width: canvas.width, height: canvas.height }
         const state: { alpha?: Uint8Array } = {}
         const contexts = [ctx]
-        async function flush(last = false) {
-            if (!strokes.length) return
+        function backing() {
             const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height)
             if (matte && state.alpha) {
                 const { data } = matte.getImageData(0, 0, canvas.width, canvas.height)
                 for (let i = 0; i < state.alpha.length; i++) state.alpha[i] = data[i * 4 + 3]!
             }
+            return pixels
+        }
+        async function flush(last = false) {
+            if (!strokes.length) return
+            const pixels = backing()
             let start = performance.now()
             const passes = progressivePaperProInk(strokes, camera, pixels.data, state)
             while (!passes.next().done) {
@@ -213,10 +230,16 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
                 matte.putImageData(pixels, 0, 0)
             }
         }
-        for (const { item, dx, dy, argb } of items) {
+        let active: string | undefined
+        for (const { item, dx, dy, argb, layer, layerBounds } of items) {
+            // Photos and highlights can paint before the first line in a group.
+            if (layer !== undefined && layer !== active) {
+                await flush()
+                beginPaperProLayer(layer, backing().data, state, camera, layerBounds)
+                active = layer
+            }
             if (item.kind === 'line' && supportsPaperProStroke(item, argb)) {
-                const line = placeNativeLine(item, dx, dy)
-                strokes.push({ line, ...argb !== undefined && { argb } })
+                strokes.push({ line: item, layer, layerBounds, ...argb !== undefined && { argb } })
                 continue
             }
             await flush()

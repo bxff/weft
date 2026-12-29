@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { addInkGroup } from '../../../fixtures/text-group'
 import { Schema } from 'effect'
 import { decode } from 'fast-png'
 import { createRootText, DataStream, encodeStyleExtra, END_MARKER, Pen, PenColor, RmDocument, setParagraphStyle, TagType } from '../../../packages/rm-format/src/index'
@@ -117,7 +118,7 @@ test('text, template, unsupported ink and opaque records do not silently become 
     block.extraValueData = new Uint8Array([1, 2, 3])
     expect(scene(page).strokes[0]!.editable).toBe(false)
     block.extraValueData = new Uint8Array()
-    block.line.tool = Pen.ERASER
+    block.line.tool = Pen.ERASER_AREA
     const view = scene(page)
     expect(view.strokes[0]!.editable).toBe(false)
     expect(view.omitted).toBe(1)
@@ -165,4 +166,35 @@ test('a very tall page warns if the bounded overview clips visible ink', async (
     expect(Schema.is(viewport)(result.viewport)).toBe(true)
     expect(result.complete).toBe(false)
     expect(result.warnings.join(' ')).toContain('additional crops')
+})
+
+test('saved erasers restore the right group in PNG previews and stay read-only', () => {
+    const authorUuid = '88d9ec19-979a-4d44-8056-bfd889d42f93'
+    const doc = RmDocument.empty(authorUuid)
+    const point = (x: number, y: number, width: number) => ({ x, y, width, speed: 0, pressure: 128, direction: 0 })
+    const blue = doc.appendLine({
+        kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLUE, thicknessScale: 2, startingLength: 0,
+        timestamp: END_MARKER, moveId: null, points: [point(10, 50, 40), point(70, 50, 40)],
+    }, { authorUuid })
+    const parentId = addInkGroup(doc, authorUuid).nodeId
+    doc.appendLine({ ...blue.line!, color: PenColor.RED }, { authorUuid, parentId })
+    const erase = { ...blue.line!, tool: Pen.ERASER, color: PenColor.BLACK, points: [point(30, 50, 20), point(30, 60, 20)] }
+    const inner = doc.appendLine(erase, { authorUuid, parentId })
+    const page = () => ({ doc: RmDocument.parse(doc.serialize()), template: 'Blank', source: undefined, overlay: { shapes: [] } })
+    const center = () => {
+        const png = render(page(), { x: 0, y: 20, width: 80, height: 60, scale: 1 })
+        expect(png.complete).toBe(true)
+        const { data } = decode(Buffer.from(png.png, 'base64'))
+        const offset = (30 * 80 + 30) * 4
+        return [...data.slice(offset, offset + 4)]
+    }
+    const { strokes } = scene(page())
+    expect(strokes.map(s => s.editable)).toEqual([true, false, false])
+    expect(strokes[2]!.supported).toBe(true)
+    expect(strokes[2]!.layer).toBe(strokes[0]!.layer)
+    expect(center()).toEqual([0, 0, 255, 255])
+    doc.tombstone(inner.itemId)
+    expect(center()).toEqual([255, 0, 0, 255])
+    doc.appendLine(erase, { authorUuid })
+    expect(center()).toEqual([255, 255, 255, 255])
 })

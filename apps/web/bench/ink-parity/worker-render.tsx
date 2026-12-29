@@ -104,6 +104,18 @@ window.checkInkWorker = async () => {
     strokes = strokes.slice(0, 159);
     controller.onPaperProInkImported!();
     await frame("back to 159 strokes");
+
+    // Only the eraser's group changes. The packed lines and colours are
+    // identical, but the second snapshot now includes the blue line.
+    const erase = { ...marker, tool: Pen.ERASER, points: marker.points.map(p => ({ ...p, width: 160 })) };
+    const layerBounds = { left: -650, right: -160, top: 270, bottom: 360 };
+    strokes = [all[0]!, { line: { ...marker, color: PenColor.BLUE }, layer: "a", layerBounds },
+      { line: erase, layer: "a", layerBounds }];
+    controller.onPaperProInkImported!();
+    await frame("erase in same group");
+    strokes = [...strokes.slice(0, 2), { line: erase, layer: "b", layerBounds }];
+    controller.onPaperProInkImported!();
+    await frame("erase in next group");
   } finally {
     root.unmount();
     host.remove();
@@ -115,6 +127,11 @@ window.checkInkCover = async () => {
   const authorUuid = "88d9ec19-979a-4d44-8056-bfd889d42f93";
   const doc = RmDocument.empty(authorUuid);
   doc.appendLine(marker, { authorUuid });
+  // The upper line and its eraser should leave the original marker intact.
+  const parentId = doc.createLayer("overlay", { authorUuid });
+  doc.appendLine({ ...marker, color: PenColor.RED }, { authorUuid, parentId });
+  doc.appendLine({ ...marker, tool: Pen.ERASER, points: marker.points.map(p => ({ ...p, width: 320 })) },
+    { authorUuid, parentId });
   doc.blocks.push({
     type: "sceneInfo", version: { min: 0, current: 1 }, extraData: new Uint8Array(),
     currentLayer: { timestamp: END_MARKER, value: END_MARKER }, backgroundVisible: null,

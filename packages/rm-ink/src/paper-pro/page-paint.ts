@@ -1,0 +1,57 @@
+import { crdtIdKey, Pen, type CrdtId, type Group, type Line, type SceneItem } from '@weft/rm-format'
+import { paperProTileBounds } from './stroke-bounds'
+import type { NativeRasterRegion, NativeStroke } from './rasterize'
+
+type Snapshot = { layer: string; layerBounds: NativeRasterRegion }
+
+export function sameSnapshot(a: NativeStroke, b: NativeStroke) {
+    const x = a.layerBounds, y = b.layerBounds
+    return a.layer === b.layer && x?.left === y?.left && x?.top === y?.top &&
+        x?.right === y?.right && x?.bottom === y?.bottom
+}
+
+function include(box: NativeRasterRegion, part: NativeRasterRegion) {
+    box.left = Math.min(box.left, part.left)
+    box.top = Math.min(box.top, part.top)
+    box.right = Math.max(box.right, part.right)
+    box.bottom = Math.max(box.bottom, part.bottom)
+}
+
+// A saved eraser restores the surface from entry to its group. Nested groups
+// with their own eraser replace that snapshot without popping it on return.
+// A tile enters a group based on the union of its marks, before culling any
+// individual stroke. Record that union after applying live and text offsets.
+export function walkPagePaint(root: Group, paint: (
+    group: Group, id: CrdtId, item: Exclude<SceneItem, Group>, snapshot?: Snapshot,
+) => Line | NativeRasterRegion | undefined, enter?: (child: Group) => boolean) {
+    const seen = new Set<Group>()
+    let snapshot: Snapshot | undefined
+    let pending = false
+    function visit(group: Group, depth: number, parent?: NativeRasterRegion) {
+        if (group.visible?.value === false || (depth && enter && !enter(group))) return
+        if (depth > 128 || seen.has(group)) throw Error('Invalid preview group')
+        seen.add(group)
+        const children = group.children.entries()
+        let bounds = parent
+        // If a child starts before its parent's first mark, both snapshots
+        // have identical contents. Keep the outermost group's wider bounds.
+        if (!pending && children.some(([, item]) => item.kind === 'line' && item.tool === Pen.ERASER)) {
+            bounds = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity }
+            snapshot = { layer: crdtIdKey(group.nodeId), layerBounds: bounds }
+            pending = true
+        }
+        for (const [id, item] of children) {
+            if (item.kind === 'group') {
+                visit(item, depth + 1, bounds)
+                continue
+            }
+            const mark = paint(group, id, item, snapshot)
+            if (!mark) continue
+            pending = false
+            if (bounds && (!('kind' in mark) || mark.points.length))
+                include(bounds, 'kind' in mark ? paperProTileBounds(mark) : mark)
+        }
+        if (parent && bounds && parent !== bounds) include(parent, bounds)
+    }
+    visit(root, 0)
+}

@@ -10,7 +10,10 @@ const f32 = Math.fround;
 
 /** Qualify only the saved freehand eraser. Area selection and masked erasing use different tools. */
 export function supportsSavedEraser(line: Line, argb?: number): boolean {
-  if (line.tool !== Pen.ERASER || line.color !== PenColor.BLACK || argb !== undefined) return false;
+  // Saved erasure restores the pre-group pixel regardless of the colour slot or optional ARGB.
+  if (line.tool !== Pen.ERASER || !Number.isInteger(line.color) ||
+      line.color < PenColor.BLACK || line.color >= PenColor.LAST_COLOR) return false;
+  if (argb !== undefined && (!Number.isInteger(argb) || argb < 0 || argb > 0xffffffff)) return false;
   if (!Number.isFinite(line.thicknessScale) || line.thicknessScale <= 0 ||
       !Number.isFinite(line.startingLength) || line.startingLength < 0) return false;
   return line.points.length > 0 && line.points.every(p =>

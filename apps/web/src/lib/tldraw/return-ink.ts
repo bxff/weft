@@ -34,12 +34,15 @@ export function paintReturnedInk(
     rasterizePaperProInk(strokes, camera, frame)
     const dx = camera.x - left
     const dy = camera.y - top
-    const local = strokes.map(({ line: { grainOrigin, ...line }, argb }) => ({
+    const local = strokes.map(({ line: { grainOrigin, ...line }, argb, layer, layerBounds }) => ({
         line: placeNativeLine(line, dx, dy, {
             dx: dx + (grainOrigin?.dx ?? 0),
             dy: dy + (grainOrigin?.dy ?? 0),
         }),
-        argb,
+        argb, layer, layerBounds: layerBounds && {
+            left: layerBounds.left + dx, top: layerBounds.top + dy,
+            right: layerBounds.right + dx, bottom: layerBounds.bottom + dy,
+        },
     }))
     rasterizePaperProInk(local, { ...camera, width, height, x: 0, y: 0 }, column)
     for (let y = 0; y < height; y++) {

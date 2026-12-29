@@ -188,8 +188,11 @@ function check({ strokes, camera, pan }: Scene, frame?: TextFrame) {
     };
     const area = returnSurface(bounds, view);
     if (!area) return { mode: "missing return surface" };
-    const local = strokes.map(({ line, argb }) => ({
-      argb, line: {
+    const local = strokes.map(({ line, argb, layer, layerBounds }) => ({
+      argb, layer, layerBounds: layerBounds && {
+        left: layerBounds.left - bounds.left, top: layerBounds.top - bounds.top,
+        right: layerBounds.right - bounds.left, bottom: layerBounds.bottom - bounds.top,
+      }, line: {
         ...line,
         grainOrigin: { dx: frame.dx - bounds.left, dy: frame.dy - bounds.top },
         points: line.points.map(p => ({ ...p, x: p.x - bounds.left, y: p.y - bounds.top })),
