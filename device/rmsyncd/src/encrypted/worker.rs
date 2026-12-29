@@ -123,9 +123,41 @@ impl Failure {
 struct Worker {
     pin: Option<String>,
     failure: Option<Failure>,
+    phase: delivery::UpdatePhase,
 }
 
 impl Worker {
+    fn reason(&self, error: &io::Error) -> String {
+        if self.pin.is_some() || error.kind() != io::ErrorKind::InvalidData {
+            return pending_reason(error).into();
+        }
+        // Only emit fixed labels. An unknown error may contain notebook data.
+        let reason = match error.to_string().as_str() {
+            "Tablet source differs from the installed original" => "source mismatch",
+            "Invalid encrypted journal" => "journal validation",
+            "ambiguous page path in .tree"
+            | "hash marker not found after page path"
+            | ".tree truncated at hash" => "page index",
+            "invalid native catalogue metadata" => "catalogue metadata",
+            "invalid, aliased or oversized capture file"
+            | "invalid native file"
+            | "invalid installed page file"
+            | "invalid capture file name"
+            | "oversized capture payload"
+            | "empty capture page" => "native file",
+            "capture entry is on a separate mount" | "cannot identify capture directory mount" => {
+                "capture mount"
+            }
+            "missing image directory"
+            | "invalid image directory"
+            | "image link changed while reading"
+            | "migration link must resolve within its own page" => "image link",
+            _ if error.get_ref().is_some_and(|e| e.is::<serde_json::Error>()) => "JSON",
+            _ => "unclassified",
+        };
+        format!(" ({:?}, {reason})", self.phase)
+    }
+
     async fn advance(
         &mut self,
         book: &mut Notebook,
@@ -158,7 +190,9 @@ impl Worker {
                     book.journal.lock().unwrap().progress(),
                 );
             }
-            book.update_observed(copy, observed).await.map(drop)
+            book.update_with_phase(copy, observed, &mut self.phase)
+                .await
+                .map(drop)
         }
         .await;
         signal
@@ -237,7 +271,10 @@ pub(super) async fn run(
     signal: &relay::Signal,
     root: Option<&relay::Signal>,
 ) {
-    let mut worker = Worker { pin, failure: None };
+    let mut worker = Worker {
+        pin,
+        ..Worker::default()
+    };
     loop {
         if let Err(error) = worker.poll(book, copy, signal, root).await {
             if error.kind() != io::ErrorKind::WouldBlock {
@@ -249,7 +286,7 @@ pub(super) async fn run(
                 eprintln!(
                     "Encrypted {operation} pending: {}{}",
                     error.kind(),
-                    pending_reason(&error)
+                    worker.reason(&error)
                 );
             }
         }

@@ -312,6 +312,17 @@ fn references_photo(log: &Journal, pin: &str, key: &str) -> io::Result<bool> {
         .any(|n| n == name))
 }
 
+// Track the step separately so retry and recovery still see the original error.
+#[derive(Debug, Default)]
+pub(super) enum UpdatePhase {
+    #[default]
+    Check,
+    Resume,
+    Archive,
+    Capture,
+    Install,
+}
+
 impl Notebook {
     // An interrupted install can meet genuinely different bytes after a pen
     // save. Preserve the whole observed package privately before retrying.
@@ -338,11 +349,23 @@ impl Notebook {
         self.update_observed(local, None).await
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     pub(super) async fn update_observed(
         &mut self,
         local: Local<'_>,
-        mut observed: Option<&Files>,
+        observed: Option<&Files>,
     ) -> io::Result<bool> {
+        self.update_with_phase(local, observed, &mut UpdatePhase::default())
+            .await
+    }
+
+    pub(super) async fn update_with_phase(
+        &mut self,
+        local: Local<'_>,
+        mut observed: Option<&Files>,
+        phase: &mut UpdatePhase,
+    ) -> io::Result<bool> {
+        *phase = UpdatePhase::Check;
         let mut installed = false;
         local.verify_document(&self.document)?;
         // The provisional editor may only *record* a local save while
@@ -351,6 +374,7 @@ impl Notebook {
             .writer
             .filter(|_| local.deliver || local.stock.is_some())
         {
+            *phase = UpdatePhase::Resume;
             // A disagreement or unverified replacement key can block
             // projections without blocking a new observation.
             // Journal capture independently refuses an interrupted install.
@@ -373,7 +397,8 @@ impl Notebook {
                         ) {
                             tokio::task::block_in_place(|| {
                                 self.retain_divergence(local, &parent, &source)
-                            })?;
+                            })
+                            .inspect_err(|_| *phase = UpdatePhase::Archive)?;
                         }
                         return Err(error);
                     }
@@ -382,6 +407,7 @@ impl Notebook {
                 local.wake.notify_one();
             }
         }
+        *phase = UpdatePhase::Capture;
         if observed == Some(&self.stamps) {
             // Same early return as capture_observed. Do not copy a whole
             // file map or queue a second scan just to compare stamps.
@@ -394,6 +420,7 @@ impl Notebook {
                 local.wake.notify_one();
             }
         }
+        *phase = UpdatePhase::Install;
         Ok(self.deliver(local, None).await? || installed)
     }
 

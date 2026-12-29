@@ -16,7 +16,7 @@ use zbus::{fdo, names::OwnedUniqueName, Connection, Proxy};
 
 use crate::{
     dbus::StockControl,
-    stock_worker::{Lease, Library, Worker},
+    stock_worker::{Lease, Library, Shutdown, Worker},
 };
 
 pub(crate) type Auth = (bool, Vec<u8>, ((i32,), String));
@@ -24,6 +24,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 const PATH: &str = "/Synchronizer";
 const INTERFACE: &str = "no.remarkable.sync.Synchronizer";
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_secs(30);
 
 fn private_config(path: &Path) -> io::Result<(File, Vec<u8>)> {
     let (file, bytes) = crate::encrypted::read_config(path)?;
@@ -271,6 +272,12 @@ impl Peer {
     }
 }
 
+mod batch;
+use batch::{batch_status, execute};
+
+#[cfg(test)]
+mod batch_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +401,8 @@ mod tests {
 struct Session {
     active: Option<Active>,
     failed: bool,
+    recheck: bool,
+    retry_after: Option<tokio::time::Instant>,
     captured: Option<ObservationAdmission>,
     requested: bool,
     baseline: Option<ObservationAdmission>,
@@ -685,6 +694,9 @@ impl Peer {
         if session.failed {
             return Err(io::Error::other("stock worker did not stop cleanly"));
         }
+        if session.recheck {
+            return Err(io::Error::other("stock files require revalidation"));
+        }
         if session.active.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -708,7 +720,7 @@ impl Peer {
 
     fn run(self: Arc<Self>, front: Connection, scan: impl Fn() + Send + Sync + 'static) {
         tokio::spawn(async move {
-            let mut poll = tokio::time::interval(Duration::from_secs(30));
+            let mut poll = tokio::time::interval(POLL);
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let owner_proxy = match fdo::DBusProxy::new(&front).await {
                 Ok(proxy) => proxy,
@@ -776,9 +788,16 @@ impl Peer {
 
     async fn sync(&self, front: &Connection, scan: &(impl Fn() + Sync)) -> Result<(), Error> {
         let mut session = self.session.lock().await;
-        if session.failed {
+        if session.failed || session.retry_after.is_some_and(|t| tokio::time::Instant::now() < t) {
             return Ok(());
         }
+        if session.recheck {
+            session.validate(&self.library).await;
+            if session.recheck {
+                return Ok(());
+            }
+        }
+        session.retry_after = None;
         let state = self.editor.borrow().clone();
         let (Some(editor), Some(_), Some(flag)) =
             (state.process.clone(), state.auth.as_ref(), state.flag)
@@ -841,10 +860,25 @@ impl Peer {
         }
         session.captured = None;
         session.requested = false;
-        let (worker, connection, owner) =
+        let (mut worker, connection) =
             Worker::start(&self.library, &self.lease, &self.binary).await?;
-        let proxy = Proxy::new(&connection, owner.as_str(), PATH, INTERFACE).await?;
-        let mut refreshes = proxy.receive_signal("requestTokenRefresh").await?;
+        // From spawn until Active takes ownership, any failure must reap
+        // both children before a scan may touch their private generation.
+        session.failed = true;
+        let prepared = async {
+            let owner = worker.owner(&connection, &self.library, &self.lease, &self.binary).await?;
+            let proxy = Proxy::new(&connection, owner.as_str(), PATH, INTERFACE).await?;
+            let refreshes = proxy.receive_signal("requestTokenRefresh").await?;
+            Ok::<_, Error>((owner, refreshes))
+        }.await;
+        let (owner, mut refreshes) = match prepared {
+            Ok(pair) => pair,
+            Err(error) => {
+                worker.stop(true).await?;
+                session.failed = false;
+                return Err(error);
+            }
+        };
         let front = front.clone();
         let refresh = tokio::spawn(async move {
             while refreshes.next().await.is_some() {
@@ -865,69 +899,33 @@ impl Peer {
             status: None,
             refresh,
         });
+        session.failed = false;
         let active = session.active.as_mut().expect("stock worker started");
         let connection = active.connection.clone();
         let owner = active.owner.clone();
-        let proxy = Proxy::new(&connection, owner.as_str(), PATH, INTERFACE).await?;
         let request = tokio::time::timeout(CALL_TIMEOUT, async {
+            let proxy = Proxy::new(&connection, owner.as_str(), PATH, INTERFACE).await?;
             admission.require_current()?;
             proxy.call::<_, _, ()>("setProtocolFlag", &(flag,)).await?;
-            let statuses = proxy.receive_signal("syncStatusChanged").await?;
-            let work = (
-                Vec::<String>::new(),
-                Vec::<String>::new(),
-                Vec::<String>::new(),
-                false,
-            );
             let network = active.environment.apply(&proxy, &admission).await?;
+            let statuses = proxy.receive_all_signals().await?;
             self.worker_controls.send_replace(Some(WorkerControls {
                 connection: connection.clone(),
                 owner: owner.clone(),
                 editor: editor.clone(),
             }));
             active.dispatched = true;
-            let ack = proxy.call_method("execute", &(work,)).await?;
-            Ok::<_, Error>((statuses, ack.recv_position(), network))
+            let (signals, ack) = execute(&proxy, statuses).await?;
+            Ok::<_, Error>((signals, ack, network))
         })
         .await;
-        let Ok(Ok((mut statuses, acknowledged, network))) = request else {
+        let Ok(Ok((statuses, acknowledged, network))) = request else {
             session.stop(&self.library, None).await?;
             return Err(io::Error::other("stock did not accept the request").into());
         };
-        active.status = Some(tokio::spawn(async move {
-            let ended = tokio::time::timeout(Duration::from_secs(90), async {
-                while let Some(message) = statuses.next().await {
-                    if message.recv_position() <= acknowledged {
-                        continue;
-                    }
-                    let Ok(((status,), _)) = message.body().deserialize::<((i32,), String)>()
-                    else {
-                        continue;
-                    };
-                    // The firmware reports 0 while syncing, then 1 for
-                    // success or 2–9 for an aborted or failed batch. A
-                    // terminal error still lets us park and inspect the files.
-                    if (1..=9).contains(&status) {
-                        if status != 1 {
-                            let availability = match network {
-                                Some(true) => "online",
-                                Some(false) => "offline",
-                                None => "unknown",
-                            };
-                            eprintln!("paired sync: stock batch ended with status {status} (editor at dispatch: {availability})");
-                        }
-                        return Some(status);
-                    }
-                }
-                None
-            })
-            .await
-            .unwrap_or(None);
-            if ended.is_none() {
-                eprintln!("paired sync: stock batch ended without reporting completion");
-            }
-            ended
-        }));
+        active.status = Some(tokio::spawn(batch_status(
+            statuses, acknowledged, network, Duration::from_secs(90),
+        )));
         Ok(())
     }
 }
@@ -941,6 +939,19 @@ impl Session {
         self.baseline.as_ref().is_some_and(ObservationAdmission::current)
     }
 
+    // No capture until validation succeeds. A transient file error can
+    // clear on the next poll, and a closed bus cannot cause a spawn loop.
+    async fn validate(&mut self, library: &Library) {
+        self.recheck = true;
+        self.recheck = library.revalidate().await.is_err();
+        self.retry_after = Some(tokio::time::Instant::now() + POLL);
+        if self.recheck {
+            eprintln!("paired sync: waiting for a valid stock library after interruption");
+        } else {
+            eprintln!("paired sync: interrupted stock batch, scanning before retry");
+        }
+    }
+
     async fn stop(&mut self, library: &Library, batch_ended: Option<i32>) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other(
@@ -951,10 +962,24 @@ impl Session {
         if let Some(active) = self.active.as_mut() {
             // A worker parked before dispatch has no accepted batch to
             // interrupt. Its private files still go through the next scan.
-            if let Err(error) = active.worker.stop(!active.dispatched || batch_ended.is_some()).await {
-                eprintln!("paired sync: could not stop stock at a verified checkpoint ({error})");
-                self.failed = true;
-                return Err(error);
+            let stopped = active.worker.stop(!active.dispatched || batch_ended.is_some()).await;
+            match stopped {
+                Err(error) => {
+                    eprintln!("paired sync: could not verify stock shutdown ({error})");
+                    self.failed = true;
+                    return Err(error);
+                }
+                Ok(Shutdown::Interrupted) => {
+                    // Both processes exited, but we have no result for this
+                    // batch. Treat the on-disk copy exactly like a cold start.
+                    self.active = None;
+                    self.captured = None;
+                    self.baseline = None;
+                    self.requested = false;
+                    self.validate(library).await;
+                    return Ok(());
+                }
+                Ok(Shutdown::Parked) => {}
             }
             if !has_baseline && batch_ended == Some(1) && active.admission.current() {
                 match library.sync_previous_index() {
