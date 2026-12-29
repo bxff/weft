@@ -65,6 +65,28 @@ try {
   const crop = { width: 64, height: 50, x: 50, y: 0, scale: 1 / 256 };
   await zoom("Coincident projected samples", projected.serialize(), [crop, { ...crop, landscape: true }, crop]);
 
+  // These saved steps survive as two distinct points. On the first
+  // tile column the retained row shader sees very large grain coordinates.
+  for (const [exponent, scale, w0, w1, s0, s1] of [
+    [-75, 1.25, 58, 235, 360, 1023],
+    [-45, 1.25, 58, 235, 72, 72],
+    [-38, 0.75, 85, 181, 121, 121],
+  ] as const) {
+    const doc = RmDocument.empty(authorUuid);
+    const y = -252.7998046875;
+    doc.appendLine({
+      kind: "line", tool: Pen.PAINTBRUSH_2, color: PenColor.BLACK, thicknessScale: 1,
+      startingLength: 0, moveId: null, timestamp: END_MARKER,
+      points: [
+        { x: 0, y, width: w0, pressure: 191, speed: s0, direction: 11 },
+        { x: 2 ** exponent, y, width: w1, pressure: 204, speed: s1, direction: 252 },
+        { x: 0.4, y: y + 1.2, width: 12, pressure: 1, speed: 7, direction: 207 },
+      ],
+    }, { authorUuid });
+    const view = { width: 64, height: 128, x: 0, y: Math.round(-y * scale) + 64, scale };
+    await zoom(`Paintbrush first column 2^${exponent}`, doc.serialize(), [view, { ...view, y: view.y - 1 }, view]);
+  }
+
   // The saved pen is wider than the bounds used to pick a tile. At the
   // seam an adjacent zoom can admit the nib or leave this tile blank.
   for (const [x, offset, scale] of [[-677, 810, 1.2], [673, -810, 1.2], [898, -810, 0.9]] as const) {

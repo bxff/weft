@@ -112,13 +112,19 @@ export function highlighterStrokeSpans(
         const dx = f32(point.x - previous.x);
         const dy = f32(point.y - previous.y);
         const length = f32(Math.sqrt(multiplyAdd(dx, dx, f32(dy * dy))));
-        if (!length) continue;
+        if (!length) {
+          if (dx || dy) {
+            previous = point;
+            previousSection = undefined;
+          }
+          continue;
+        }
         const nx = f32(-dy / length);
         const ny = f32(dx / length);
         const from = section(previous, nx, ny);
         const to = section(point, nx, ny);
         if (previousSection) quad(previousSection, from, true);
-        else {
+        else if (previous === points[0]) {
           firstSection = from;
           if (square) quad(...squareCap(from, to, point.radius, true));
         }
@@ -137,7 +143,8 @@ export function highlighterStrokeSpans(
           [firstSection[0][0], firstSection[0][1], radius, radius],
           [firstSection[1][0], firstSection[1][1], radius, -radius],
         ], true);
-      } else if (square && previousSection && lastStart) {
+      } else if (square && previousSection && lastStart &&
+          (previous?.x !== points[0]!.x || previous.y !== points[0]!.y)) {
         quad(...squareCap(previousSection, lastStart, points.at(-1)!.radius, false));
       }
       for (const [y, row] of rows) {

@@ -167,7 +167,15 @@ function visitSolidTriangles(
     const dx = f32(sample.x - previous.x);
     const dy = f32(sample.y - previous.y);
     const length = f32(Math.sqrt(multiplyAdd(dx, dx, f32(dy * dy))));
-    if (!length) continue;
+    if (!length) {
+      // Distinct points can have a squared distance below float32 range.
+      // Advance the nib without joining or capping across the missing normal.
+      if (dx || dy) {
+        previous = sample;
+        previousSection = undefined;
+      }
+      continue;
+    }
     cumulativeLength = f32(cumulativeLength + length);
     sample.length = cumulativeLength;
     const nx = f32(-dy / length);
@@ -176,7 +184,7 @@ function visitSolidTriangles(
     const to = section(sample, nx, ny);
     if (previousSection) joinSections(previous, previousSection, from);
     quad(from, to);
-    if (!previousSection) {
+    if (previous === first) {
       firstSection = from;
       cap(previous, from, true);
     }
@@ -184,7 +192,8 @@ function visitSolidTriangles(
     previousSection = to;
   }
   if (previous && previousSection) {
-    if (first?.x === previous.x && first.y === previous.y && firstSection) {
+    if (first?.x === previous.x && first.y === previous.y) {
+      if (!firstSection) return;
       // Use the opening positions with the last sample's radius or
       // length and signed distances for the closing join.
       joinSections(previous, previousSection, [

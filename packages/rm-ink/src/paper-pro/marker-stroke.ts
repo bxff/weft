@@ -120,10 +120,10 @@ export function grainStrokeSpans(
             : ratio > 1
               ? 0
               : f32(threshold * f32(1 - smoothstep(f32(f32(ratio - 0.5) * 2))));
-        const noise =
-          (table[table[y & 255]! + (x & 255)]! +
-            3 * pencilValueNoise(table, u, v)) >>
-          2;
+        // Interpolation can wrap on a narrow span. Mix its signed high
+        // word with the paper value before the unsigned division.
+        const grain = (pencilValueNoise(table, u, v) << 16) >> 16;
+        const noise = (table[table[y & 255]! + (x & 255)]! + 3 * grain) >>> 2;
         if (noise > coverage) return;
         let row = rows.get(y);
         if (!row) rows.set(y, (row = new Uint8Array(width)));
@@ -222,29 +222,36 @@ export function grainStrokeSpans(
         const dx = f32(point.x - previous.x);
         const dy = f32(point.y - previous.y);
         const length = f32(Math.sqrt(multiplyAdd(dx, dx, f32(dy * dy))));
-        if (!length) continue;
+        if (!length) {
+          if (dx || dy) {
+            point.length = previous.length;
+            previous = point;
+            previousSection = undefined;
+          }
+          continue;
+        }
         point.length = f32(previous.length + length);
         const nx = f32(-dy / length);
         const ny = f32(dx / length);
         const from = section(previous, nx, ny);
         const to = section(point, nx, ny);
-        if (!previousSection) {
+        if (previous === points[0]) {
           firstSection = from;
           if (!closed) roundCap(previous, from, true);
-        } else {
+        } else if (previousSection) {
           join(previous, previousSection, from);
         }
         quad(from, to);
         previous = point;
         previousSection = to;
       }
-      if (previousSection && firstSection) {
+      if (previousSection) {
         // The closing join keeps the final length and pressure on both edges.
-        if (closed) join(previous, previousSection, [
+        if (closed && firstSection) join(previous, previousSection, [
           [firstSection[0][0], firstSection[0][1], ...previousSection[0].slice(2)],
           [firstSection[1][0], firstSection[1][1], ...previousSection[1].slice(2)],
         ]);
-        else roundCap(previous, previousSection, false);
+        else if (!closed) roundCap(previous, previousSection, false);
       }
       for (const [y, row] of rows) {
         const left = row.indexOf(255);

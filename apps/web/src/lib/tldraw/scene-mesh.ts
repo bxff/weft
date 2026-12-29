@@ -1,5 +1,5 @@
 import { paperProTileBounds, paperProTileSize, projectPaperProTileBounds, strokeCos, strokeSin } from '@weft/rm-ink/paper-pro'
-import { orderedOps, grainMeshSpacing, exactDivision } from './ordered-ops'
+import { orderedOps, grainMeshSpacing, exactDivision, grainNoise } from './ordered-ops'
 import { Pen } from '@weft/rm-format'
 import { type NativeStroke, type NativeCamera } from '@weft/rm-ink/paper-pro'
 
@@ -69,13 +69,8 @@ flat in vec4 v0,v1,v2;
 flat in int brush;
 flat in vec4 color;
 out vec4 pixel;
-int noise(vec2 p){
-    ivec2 ij=ivec2(p)-ivec2(lessThan(p,vec2(0)));
-    ivec2 w=ivec2((p-vec2(ij))*255.);
-    int upper=int(texelFetch(grainGrid,ij&ivec2(255),0).g)*(255-w.x)+int(texelFetch(grainGrid,(ij+ivec2(1,0))&ivec2(255),0).g)*w.x;
-    int lower=int(texelFetch(grainGrid,(ij+ivec2(0,1))&ivec2(255),0).g)*(255-w.x)+int(texelFetch(grainGrid,(ij+ivec2(1,1))&ivec2(255),0).g)*w.x;
-    return (upper*(255-w.y)+lower*w.y)>>16;
-}
+int perm(int x,int y){return int(texelFetch(grainGrid,ivec2(x&255,y&255),0).g);}
+${grainNoise}
 ${exactDivision}
 // Recover the product's low bits from its integer significands. The rounded
 // product differs by at most half an ulp, so the low 32 bits determine the error.
@@ -179,7 +174,7 @@ void main(){
             if(!(decision<=t))discard;
         }else{
             ivec2 tilePixel=p-off;
-            float decision=float((int(texelFetch(grainGrid,tilePixel&ivec2(255),0).g)+3*noise(vary.xy))>>2);
+            float decision=float(markerNoise(perm(tilePixel.x,tilePixel.y),vary.xy));
             if(pass==0 && abs(t-decision)<=2.)continue;
             if(!(decision<=t))discard;
         }

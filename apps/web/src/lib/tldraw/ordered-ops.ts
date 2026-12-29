@@ -79,6 +79,33 @@ float exactDiv(float a,float b){
 }
 `
 
+// A clipped span can extrapolate coordinates past int32. Saturate the
+// conversion before wrapping the lattice index and use 32-bit unsigned
+// arithmetic for the interpolation, including its final logical shift.
+export const grainNoise = `
+int grainTrunc(float n){
+    if(n>=2147483648.)return 2147483647;
+    if(n<=-2147483648.)return -2147483647-1;
+    return isnan(n)?0:int(n);
+}
+uvec2 grainAxis(float x){
+    uint i=uint(grainTrunc(x))-uint(x<0.);
+    float delta=x-float(int(i));
+    return uvec2(i&255u,uint(grainTrunc(delta*255.)));
+}
+int noise(vec2 p){
+    uvec2 a=grainAxis(p.x),b=grainAxis(p.y);
+    int i=int(a.x),j=int(b.x);
+    uint u=uint(perm(i,j))*(255u-a.y)+uint(perm(i+1,j))*a.y;
+    uint l=uint(perm(i,j+1))*(255u-a.y)+uint(perm(i+1,j+1))*a.y;
+    return int((u*(255u-b.y)+l*b.y)>>16u);
+}
+int markerNoise(int sheet,vec2 p){
+    int grain=(noise(p)<<16)>>16;
+    return int(uint(sheet+3*grain)>>2u);
+}
+`
+
 export function orderedOps(gl: WebGL2RenderingContext) {
     const maxSize: number = gl.getParameter(gl.MAX_TEXTURE_SIZE)
     const w = core(),
@@ -121,12 +148,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
     uvec4 getWord(uint offset){return texelFetch(commands,ivec2(offset&1023u,offset>>10),0);}
     uvec3 div255(uvec3 a){return (a+((a+257u)>>8))>>8;}
     int perm(int x,int y){return int(texelFetch(grain,ivec2(x&255,y&255),0).g);}
-    int noise(vec2 p){
-        ivec2 ij=ivec2(p)-ivec2(lessThan(p,vec2(0)));ivec2 w=ivec2((p-vec2(ij))*255.);
-        int u=perm(ij.x,ij.y)*(255-w.x)+perm(ij.x+1,ij.y)*w.x;
-        int l=perm(ij.x,ij.y+1)*(255-w.x)+perm(ij.x+1,ij.y+1)*w.x;
-        return (u*(255-w.y)+l*w.y)>>16;
-    }
+    ${grainNoise}
     void mixInk(inout uvec4 dst,uint ref,uint coverage,ivec2 tile){
         uvec4 rgba=entry(ref*2u);uint kind=entry(ref*2u+1u).r;
         if(kind==2u){dst=rgba;return;}
@@ -180,7 +202,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                     if(ratio>1.)t=0.;else if(ratio>=.5)t*=1.-u*u*(3.-2.*u);
                 }
                 int sheet=brush==0u?int(texelFetch(grain,pos&ivec2(255),0).r):perm(tile.x,tile.y);
-                int threshold=brush==0u?sheet+(noise(v.xy)>>3):(sheet+3*noise(v.xy))>>2;
+                int threshold=brush==0u?sheet+(noise(v.xy)>>3):markerNoise(sheet,v.xy);
                 if(float(threshold)<=t)dst=entry(id*2u);
             }else{
                 vec3 f=brush==4u?uintBitsToFloat(getWord(base+3u).xyz):vec3(0.);float r=brush==4u?f.x:v.x,dist=abs(v.y),clear=r-.75;

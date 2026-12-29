@@ -296,7 +296,13 @@ function pencilTileSpans(
     }
     const delta = subtract(sample.position, previous.position);
     const distance = length(delta);
-    if (distance === 0) continue;
+    if (distance === 0) {
+      if (delta[0] || delta[1]) {
+        previous = sample;
+        previousSection = undefined;
+      }
+      continue;
+    }
     sample.length = f32(previous.length + distance);
     const normal: Position = [
       f32(-delta[1] / distance),
@@ -306,7 +312,7 @@ function pencilTileSpans(
     const to = crossSection(sample, normal);
     if (previousSection) {
       joinSections(previous, previousSection, from);
-    } else {
+    } else if (previous === first) {
       firstSection = from;
       roundCap(previous, from, true);
     }
@@ -317,12 +323,11 @@ function pencilTileSpans(
 
   if (previous && previousSection && finished) {
     if (
-      firstSection &&
       first?.position[0] === previous.position[0] &&
       first.position[1] === previous.position[1]
     ) {
       // The closing join uses the first section's angles and the final point's grain varyings.
-      joinSections(previous, previousSection, [
+      if (firstSection) joinSections(previous, previousSection, [
         {
           position: firstSection[0].position,
           varying: previousSection[0].varying,

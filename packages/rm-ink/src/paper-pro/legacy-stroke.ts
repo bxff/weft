@@ -173,6 +173,32 @@ function legacyMesh(line: Line, camera: PencilCamera, emit: Scan) {
       for (const clipped of clipTileTriangle(tri, width, height))
         triangle(clipped);
   }
+  // A nonzero step can still have zero squared length in float32.
+  // The flat nib clips the adjacent section before joining it to this
+  // degenerate normal. Its non-finite left endpoint converts to column
+  // zero. Construct just the finite edge and keep the scan in the tile.
+  function collapsedJoin(edge: Section, dx: number, dy: number, end: boolean) {
+    const [a, b] = edge[0][0] < edge[1][0] ? edge : [edge[1], edge[0]];
+    if (b[0] <= 0 || a[0] >= width || (!dx && !dy)) return;
+    const sectionAt = (x: number): Vertex => [
+      x,
+      multiplyAdd(f32(f32(x - a[0]) / f32(b[0] - a[0])), f32(b[1] - a[1]), a[1]),
+    ];
+    const left = a[0] < 0 ? sectionAt(0) : a;
+    const right = b[0] > width ? sectionAt(width) : b;
+    const [top, bottom] = left[1] < right[1] ? [left, right] : [right, left];
+    // The two triangles of the join have opposite winding. A clip at
+    // the far edge can exchange which one contains the finite side.
+    if (!dy) {
+      if (end !== (bottom[1] < height)) return;
+    } else if (dx ? end : (end ? dy < 0 : dy > 0) && b[0] < width) return;
+    const start = Math.max(0, Math.ceil(top[1] - 0.5)) + 0.5;
+    const stop = Math.min(height, bottom[1]);
+    if (start >= stop) return;
+    const slope = f32(f32(bottom[0] - top[0]) / f32(bottom[1] - top[1]));
+    const initial = f32(multiplyAdd(slope, f32(start - bottom[1]), bottom[0]) + 0.5);
+    emit(group, start, stop, 0, initial, 0, slope);
+  }
   type Position = readonly [number, number];
   const points: Position[] = line.points.map(
     (p) => [f32(p.x * scale + x), f32(p.y * scale + y)] as const,
@@ -214,7 +240,10 @@ function legacyMesh(line: Line, camera: PencilCamera, emit: Scan) {
       const dx = f32(b[0] - a[0]),
         dy = f32(b[1] - a[1]);
       const d = f32(Math.sqrt(multiplyAdd(dx, dx, f32(dy * dy))));
-      if (!d) continue;
+      if (!d) {
+        if (!round && last) collapsedJoin(last, dx, dy, true);
+        continue;
+      }
       const nx = f32(dy / d),
         ny = f32(-dx / d);
       const section = (p: Position): Section => [
@@ -223,6 +252,8 @@ function legacyMesh(line: Line, camera: PencilCamera, emit: Scan) {
       ];
       const from = section(a),
         to = section(b);
+      if (!round && j > i - edges && !last)
+        collapsedJoin(from, f32(a[0] - points[j - 1]![0]), f32(a[1] - points[j - 1]![1]), false);
       if (last) quad(last, from, true);
       else first = from;
       quad(from, to);

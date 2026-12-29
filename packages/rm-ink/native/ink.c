@@ -89,10 +89,22 @@ API void prepare_paper(void) {
         for (int x = 0; x < 256; x++)
             paper[y * 256 + x] = paper_noise(lattice(x, y), lattice(3 * x, 3 * y), lattice(7 * x, 7 * y));
 }
+// At a narrow tile-edge span the interpolated noise coordinates can
+// exceed int32. Match ARM signed saturation before the byte wrap.
+static inline int32_t signed_truncation(float n) {
+    if (n >= 0x1p31f) return INT32_MAX;
+    if (n <= -0x1p31f) return INT32_MIN;
+    return n == n ? (int32_t)n : 0;
+}
+// The fast acceptance bounds assume that both weights are in [0, 255].
+static inline int bounded_noise(float x, float y) {
+    return ABS(x) < 0x1p24f && ABS(y) < 0x1p24f;
+}
 static inline unsigned noise(float x, float y) {
-    int i = (int)x - (x < 0), j = (int)y - (y < 0);
-    unsigned wx = (unsigned)((float)((double)x - i) * 255.0f),
-             wy = (unsigned)((float)((double)y - j) * 255.0f);
+    unsigned i = (unsigned)signed_truncation(x) - (x < 0);
+    unsigned j = (unsigned)signed_truncation(y) - (y < 0);
+    unsigned wx = (unsigned)signed_truncation((x - (float)(int32_t)i) * 255.0f),
+             wy = (unsigned)signed_truncation((y - (float)(int32_t)j) * 255.0f);
     unsigned a = perm[j & 255], b = perm[(j + 1) & 255];
     unsigned upper = perm[a + (i & 255)] * (255 - wx) + perm[a + ((i + 1) & 255)] * wx;
     unsigned lower = perm[b + (i & 255)] * (255 - wx) + perm[b + ((i + 1) & 255)] * wx;
@@ -133,7 +145,8 @@ static inline __attribute__((always_inline)) void pixel(View *view, int x, int y
                             : paper[((int)paperY & 255) * 256 + ((int)paperX & 255)];
         if (base > threshold)
             return;
-        if (base + 31 <= threshold || base + (noise(v.u, v.v) >> 3) <= threshold) {
+        if ((base + 31 <= threshold && bounded_noise(v.u, v.v)) ||
+            base + (noise(v.u, v.v) >> 3) <= threshold) {
             *p = encoded;
             if (alpha)
                 *alpha = view->opacity;
@@ -145,9 +158,12 @@ static inline __attribute__((always_inline)) void pixel(View *view, int x, int y
         float t = (ratio - 0.5f) * 2;
         float coverage = ratio < 0.5f ? v.t : ratio > 1 ? 0 : v.t * (1 - t * t * (3 - 2 * t));
         int base = perm[perm[y & 255] + (x & 255)];
-        if ((base >> 2) > coverage)
+        int bounded = bounded_noise(v.u, v.v);
+        if (bounded && (base >> 2) > coverage)
             return;
-        if (((base + 3 * 255) >> 2) <= coverage || !(((base + 3 * noise(v.u, v.v)) >> 2) > coverage)) {
+        // The high word is signed until the paper value has been added.
+        if ((bounded && ((base + 3 * 255) >> 2) <= coverage) ||
+            !(((unsigned)(base + 3 * (int16_t)noise(v.u, v.v)) >> 2) > coverage)) {
             *p = encoded;
             if (alpha)
                 *alpha = view->opacity;
@@ -490,7 +506,7 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
     }
     Sample first = {0}, prev = {0};
     Section firstEdge = {0}, prevEdge = {0};
-    int active = 0;
+    int active = 0, gap = 0, missingStart = 0;
     float length = (float)length0 * (float)v->scale;
     for (int i = 0; i < count; i++) {
         const Point *p = points + i;
@@ -544,15 +560,27 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
             continue;
         }
         float dx = s.x - prev.x, dy = s.y - prev.y, dist = __builtin_sqrtf(madd(dx, dx, dy * dy));
-        if (!dist)
+        if (!dist) {
+            // A nonzero step can have zero squared length in float32.
+            // Update the nib but never construct an infinite normal.
+            if (dx || dy) {
+                if (!active) missingStart = 1;
+                gap = 1;
+                active = 1;
+                prev = s;
+            }
             continue;
+        }
         length += dist;
         s.len = length;
         float nx = -dy / dist, ny = dx / dist;
         Section from = section(v, prev, nx, ny), to = section(v, s, nx, ny);
 #ifdef WEFT_ROW_COMMANDS
         if (active) {
-            if(v->brush==HIGHLIGHT)quad(v,prevEdge,from,1);else if(!endsOnly)join(v, prev, prevEdge, from);
+            if (!gap) {
+                if (v->brush == HIGHLIGHT) quad(v, prevEdge, from, 1);
+                else if (!endsOnly) join(v, prev, prevEdge, from);
+            }
         }
         else {
             firstEdge = from;
@@ -563,9 +591,9 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
         double pageDx=p->x-points[i-1].x, pageDy=p->y-points[i-1].y;
         if(!endsOnly || (v->brush==MARKER && dw*dw>pageDx*pageDx+pageDy*pageDy))quad(v, from, to, 0);
 #else
-        if (active)
-            join(v, prev, prevEdge, from);
-        else {
+        if (active) {
+            if (!gap) join(v, prev, prevEdge, from);
+        } else {
             firstEdge = from;
             if (v->brush == PENCIL)
                 cap(v, prev, from, 1);
@@ -575,12 +603,13 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
         if (!active && solid(v->brush))
             cap(v, prev, from, 1);
         prev = s;
+        gap = 0;
         prevEdge = to;
         active = 1;
     }
 #ifdef WEFT_ROW_COMMANDS
     if (active && v->brush == HIGHLIGHT) {
-        if (first.x == prev.x && first.y == prev.y) {
+        if (!gap && !missingStart && first.x == prev.x && first.y == prev.y) {
             // The closing join uses the opening edge's positions and the final radius.
             firstEdge.l.u = firstEdge.r.u = prev.r;
             firstEdge.l.v = prev.r;
@@ -594,7 +623,8 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
     if (active) {
 #endif
         int closed = first.x == prev.x && first.y == prev.y;
-        if (grain(v->brush) && !closed) cap(v, first, firstEdge, 1);
+        if (!missingStart && grain(v->brush) && !closed) cap(v, first, firstEdge, 1);
+        if (gap || (closed && missingStart)) return;
         if (closed) {
             if (v->brush == PENCIL || solid(v->brush) || grain(v->brush)) {
                 Vertex l = prevEdge.l, r = prevEdge.r;
