@@ -38,7 +38,7 @@ let lastRequest = 0, inFlight = 0
 const times: number[] = []
 const beforeGrant: string[] = []
 let granted = false
-let interleave: ((operation: string, early: boolean) => Promise<void>) | undefined
+let interleave: ((operation: string, early: boolean, request: Request) => Promise<void>) | undefined
 const results: { ms: number; operation: string; status: number; error?: string }[] = []
 const elapsed = () => Math.round(performance.now() - start)
 
@@ -70,7 +70,7 @@ const proxy = Bun.serve({
             inFlight++
             await Bun.sleep(55)
             if (visit) times.push(visit)
-            await interleave?.(operation, !!early)
+            await interleave?.(operation, !!early, request)
             if (operation === 'root/window' && windowRaces || operation === 'commit' && commitRaces) {
                 if (operation === 'commit') commitRaces--
                 else windowRaces--
@@ -79,6 +79,7 @@ const proxy = Bun.serve({
             }
         }
         const headers = new Headers(request.headers)
+        headers.delete('x-test-editor')
         headers.set('accept-encoding', 'identity')
         const response = visits && record && visit && times.length === 3
             ? Response.json({ error: 'Temporary outage' }, { status: 503 })
@@ -180,6 +181,7 @@ try {
     windowRaces = stalled ? 7 : concurrent
     commitRaces = visits || stalled ? 0 : 1
     const probes: number[] = []
+    const typed = Promise.withResolvers<void>()
     if (visits) {
         // Invalidate the exact child proof twice, including the queued retry.
         // The proxy then fails one request. A hidden tab has no foreground timer.
@@ -199,18 +201,35 @@ try {
         // The first pre-policy inventory consumes its deadline. The next
         // pass must yield to the outbox once, even if all three policy
         // attempts conflict. The following pass must show the new ink.
-        await page.evaluate(() => {
+        await page.evaluate(scope => {
+            // The grid also reads this inventory to render its cover. Classify
+            // at dispatch, before the click can cancel a queued grid request.
+            const inventory = location.origin + '/api/encrypted/v3/' + scope + '/inventory'
+            const send = window.fetch
+            window.fetch = (input, init) => {
+                if (String(input) === inventory && document.querySelector('.tl-canvas')) {
+                    const headers = new Headers(init?.headers)
+                    headers.set('x-test-editor', '1')
+                    init = { ...init, headers }
+                }
+                return send(input, init)
+            }
             const timeout = AbortSignal.timeout.bind(AbortSignal)
             AbortSignal.timeout = ms => {
-                if (ms !== 20_000) return timeout(ms)
+                if (ms !== 20_000 || !document.querySelector('.tl-canvas')) return timeout(ms)
                 AbortSignal.timeout = timeout
-                return timeout(1200)
+                const pass = new AbortController()
+                window.addEventListener('expire-probe', () => pass.abort(new DOMException('Expired', 'TimeoutError')), { once: true })
+                return AbortSignal.any([pass.signal, timeout(ms)])
             }
-        })
-        interleave = async (operation, early) => {
-            if (!early || operation !== 'child/inventory') return
+        }, library)
+        interleave = async (operation, early, request) => {
+            if (!early || operation !== 'child/inventory' || !request.headers.has('x-test-editor')) return
             probes.push(inserted)
-            if (probes.length === 1) await Bun.sleep(1600)
+            if (probes.length === 1) {
+                await typed.promise
+                await page.evaluate(() => window.dispatchEvent(new Event('expire-probe')))
+            }
         }
     }
     start = performance.now()
@@ -236,6 +255,7 @@ try {
         await page.mouse.click(box.x + box.width / 2, box.y + 260)
         await page.keyboard.type('Keep this pending')
         await canvas.click({ position: { x: 210, y: 340 } })
+        typed.resolve()
     }
     // The text can sort behind the stroke, which puts the stroke in an SVG
     // above the worker layer. Check pixels in the actual composited crop.
