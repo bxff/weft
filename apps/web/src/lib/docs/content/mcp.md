@@ -46,11 +46,11 @@ The [MCP reference](/docs/mcp-reference) lists each tool’s inputs. For the edi
 The examples use macOS or Linux and [Node.js](https://nodejs.org/) 22.2 or later. Install [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) and list the pens. This command works offline once you’ve installed Weft.
 
 ```sh
-npm install --global @bxff/weft@0.1.16
+npm install --global @bxff/weft@0.1.17
 weft tool get_brushes
 ```
 
-If you see a list starting with `fineliner`, the CLI is ready. You can also run `npx -y @bxff/weft@0.1.16 tool get_brushes` without a global install.
+If you see a list starting with `fineliner`, the CLI is ready. You can also run `npx -y @bxff/weft@0.1.17 tool get_brushes` without a global install.
 
 ## Choose a notebook
 
