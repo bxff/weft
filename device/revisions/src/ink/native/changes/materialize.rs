@@ -100,10 +100,37 @@ impl<'a> Page<'a> {
     }
 
     pub(in crate::ink::native) fn display_order(&self, table: &Table) -> Option<Vec<Key>> {
-        self.ordered_items(table, &[])
+        self.ordered_items(table, &Evidence::default())
     }
 
-    fn ordered_items(&self, table: &Table, generated: &[Id]) -> Option<Vec<Key>> {
+    // The per-parent list does not see raw SceneTextItem envelopes,
+    // cross-parent links or placement origins. Keep their targets out of
+    // the terminal append exception, including moves known only by receipt.
+    fn referenced_pens(&self, table: &Table, evidence: &Evidence) -> HashSet<Id> {
+        let mut targets = HashSet::new();
+        for &(source, winner) in &evidence.winners {
+            targets.extend([source, winner]);
+        }
+        for row in self.items.values() {
+            for key in [row.links.left, row.links.right] {
+                if key != END
+                    && (row.header[3] == 6
+                        || self
+                            .items
+                            .get(&key)
+                            .is_some_and(|other| other.parent != row.parent))
+                {
+                    targets.insert(resolved(key, table));
+                }
+            }
+            if let Some(key) = items::origin(row) {
+                targets.insert(resolved(key, table));
+            }
+        }
+        targets
+    }
+
+    fn ordered_items(&self, table: &Table, evidence: &Evidence) -> Option<Vec<Key>> {
         let mut groups = BTreeMap::<Key, Vec<&Item>>::new();
         let mut opaque = 0;
         for item in self.items.values() {
@@ -114,6 +141,7 @@ impl<'a> Page<'a> {
             }
             groups.entry(item.parent).or_default().push(item);
         }
+        let referenced = std::cell::OnceCell::new();
         let mut out = Vec::with_capacity(self.items.len());
         for (parent, group) in groups {
             require(self.declared_parent(parent))?;
@@ -123,13 +151,28 @@ impl<'a> Page<'a> {
                 .collect::<Vec<_>>();
             let ordered = order::native_scene_order(&sequence_items, |i| {
                 let row = group[i];
-                self.pen_slot(row)
-                    && row.links.deleted > 0
-                    && row.value == Value::Empty
-                    && !self.extensions.contains_key(&Record::Item(row.links.id))
-                    && generated
+                if !self.pen_slot(row)
+                    || self.extensions.contains_key(&Record::Item(row.links.id))
+                    || evidence
+                        .generated
                         .binary_search(&resolved(row.links.id, table))
-                        .is_err()
+                        .is_ok()
+                {
+                    return order::SceneRow::Other;
+                }
+                match row.value {
+                    Value::Empty if row.links.deleted > 0 => order::SceneRow::ErasedPen,
+                    Value::Line(_, _, None)
+                        if row.links.deleted == 0
+                            && !self.unbound.contains_key(&row.links.id)
+                            && !referenced
+                                .get_or_init(|| self.referenced_pens(table, evidence))
+                                .contains(&resolved(row.links.id, table)) =>
+                    {
+                        order::SceneRow::PlainPen
+                    }
+                    _ => order::SceneRow::Other,
+                }
             })
             .ok()?;
             for i in ordered {
@@ -273,7 +316,7 @@ impl<'a> Context<'a> {
         mut page: Page<'a>,
         table: &Table,
         usage: RangeUse,
-        generated: &[Id],
+        evidence: &Evidence,
     ) -> Option<Vec<u8>> {
         let (authors, migration) = self.prefix(table);
         let mut order = vec![Record::Raw(&authors)];
@@ -293,7 +336,7 @@ impl<'a> Context<'a> {
         if page.text.is_some() {
             order.push(Record::Text)
         }
-        let items = page.ordered_items(table, generated)?;
+        let items = page.ordered_items(table, evidence)?;
         let image = items
             .iter()
             .position(|id| page.items[id].header[3] == 15)
@@ -539,7 +582,7 @@ fn compose(
             t.future_marks().next().is_some()
                 && t.future_marks().all(|id| witnessed_marks.contains(&id))
         });
-    let bytes = context.emit(result, &table, usage, &evidence.generated)?;
+    let bytes = context.emit(result, &table, usage, &evidence)?;
     Some((
         Records { bytes, evidence },
         hidden,
