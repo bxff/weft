@@ -148,3 +148,19 @@ test('a sampled semicircle entering and leaving one face retains its outer arc o
         }
     }
 })
+
+test('clipping a tapered letter preserves interior widths and interpolates at both rotated cuts', () => {
+    const t = Mat.Translate(-25, 12).rotate(0.4)
+    const points = polylineToPoints([-5, 5, 15, 25].map(x => {
+        const p = t.applyToPoint({ x, y: 7 })
+        return { x: p.x / RM_SCALE, y: p.y / RM_SCALE }
+    }), { width: 1 })
+    for (const [i, p] of points.entries()) p.width = [2, 10, 4, 20][i]!
+    const ink = { points, color: 'green', pen: Pen.FINELINER_2, argb: 0xff112233 }
+    const pieces = clipGeoLabel([ink], t, 20, 15)
+    expect(pieces).toHaveLength(1)
+    expect(pieces[0]!.points.map(p => p.width)).toEqual([6, 10, 4, 12])
+    expect(pieces[0]!.pen).toBe(ink.pen)
+    expect(pieces[0]!.argb).toBe(ink.argb)
+    expect(points.map(p => p.width)).toEqual([2, 10, 4, 20])
+})

@@ -6,11 +6,12 @@
  * opentype.js; fonts are passed in (no fetching here).
  */
 
-import type { Font, Path } from 'opentype.js'
+import type { Font, Glyph, Path } from 'opentype.js'
 import type { Xy } from './points'
 import { polylineToPoints, type InkStroke } from './points'
 import { tldrawWidthToRmMarkerWidth, tldrawWidthToRmWidth, rmMarkerWidthToRadius, RM_SCALE } from './pen'
 import { insetGlyphFill } from './glyph-fill'
+import { glyphPaths, type Disc } from './glyph-path'
 import { mapToRmSpace, type ShapeTransform } from './transform'
 
 export interface TextLayout {
@@ -221,6 +222,8 @@ export function fillContours(contours: Xy[][], pitch: number): Xy[][] {
 export interface TextBox {
     /** Select width encoding and contour inset together. Legacy callers use Marker. */
     nib?: 'marker' | 'fineliner'
+    /** Reproduce earlier accepted Fineliner strokes during ownership checks. */
+    legacyScanlines?: boolean
     /** Wrap width in the SAME units as fontSize (shape-local px, scale folded
      *  in). Omit / non-finite for autoSize text: only explicit '\n' break. */
     width?: number
@@ -347,6 +350,23 @@ function decorationLines(font: Font, size: number, marks: NonNullable<MeasuredSp
     return lines
 }
 
+// Cache only font-local geometry, never placement, source ranges, or paint.
+// A failed constraint also has a stable result for this bundled glyph.
+const outlines = new WeakMap<Font, Map<Glyph, Disc[][] | undefined>>()
+
+function compactPaths(font: Font, glyph: Glyph) {
+    let cache = outlines.get(font)
+    if (!cache) {
+        cache = new Map()
+        outlines.set(font, cache)
+    }
+    if (!cache.has(glyph)) {
+        if (cache.size >= 256) cache.delete(cache.keys().next().value!)
+        cache.set(glyph, glyphPaths(extractContours(glyph.getPath(0, 0, 1000))))
+    }
+    return cache.get(glyph)
+}
+
 export function textToGlyphParts(
     font: Font,
     layout: TextLayout,
@@ -393,18 +413,29 @@ export function textToGlyphParts(
         } else if (!composed || !grouped.has(start)) try {
             if (composed) ch = composed
             const glyph = face.charToGlyph(outlineCharacter(ch))
-            const path = glyph.getPath(x, baseline, size)
-            const strokeWidth = Math.max(0.3, size * 0.04)
-            const width = wireWidth(strokeWidth)
-            const widths = [...new Set([width, Math.max(1, Math.floor(width / 2)), 1])]
-            const radii = widths.map(radius)
-            const contours = extractContours(path).filter((c) => c.length >= 4)
-            for (const { paths, widthIndex } of insetGlyphFill(contours, radii)) {
+            const paths = box.nib === 'fineliner' && !box.legacyScanlines ? compactPaths(face, glyph) : undefined
+            if (paths) {
+                const unit = size / 1000
                 for (const path of paths) {
-                    strokes.push({
-                        points: polylineToPoints(mapToRmSpace(path, shape), { width: widths[widthIndex]! }),
-                        color,
-                    })
+                    const placed = path.map(p => ({ x: x + p.x * unit, y: baseline + p.y * unit }))
+                    const points = polylineToPoints(mapToRmSpace(placed, shape), { width: 1 })
+                    for (const [i, p] of path.entries()) points[i]!.width = wireWidth(2 * p.r * unit)
+                    strokes.push({ points, color })
+                }
+            } else {
+                const path = glyph.getPath(x, baseline, size)
+                const strokeWidth = Math.max(0.3, size * 0.04)
+                const width = wireWidth(strokeWidth)
+                const widths = [...new Set([width, Math.max(1, Math.floor(width / 2)), 1])]
+                const radii = widths.map(radius)
+                const contours = extractContours(path).filter((c) => c.length >= 4)
+                for (const { paths, widthIndex } of insetGlyphFill(contours, radii)) {
+                    for (const path of paths) {
+                        strokes.push({
+                            points: polylineToPoints(mapToRmSpace(path, shape), { width: widths[widthIndex]! }),
+                            color,
+                        })
+                    }
                 }
             }
         } catch {

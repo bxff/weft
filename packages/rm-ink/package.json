@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@weft/rm-format": "workspace:*",
+    "delaunator": "5.1.0",
     "opentype.js": "^2.0.0"
   },
   "peerDependencies": {

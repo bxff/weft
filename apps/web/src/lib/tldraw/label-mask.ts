@@ -32,7 +32,7 @@ function cutConvex(strokes: InkStroke[], polygon: Xy[], keep: 'inside' | 'outsid
             continue
         }
         if (keep === 'outside' && points.length === 1 && edges.some(edge => side(edge, points[0]!) < 0)) pieces.push(stroke)
-        let line: Xy[] = []
+        let line: (Xy & { width?: number })[] = []
         let cutStart = false
         const finish = (cutEnd = false) => {
             if (trimEnd && line.length > 1) {
@@ -50,13 +50,20 @@ function cutConvex(strokes: InkStroke[], polygon: Xy[], keep: 'inside' | 'outsid
             // Unlike a genuine dot this remnant has no round cap of its own.
             const first = line[0]
             if (first && line.some(p => !samePoint(p, first))) {
-                pieces.push({ ...stroke, points: polylineToPoints(line, { width: points[0]!.width }) })
+                const clipped = polylineToPoints(line, { width: points[0]!.width })
+                // A glyph can widen along a single native path. Preserve the
+                // original widths, including interpolation at the crop edge.
+                if (keep === 'inside') for (const [i, p] of line.entries()) clipped[i]!.width = p.width!
+                pieces.push({ ...stroke, points: clipped })
             }
             line = []
         }
         for (let i = 1; i < points.length; i++) {
             const p = points[i - 1]!, q = points[i]!
-            const at = (t: number) => ({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t })
+            const at = (t: number) => ({
+                x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t,
+                width: Math.round(p.width + (q.width - p.width) * t),
+            })
             let start = 0, end = 1
             for (const edge of edges) {
                 const a = side(edge, p), b = side(edge, q)

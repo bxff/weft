@@ -18,7 +18,7 @@ import { arrowRuns, geometryRuns, splitDashRun, type PathRun } from './vector-pa
 
 export const STROKE_SIZES: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
 export const RETRY_TEXT_PROJECTION = Symbol('retry-text-projection')
-export const legacyProjections = [true, 'v10', 'v11', 'v12', 'v13', 'v15'] as const
+export const legacyProjections = ['scanlines', true, 'v10', 'v11', 'v12', 'v13', 'v15'] as const
 type LegacyProjection = false | typeof legacyProjections[number]
 
 /** Both web edits and headless writes use the same native strokes, part
@@ -382,7 +382,12 @@ export function projectionRevision(type: TLShape['type'], t: Mat, saved: object,
     const details = mayHaveDetails(type, saved)
     // v10 can have adjusted label cuts with the old details. v11 has
     // filtered details and the original cuts. Preserve both on verification.
+    // Earlier labels used scan rows, including on the latest arrowheads
+    // and checks. Verify their full body revision independently of the text.
+    const compact = !legacyProjection && labeled
+    if (legacyProjection === 'scanlines') legacyProjection = false
     const version = () => {
+        if (compact) return 20
         if (!legacyProjection && smallPatternHead(type, saved)) return 19
         if (!legacyProjection && type === 'draw' && 'dash' in saved &&
             (saved.dash === 'draw' || saved.dash === 'dotted')) return 18
