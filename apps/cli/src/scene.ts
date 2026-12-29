@@ -145,7 +145,7 @@ export function scene(page: Page) {
         if (group.anchorId) { if (layer.visible) skip(group); continue }
         // Portable layer references belong to editing. A saved eraser can
         // start a separate paint group below that layer, even in a crop.
-        const marks: { itemId: CrdtId; line: Line; nested: boolean; snapshot?: Pick<NativeStroke, 'layer' | 'layerBounds'> }[] = []
+        const marks: { itemId: CrdtId; line: Line; nested: boolean; snapshot: Pick<NativeStroke, 'layer' | 'layerBounds'> | undefined }[] = []
         if (layer.visible) {
             walkPagePaint(group, (parent, itemId, line, snapshot) => {
                 if (line.kind !== 'line') { skip(line); return }
@@ -158,7 +158,7 @@ export function scene(page: Page) {
             })
         } else {
             for (const [itemId, line] of group.children.entries())
-                if (line.kind === 'line') marks.push({ itemId, line, nested: false })
+                if (line.kind === 'line') marks.push({ itemId, line, nested: false, snapshot: undefined })
         }
         for (const { itemId, line, nested, snapshot } of marks) {
             const ref = refs.toRef(itemId)
@@ -255,7 +255,7 @@ export function describeStroke({ id, layer, editable, visible, line, argb, shape
 export function render(page: Page, crop?: typeof viewport.Type) {
     const view = scene(page)
     const ink = view.strokes.filter(s => s.visible && s.supported)
-        .map(({ line, argb, snapshot }) => ({ line, argb, ...snapshot }))
+        .map(({ line, argb, snapshot }) => ({ line, ...(argb !== undefined && { argb }), ...snapshot }))
     const selected = crop ?? view.geometry.defaultViewport
     const { width, height, scale, x, y } = selected
     // Shader spans address pixels on the tile grid, even for fractional pans.

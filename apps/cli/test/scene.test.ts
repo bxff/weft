@@ -97,7 +97,10 @@ test('a native list marker can be the only visible content in a text column', ()
     ] as const) {
         const page = RmDocument.empty(authorUuid)
         createRootText(page)
-        setParagraphStyle(page, END_MARKER, style, { authorUuid, indent, extra: encodeStyleExtra({ size }) })
+        const extra = size === undefined ? undefined : encodeStyleExtra({ size })
+        setParagraphStyle(page, END_MARKER, style, {
+            authorUuid, ...(indent !== undefined && { indent }), ...(extra && { extra }),
+        })
         const doc = parseTextPage(page.serialize(), true)
         const result = render({ doc, overlay: { shapes: [] }, source: undefined, template: 'Blank' },
             { x: -468, y: 234, width: 128, height: 90, scale: 1 })
