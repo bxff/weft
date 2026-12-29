@@ -154,6 +154,8 @@ struct Openings<T> {
     stock_batch: Option<StockBatch>,
     active: Option<Activity>,
     seen: Option<std::time::Instant>,
+    listing: Option<(String, BTreeSet<String>)>,
+    protected: Option<String>,
     requested: BTreeSet<String>,
     waiting: std::collections::VecDeque<String>,
     jobs: BTreeMap<String, Option<Opening<T>>>,
@@ -204,10 +206,52 @@ impl<T: Send + 'static> Openings<T> {
             stock_batch: None,
             active: None,
             seen: None,
+            listing: None,
+            protected: None,
             requested: BTreeSet::new(),
             waiting: Default::default(),
             jobs: BTreeMap::new(),
         }
+    }
+
+    // A browser-created book has no local pen event. Give one new
+    // registration a turn ahead of a cold backlog, then let the oldest
+    // waiter start before another arrival can pass it. The initial listing,
+    // renames, key updates and retries never earn this promotion.
+    fn listed(&mut self, head: &str, entries: &[Entry]) {
+        if self.listing.as_ref().is_some_and(|(old, _)| old == head) {
+            return;
+        }
+        let ids = entries
+            .iter()
+            .filter(|e| e.book.is_some())
+            .map(|e| e.document.clone())
+            .collect();
+        let Some((_, previous)) = self.listing.replace((head.to_owned(), ids)) else {
+            return;
+        };
+        let Some(first) = self.waiting.front() else {
+            return;
+        };
+        if self
+            .protected
+            .as_ref()
+            .is_some_and(|doc| self.waiting.contains(doc))
+        {
+            return;
+        }
+        let Some(entry) = entries.iter().find(|e| {
+            e.book.is_some()
+                && !previous.contains(&e.document)
+                && !self.jobs.contains_key(&e.document)
+        }) else {
+            return;
+        };
+        // Reserve a queue position only. follow still checks eligibility,
+        // begin promotes the active editor first, and finish drops unclaimed slots.
+        self.protected = Some(first.clone());
+        self.waiting.push_front(entry.document.clone());
+        self.jobs.insert(entry.document.clone(), None);
     }
 
     fn begin(&mut self, active: Option<Activity>) {
@@ -1101,6 +1145,7 @@ impl Directory {
             self.staging.ready.remove(&entry.document);
         }
         let view = weft_revisions::directory::visibility(&entries).map_err(io::Error::other)?;
+        self.opening.listed(&head, &entries);
         // A book registered in another directory can rotate independently.
         // Stop its old writer before exposing the new head. Enrollment will
         // verify the rotation and resume offline saves from the same journal.
@@ -2690,6 +2735,59 @@ async fn cold_open_does_not_block_other_books_or_admit_stale_results() -> io::Re
         .await?;
     assert_eq!(value, 2);
     assert!(reads.jobs.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn newly_listed_book_gets_the_next_cold_read_without_starving_the_queue() -> io::Result<()> {
+    let entry = |id: &str| Entry {
+        document: id.into(),
+        metadata: String::new(),
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        indexed: None,
+        book: Some(Book {
+            library: id.into(),
+            key: "b".repeat(64),
+            revision: "c".repeat(64),
+            kind: "notebook".into(),
+        }),
+    };
+    let mut reads = Openings::<u8>::new();
+    let busy = reads.slots.clone().try_acquire_owned().unwrap();
+    let other = reads.slots.clone().try_acquire_owned().unwrap();
+    let mut entries = vec![entry("a"), entry("b"), entry("c")];
+    reads.listed("startup", &entries);
+    for e in &entries {
+        assert!(reads
+            .request(&e.document, Some((e.book.as_ref().unwrap(), true)), || 0)
+            .is_err());
+    }
+    assert_eq!(reads.waiting, ["a", "b", "c"]);
+    entries.push(entry("new"));
+    reads.listed("added", &entries);
+    reads.begin(None);
+    let new = entries.last().unwrap().book.clone().unwrap();
+    assert!(reads.request("new", Some((&new, true)), || 1).is_err());
+    drop(other);
+    let Replay::Running(task) = reads.request("new", Some((&new, true)), || 2)? else {
+        panic!("expected a new read")
+    };
+    assert_eq!(task.await?.1, 2);
+    // A second directory update and a retry cannot jump the same older book.
+    reads.jobs.remove("new");
+    entries.push(entry("another"));
+    reads.listed("again", &entries);
+    assert!(reads
+        .request(
+            "another",
+            Some((entries.last().unwrap().book.as_ref().unwrap(), true)),
+            || 3
+        )
+        .is_err());
+    assert!(reads.request("new", Some((&new, true)), || 4).is_err());
+    assert_eq!(reads.waiting, ["a", "b", "c", "another", "new"]);
+    drop(busy);
     Ok(())
 }
 
