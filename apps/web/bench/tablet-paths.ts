@@ -10,7 +10,7 @@ export function tool(bin: string, args: string[], input?: Buffer) {
 }
 
 // Letter highlights are opaque. The paint atlas uses translucent markers.
-export type Capture = 'original' | 'paint' | 'compact' | 'edges'
+export type Capture = 'original' | 'paint' | 'compact' | 'edges' | 'words'
 
 // This only parses the captured PDFium output, after the hashes above
 // match. Resolve states in each page's resources and follow the page tree
@@ -48,7 +48,7 @@ export function paintStreams(pdf: string, capture: Capture) {
         assert(lines[3]!.startsWith('/FXE1 gs '))
         lines[3] = lines[3]!.slice(9)
         if (lines.some(line => line.includes('/FXE2 gs'))) {
-            assert.notEqual(capture, 'edges')
+            assert(capture !== 'edges' && capture !== 'words')
             if (capture === 'compact') assert.equal(ref(resources, 'FXE2'), '<<\n  /BM /Darken\n>>')
             else assert.match(ref(resources, 'FXE2'), /\/BM \/Darken\s+\/CA \.88235295\s/)
         }

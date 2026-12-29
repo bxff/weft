@@ -1,0 +1,124 @@
+{
+  "crops": {
+    "words-firefox": {
+      "sha256": "48223e18f20a9208d9b289f0e3ad4b69b8dbd6e440448db4ca2291b579d878b2",
+      "width": 655,
+      "height": 533,
+      "x": 327,
+      "y": -97.5,
+      "scale": 0.7964601769911505
+    },
+    "words-chromium": {
+      "sha256": "addbf3020bd2e1b38f8f02f0583512b3be4054bbc7921e86a451d4a005d05900",
+      "width": 655,
+      "height": 533,
+      "x": 327,
+      "y": -97.5,
+      "scale": 0.7964601769911505
+    },
+    "words-webkit": {
+      "sha256": "b6ca50fee17d3b9d3344a55347cdb2ad1b3cee0e3080d01f66dd0542bf23f283",
+      "width": 655,
+      "height": 533,
+      "x": 327,
+      "y": -97.5,
+      "scale": 0.7964601769911505
+    }
+  },
+  "book": {
+    "name": "words",
+    "archive": "1b6e6930b82f0d8a5410a83d6aa2f30685c94b681249d80559916365163e930e",
+    "pdf": "07a564db2391d534ea781fac334f48a2cc963521e5f7227efe1f3a33c7fff3fe",
+    "devicePageSha256": [
+      "7b54987d871cd07c7988e89254cb588d3597ae9782348bc4cbde425364bc58b0",
+      "94b89ccfebb5c93e81ff467024d0976948cbfe82f9eec5cfadd47edb57777451",
+      "247655fa6f43ade45864ad2c1fc635b484730451a8587d2c6fd550f44d697a2a",
+      "a0af550c1e9f4adcd5f0cc6642e304fa1d709baf8af53b800a752f46a3f33444",
+      "43a05e1e817a82d018ac1a134abc7b19a8514156f7a803622406867bf95b563d",
+      "e4f2d692276740434b0d8f0c1845f4f8238cc874422f5d8f1f25c62d83f1e43b",
+      "85c0d258bfd81e2e98c15b591743a10b443a078909a5283a561ee720edc8b9d1",
+      "929b20e7c05f390485ecfcbb59b3a8af2e0e826cbe3d2aaaeeaef2d5e1a174bb",
+      "9bbc7f130bad8c195bf3cdc906ba254f9283bedc46cfbbd54d3407d93f81b5d1"
+    ],
+    "pages": [
+      {
+        "name": "firefox",
+        "lines": 78,
+        "records": 78,
+        "points": 7342,
+        "bytes": 108455,
+        "sha256": "7b54987d871cd07c7988e89254cb588d3597ae9782348bc4cbde425364bc58b0",
+        "sdk": "words-firefox"
+      },
+      {
+        "name": "firefoxBefore",
+        "lines": 208,
+        "records": 208,
+        "points": 8306,
+        "bytes": 131202,
+        "sha256": "94b89ccfebb5c93e81ff467024d0976948cbfe82f9eec5cfadd47edb57777451",
+        "sdk": "words-firefox"
+      },
+      {
+        "name": "firefoxMoved",
+        "lines": 78,
+        "records": 102,
+        "points": 7399,
+        "bytes": 109877,
+        "sha256": "247655fa6f43ade45864ad2c1fc635b484730451a8587d2c6fd550f44d697a2a"
+      },
+      {
+        "name": "chromium",
+        "lines": 81,
+        "records": 81,
+        "points": 7430,
+        "bytes": 109894,
+        "sha256": "a0af550c1e9f4adcd5f0cc6642e304fa1d709baf8af53b800a752f46a3f33444",
+        "sdk": "words-chromium"
+      },
+      {
+        "name": "chromiumBefore",
+        "lines": 204,
+        "records": 204,
+        "points": 8475,
+        "bytes": 133280,
+        "sha256": "43a05e1e817a82d018ac1a134abc7b19a8514156f7a803622406867bf95b563d",
+        "sdk": "words-chromium"
+      },
+      {
+        "name": "chromiumMoved",
+        "lines": 81,
+        "records": 105,
+        "points": 7488,
+        "bytes": 111330,
+        "sha256": "e4f2d692276740434b0d8f0c1845f4f8238cc874422f5d8f1f25c62d83f1e43b"
+      },
+      {
+        "name": "webkit",
+        "lines": 92,
+        "records": 92,
+        "points": 7468,
+        "bytes": 111185,
+        "sha256": "85c0d258bfd81e2e98c15b591743a10b443a078909a5283a561ee720edc8b9d1",
+        "sdk": "words-webkit"
+      },
+      {
+        "name": "webkitBefore",
+        "lines": 193,
+        "records": 193,
+        "points": 8621,
+        "bytes": 134532,
+        "sha256": "929b20e7c05f390485ecfcbb59b3a8af2e0e826cbe3d2aaaeeaef2d5e1a174bb",
+        "sdk": "words-webkit"
+      },
+      {
+        "name": "webkitMoved",
+        "lines": 91,
+        "records": 117,
+        "points": 7524,
+        "bytes": 112582,
+        "sha256": "9bbc7f130bad8c195bf3cdc906ba254f9283bedc46cfbbd54d3407d93f81b5d1"
+      }
+    ]
+  }
+}
