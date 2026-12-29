@@ -1122,9 +1122,13 @@ fn capture(
             let repeated =
                 |p: &Page| p.order.iter().filter(|r| matches!(r, Record::Text)).count() > 1;
             let linked = if signed && !repeated(&old) && !repeated(&page) {
-                page.text
-                    .as_ref()
-                    .and_then(|text| text.signed_difference(old.text.as_ref(), &table))
+                page.text.as_ref().and_then(|text| {
+                    text.signed_difference(
+                        old.text.as_ref(),
+                        &table,
+                        !page.extensions.contains_key(&Record::Text),
+                    )
+                })
             } else {
                 None
             };

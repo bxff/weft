@@ -598,6 +598,107 @@ test('a peer first seen in the signed edit stays after a split newline', () => {
     }
 })
 
+test('a concurrent paragraph break keeps the peer’s ink on the same line after a checkpoint', () => {
+    const visible = (doc: RmDocument) => linearizeRootText(doc.rootTextBlock!.text)
+        .map(p => p.spans.map(s => s.text).join(''))
+    for (const prefix of ['AB', 'a😀', 'a\u0301', 'A\uFEFF']) {
+        const initial = RmDocument.empty(relay)
+        createRootText(initial)
+        insertText(initial, null, prefix, { authorUuid: relay })
+        const last = rootTextCharPositions(initial.rootTextBlock!.text).at(-1)!.id
+        const { base, local, head } = branches(initial)
+        insertText(local, last, '\n', { authorUuid: relay })
+        // The peer's pen advances its clock before it types at the same gap.
+        head.appendLine(line(20), { authorUuid: tablet })
+        const x = insertText(head, last, 'X', { authorUuid: tablet })
+        const expected = [prefix, 'X']
+        expect(visible(merge(base, local, head))).toEqual(expected)
+        expect(visible(merge(base, head, local))).toEqual(expected)
+        const group = addInkGroup(head, owner)
+        const stamp = (i: number) => crdtId(group.nodeId.part1, group.nodeId.part2 + i)
+        group.anchorId = lww(stamp(2), x)
+        group.anchorType = lww(stamp(3), 2)
+        group.anchorThreshold = lww(stamp(4), 0)
+        group.anchorOriginX = lww(stamp(5), 0)
+        head.appendLine(line(10), { authorUuid: owner, parentId: group.nodeId })
+        for (const overlay of [undefined, new TextEncoder().encode('{"shapes":[]}')]) {
+            const { page, checkpoint } = replay(base, [local, head], overlay, true)
+            const reopened = RmDocument.parse(checkpoint!)
+            const { base: next, local: pen } = branches(reopened)
+            pen.appendLine(line(50), { authorUuid: relay })
+            for (const doc of [page!, reopened, replay(next, [pen], overlay, true).page!]) {
+                expect(visible(doc)).toEqual(expected)
+                const node = doc.blocks.find(b => b.type === 'treeNode' && b.anchorId)
+                if (node?.type !== 'treeNode') throw Error('Missing text anchor')
+                expect(node.anchorId!.value).toEqual(rootTextCharPositions(doc.rootTextBlock!.text).at(-1)!.id)
+                expect(node.anchorId!.value.part2).toBe(x.part2)
+                expect(doc.authorTable().get(node.anchorId!.value.part1)).toBe(tablet)
+                expect(live(doc).find(p => p.line!.points[0]!.x === 10)!.parentId).toEqual(node.nodeId)
+            }
+        }
+    }
+})
+
+test('a one-letter append and the next pen do not resend a long native literal', () => {
+    function sizes(length: number) {
+        using vault = new Vault(uuidToBytesLE(owner), Vault.generate_key())
+        using log = new ClientLog(vault)
+        using blobs = new Blobs()
+        const prepare = (prior: Uint8Array | undefined, input: Uint8Array) => {
+            const edit = new EditSet()
+            edit.put(inkKey, prior, input)
+            const seed = Buffer.from(Vault.generate_key()).toString('hex')
+            const writer = { seed, seq: 1, previous: [0, 0], now: 1, generation: 0, kind: 'edit' }
+            const signed = log.prepare(JSON.stringify(writer), edit, '')
+            const save = signed.save()
+            let bytes = save.length
+            using parts = signed.blobs()
+            for (const id of parts.ids()) {
+                const data = parts.take(id)
+                bytes += data.length
+                blobs.add(id, data)
+            }
+            return { save, bytes }
+        }
+        const receive = (packet: ReturnType<typeof prepare>) => {
+            expect(log.receive(packet.save, blobs)).toBeTrue()
+            expect(log.pending()).toEqual([])
+        }
+        const doc = RmDocument.empty(relay)
+        createRootText(doc)
+        const zero = crdtId(0, 0)
+        let seed = 5, value = ''
+        for (let i = 0; i < length; i++) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+            value += String.fromCharCode(65 + (seed >>> 27))
+        }
+        const rows = doc.rootTextBlock!.textItems
+        rows.push({ itemId: crdtId(1, 100), leftId: zero, rightId: zero, value, deletedLength: 0 })
+        const base = doc.serialize()
+        receive(prepare(undefined, base))
+        const leftId = crdtId(1, 99 + length)
+        rows.push({ itemId: crdtId(1, 100 + length), leftId, rightId: zero, value: 'B', deletedLength: 0 })
+        const peer = RmDocument.parse(base)
+        const x = crdtId(peer.resolveAuthor(tablet), 102 + length)
+        peer.rootTextBlock!.textItems.push({ itemId: x, leftId, rightId: zero, value: 'X', deletedLength: 0 })
+        const append = prepare(base, doc.serialize()), remote = prepare(base, peer.serialize())
+        receive(append)
+        receive(remote)
+        const before = log.read('', inkKey, blobs)!
+        const next = RmDocument.parse(before)
+        next.appendLine(line(20), { authorUuid: owner })
+        const pen = prepare(before, next.serialize())
+        receive(pen)
+        const saved = RmDocument.parse(log.read('', inkKey, blobs)!)
+        expect(saved.rootTextBlock!.textItems.map(r => r.value).join('')).toBe(value + 'BX')
+        return { append: append.bytes, pen: pen.bytes }
+    }
+    // Allow for variable-length clocks in the signed frames.
+    const short = sizes(64), long = sizes(32768)
+    expect(long.append).toBeLessThan(short.append + 128)
+    expect(long.pen).toBeLessThan(short.pen + 128)
+})
+
 test('concurrent root text additions retain the original clocks and implicit character history', () => {
     const initial = RmDocument.empty(owner)
     createRootText(initial)

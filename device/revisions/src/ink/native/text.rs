@@ -930,7 +930,7 @@ impl<'a> Text<'a> {
     // The tablet joins successive live literals before resolving peer
     // origins. Send the reciprocal links as sparse evidence, keeping the
     // original observation and every character ID intact.
-    fn continuations(&self, table: &Table) -> Option<BTreeMap<Key, Links>> {
+    fn continuations(&self, table: &Table, unchanged: bool) -> Option<BTreeMap<Key, Links>> {
         let rows = &self.runs.0;
         if rows.len() < 3 || self.runs.stored(table) {
             return None;
@@ -961,13 +961,13 @@ impl<'a> Text<'a> {
         }
         // Do not resend unaffected text on each pen edit. Retain evidence
         // only if an interior origin would actually move an existing row.
-        let order = |join: bool| {
+        let order = |selected: Option<&BTreeMap<Key, Links>>| {
             let items = rows
                 .values()
                 .map(|run| {
                     let mut l = run.links;
                     let end = (l.id.0, run.end());
-                    if join && links.contains_key(&end) {
+                    if selected.is_some_and(|s| s.contains_key(&end)) {
                         l.right = end;
                     }
                     changes::sequence_item(l, run.len, table)
@@ -975,8 +975,67 @@ impl<'a> Text<'a> {
                 .collect::<Vec<_>>();
             crate::order::native_text_runs(&items, &[]).ok()
         };
-        if links.is_empty() || order(false)? == order(true)? {
+        if links.is_empty() {
             return None;
+        }
+        let joined = order(Some(&links))?;
+        if joined == order(None)? {
+            return None;
+        }
+        // A pen on an already merged page can otherwise echo the entire
+        // prefix again. Try only the boundaries named by another row,
+        // and accept them only if every projected piece stays in order.
+        if unchanged && links.len() > 1 {
+            let mut shared = BTreeMap::new();
+            for run in rows.values() {
+                let left = run.links.left;
+                let end = (left.0, left.1 + 1);
+                if end != run.links.id {
+                    if let Some(&l) = links.get(&end) {
+                        shared.insert(end, l);
+                    }
+                }
+            }
+            if !shared.is_empty()
+                && shared.len() < links.len()
+                && order(Some(&shared)).as_ref() == Some(&joined)
+            {
+                return Some(shared);
+            }
+        }
+        Some(links)
+    }
+
+    // The next writer can be offline and name the tail before seeing this
+    // append. Preserve that last boundary even when neither local view
+    // currently disagrees. Only accept a plain chronological extension.
+    fn append_links(&self, prior: &Self, table: &Table) -> Option<BTreeMap<Key, Links>> {
+        let old = &prior.runs.0;
+        let rows = &self.runs.0;
+        if rows.len() <= old.len()
+            || self.runs.stored(table)
+            || old
+                .values()
+                .any(|r| r.links.left.1 >= r.links.id.1 || r.links.right.1 >= r.links.id.1)
+            || self.has_extra()
+            || prior.has_extra()
+            || !rows.values().take(old.len()).eq(old.values())
+        {
+            return None;
+        }
+        let mut last = old.last()?.1;
+        require(!last.value.is_empty() && last.links.right == END)?;
+        let mut links = BTreeMap::new();
+        for next in rows.values().skip(old.len()) {
+            let end = (last.links.id.0, last.end());
+            require(
+                next.links.id == end
+                    && next.links.left == (end.0, end.1 - 1)
+                    && next.links.right == END
+                    && !next.value.is_empty(),
+            )?;
+            links.insert(end, last.links);
+            last = next;
         }
         Some(links)
     }
@@ -987,17 +1046,20 @@ impl<'a> Text<'a> {
         &self,
         prior: Option<&Self>,
         table: &Table,
+        plain_root: bool,
     ) -> Option<Result<Vec<u8>, &'static str>> {
         let mut links = prior
-            .and_then(|old| old.continuations(table))
+            .and_then(|old| old.continuations(table, old.runs == self.runs))
             .unwrap_or_default();
         if prior.is_none_or(|old| old.runs != self.runs && !old.runs.stored(table)) {
-            if let Some(incoming) = self.continuations(table) {
+            if let Some(incoming) = self.continuations(table, false) {
                 links.extend(incoming);
             }
         }
-        if links.is_empty() {
-            return None;
+        let append = links.is_empty();
+        if append {
+            require(plain_root)?;
+            links = self.append_links(prior?, table)?;
         }
         let mut joined = BTreeMap::new();
         let mut edit = prior.map_or_else(|| self.clone(), |old| self.difference(old));
@@ -1030,6 +1092,9 @@ impl<'a> Text<'a> {
             links.retain(|_, l| !absorbed.contains(&l.id) && !joined.contains_key(&l.id));
             for (id, value) in &joined {
                 if !crate::codec::safe_literal(value.as_bytes()) {
+                    if append {
+                        return None;
+                    }
                     return Some(Err("Cannot preserve text order across this UTF-8 boundary"));
                 }
                 let run = edit.runs.0.get_mut(id)?;
@@ -1065,8 +1130,25 @@ impl<'a> Text<'a> {
                 current.wire = &[];
                 current.encoding = Encoding::Plain;
             }
+            if append && current.len > 1 {
+                // The earlier observation supplies the rest. A new slice
+                // must begin at a scalar and cannot start with a BOM.
+                // Keep at most two scalars to cover a final U+FEFF.
+                let (at, _) = current
+                    .value
+                    .char_indices()
+                    .rev()
+                    .take(2)
+                    .find(|&(_, ch)| ch != '\u{feff}')?;
+                current.value = &current.value[at..];
+                current.len = current.value.encode_utf16().count() as u64;
+                current.links.id = (start.0, end.1 - current.len);
+                if at > 0 {
+                    current.links.left = (start.0, current.links.id.1 - 1);
+                }
+            }
             current.links.right = end;
-            edit.runs.0.insert(start, current);
+            edit.runs.0.insert(current.links.id, current);
         }
         require(links.is_empty())?;
         if edit.has_extra() {
