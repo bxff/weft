@@ -365,7 +365,7 @@ test('a browser batch stays one save across a lost reply, tablet echo and restar
             const edits = Array.from({ length: 240 }, (_, i) => {
                 const text = i % 2 === 0 ? 'BATCH' : 'ECHO'
                 const op = shapeEdit({ type: 'create_shape', kind: 'text', layer: 'Layer 1',
-                    x: 50 + (i % 8) * 150, y: 50 + Math.floor(i / 8) * 55, text, font: 'sans' }, undefined, { points: 10000 })
+                    x: 50 + (i % 8) * 150, y: 50 + Math.floor(i / 8) * 55, text, font: 'sans' }, undefined, { points: 10000, optional: 0 })
                 if (op.type !== 'upsert-shape') throw Error('Expected a projected label')
                 return op
             })
@@ -439,7 +439,7 @@ test('a browser batch stays one save across a lost reply, tablet echo and restar
             const draws = new OfflineSession(await browser.editorPage(page), () => {})
             for (const x of [20, 40]) {
                 const op = shapeEdit({ type: 'create_shape', kind: 'draw', layer: 'Layer 1',
-                    x, y: 400, points: [[0, 0], [4, 6], [8, 0]] }, undefined, { points: 10000 })
+                    x, y: 400, points: [[0, 0], [4, 6], [8, 0]] }, undefined, { points: 10000, optional: 0 })
                 await draws.apply([op])
             }
             await draws.disposeAndDrainLocalWrites()
@@ -469,7 +469,7 @@ test('the companion preserves signed RM bytes through a native label erase and e
         expect(digest(book.read(ink, initial)!)).toBe(digest(original))
 
         const label = shapeEdit({ type: 'create_shape', kind: 'text', layer: 'Layer 1',
-            x: 120, y: 200, text: 'PLAN', font: 'sans' }, undefined, { points: 10000 })
+            x: 120, y: 200, text: 'PLAN', font: 'sans' }, undefined, { points: 10000, optional: 0 })
         if (label.type !== 'upsert-shape') throw Error('Expected a projected label')
         const doc = RmDocument.parse(original), overlay: OverlayDocument = { shapes: [] }
         applyOps(doc, overlay, [label], { authorUuid })
