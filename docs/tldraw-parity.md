@@ -525,6 +525,36 @@ The [checker](../apps/web/bench/tablet-paint.ts) compares each live line with it
 
 The checker grades historical files. Use the two Playwright specs to exercise the current editor and projector. The snapshots are deliberately independent of new builds. Keep the original failed brush export alongside the revised export.
 
+### Stock exports before and after compaction
+
+Run `bun --no-env-file apps/web/bench/tablet-compact.ts` with qpdf, Poppler and ImageMagick installed. This [read-only comparison](../apps/web/bench/tablet-compact.ts) uses the [original inputs and captures](../fixtures/tldraw-compact/manifest.json) from two disposable Paper Pro notebooks. It checks hashes before grading. The ordered SHA-256 readbacks matched the 24 and four imported native pages. These are stock USB imports of browser downloads assembled into test books. The browser sync and reload checks below run separately.
+
+Only pairs with identical SDK PNGs and cameras count toward the total. Overlap is intersection over union of pixels with at least one channel below 171. The screen and PDF measurements use different resolution and sampling.
+
+| Same browser view | Live native lines | Native page bytes | SDK vs. stock PDF overlap |
+| --- | ---: | ---: | ---: |
+| Four fonts and four sizes | 574 → 156 | 173,626 → 112,156 | 84.65% → 88.48% |
+| Lists | 367 → 142 | 131,366 → 84,884 | 75.97% → 75.40% |
+| Twenty solid fills | 1,735 → 60 | 302,102 → 181,665 | 98.90% → 98.92% |
+| Narrow patterns | 207 → 85 | 97,754 → 89,058 | 83.57% → 85.67% |
+| Resized patterns, including the restored ends | 142 → 66 | 76,265 → 68,142 | 72.24% → 85.15% |
+| **Five pairs** | **3,025 → 509** | **781,113 → 535,905** | |
+
+Live lines fell by 83.2% and native page bytes by 31.4%. The list lost 0.57 percentage points of overlap, though the count of SDK pixels missing within two pixels fell from 18 to zero. A page can retain earlier records after edits. Counting every line record on the resized page gives 349 → 151. Counting the canceled and committed drag controls gives 4,505 → 901 and 7,208 → 1,802. Each final drag state has 901 live lines.
+
+| Original stock evidence | What the checker can establish |
+| --- | --- |
+| `compact.pdf` pages 1–7 | Letters, lists, an edited list and the solid fills. The letter highlights use opaque Darken. The older marker atlas uses Darken at alpha 225. |
+| Pages 8–11 and 16–17 | Other geometries, rotation and an insertion. These controls have unmatched SDK pixels or no matching paired capture. Only path and record checks apply. |
+| Pages 12–15 | Narrow and resized dashes. Page 14 has the same native SHA-256 as `edges.pdf` page 4’s input. Count the baseline once. |
+| Pages 18–22 | Canceled and completed moves. The unfocused Escape failure exported the same paths as a committed move. |
+| Pages 23–24 | Two native text columns, one with a mixed heading. Both exported seven equal rows and identical upper-page pixels. This says nothing about retaining mixed marks on a subsequent stock save. |
+| `edges.pdf` pages 1–4 | The 20-shape grid and the resized controls with and without the added ends. See the borderless edge comparison above. |
+
+The 26 ink pages contain 11,410 live paths and 134,454 points. Every RGB tag, tool, first width, path order and sample matched stock PDF output within 0.0002 native units of position. The PDF uses the initial width even for the 312 variable-width paths. Its appearance alone cannot establish screen fidelity. At fit-page scale the [letter screen](../fixtures/tldraw-compact/compact.screen.png) differs from Weft’s preview in 88 of 2,570,040 interior pixels, at most two levels per channel. The [grid screen](../fixtures/tldraw-compact/edges.screen.png) differs in six. The SDK-to-screen foreground overlaps at the recorded cameras are 80.61% and 72.80% using the original red-channel threshold. These are stock framebuffers, with no measurement of reflected panel color.
+
+After the letter capture a physical pen edit added one 17-sample black Fineliner to the 156 lines. The [round-trip test](../e2e/shape-ink-return.spec.ts) also accepts that SHA-pinned file via `WEFT_TEST_COLOR_READBACK`. Its writer identity stays private. Chromium, Firefox and WebKit imported the exact bytes, reopened through a separate sync profile, moved only the pen, and reopened again with the original colored marks intact. With no private input the test uses a synthetic control. The historical comparison never rewrites its oracles or connects to a tablet.
+
 ### Physical Paper Pro notebook screens
 
 The [seven screen captures](../fixtures/tldraw-paint/screen/) show the stock notebook app with the original synthetic pages open. The tablet was in landscape at 270° and default zoom. These are device framebuffer pixels. Reflected color, ghosting, refresh behavior, lighting and an RM2 display still need separate evidence.
