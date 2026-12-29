@@ -536,6 +536,7 @@ export class Library {
     #obsoleteCovers = new Set<string>()
     #check = 0
     #directoryChanged = false
+    #directoryPull: Promise<boolean> | undefined
     #heldWrites = new Set<string>()
     #resumeAfter: string | undefined
 
@@ -1109,7 +1110,12 @@ export class Library {
     }
 
     async #refreshListing(signal?: AbortSignal, pulled?: Notebook, onRace?: () => Promise<void>) {
-        const changed = await this.#pullDirectory(signal, pulled)
+        // Stop coalescing before the policy check or its foreground callback.
+        const pull = this.#pullDirectory(signal, pulled)
+        this.#directoryPull = pull
+        const changed = await pull.finally(() => {
+            if (this.#directoryPull === pull) this.#directoryPull = undefined
+        })
         const availability = await this.#checkWindow(undefined, signal, undefined, 2, onRace)
         signal?.throwIfAborted()
         // A failed window read must not consume the directory change, even
@@ -1324,8 +1330,11 @@ export class Library {
         if (store instanceof BrowserStorage) return store.watch(this.id, refresh)
     }
 
-    // Suppress echoes when another tab adopts a directory we already have.
+    // A sibling can publish the same directory while our inventory response
+    // is in flight. Compare epochs after verification. A newer local change
+    // still wakes us, and a failed refresh still reaches the caller's retry.
     async browserDirectoryChanged() {
+        if (this.#directoryPull) await this.#directoryPull
         return this.#current.root.main.localChanged()
     }
 
