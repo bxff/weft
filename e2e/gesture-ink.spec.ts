@@ -11,6 +11,18 @@ type File = Awaited<ReturnType<typeof downloadProjection>>
 const count = (file: File) => RmDocument.parse(file.bytes, { strictFraming: true }).blocks.filter(b => b.type === 'sceneLineItem').length
 const id = 'shape:dense'
 
+async function cancelTranslation(page: Page) {
+    // The SDK ignores Escape while a menu is open or the canvas has
+    // lost keyboard focus. Verify the actual cancellation before lifting
+    // the pointer, which otherwise completes a still-active translation.
+    await expect.poll(() => page.evaluate(() => {
+        const { editor } = window as unknown as Debug
+        return editor.getIsFocused() && !editor.menus.getOpenMenus().length && !editor.inputs.keys.has('Escape')
+    })).toBe(true)
+    await page.keyboard.press('Escape')
+    await expect.poll(() => page.evaluate(() => (window as unknown as Debug).editor.getPath())).toBe('select.idle')
+}
+
 async function slowMove(page: Page, cancel: boolean) {
     const start = await page.evaluate(id => {
         const { editor } = window as unknown as Debug
@@ -29,7 +41,7 @@ async function slowMove(page: Page, cancel: boolean) {
             await page.waitForTimeout(480)
             expect(await page.evaluate(() => (window as unknown as Debug).editor.getPath())).toBe('select.translating')
         }
-        if (cancel) await page.keyboard.press('Escape')
+        if (cancel) await cancelTranslation(page)
         else {
             // No earlier append can satisfy this waiter. Pointer-up must
             // trigger the automatic retry without another document event.
@@ -200,7 +212,7 @@ test('an earlier edit saves during a paused group move without splitting native 
         await page.waitForTimeout(450)
         expect(await page.evaluate(() => (window as unknown as Debug).editor.getPath())).toBe('select.translating')
         await earlier
-        await page.keyboard.press('Escape')
+        await cancelTranslation(page)
     } finally {
         await page.mouse.up()
     }
