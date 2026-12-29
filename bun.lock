@@ -14,7 +14,7 @@
     },
     "apps/cli": {
       "name": "@bxff/weft",
-      "version": "0.1.17",
+      "version": "0.1.18",
       "bin": {
         "weft": "./dist/cli.js",
       },
