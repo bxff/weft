@@ -259,6 +259,7 @@ function paintedOrigin(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>,
 export type TextFrame = Readonly<{
   doc: RmDocument; saved: RmDocument; paragraphs: readonly TextParagraph[];
   lines: ReturnType<typeof buildSvgLines>; attached: boolean; dx: number; dy: number;
+  separateTarget?: "word" | "letters";
   textPath: "layout" | "glyphs" | "browserFallback" | "unsupported";
   bounds: ReturnType<typeof returnTextBounds>;
 }>;
@@ -283,7 +284,22 @@ function expectedParagraphs(text: Text) {
   return ps;
 }
 
-function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, live: ReturnType<typeof view>) {
+// A deletion keeps its clocks. A peer can sort between two deleted records,
+// but cannot split a two-clock tombstone. Compare logical UTF-16 positions,
+// since pasting a word and typing it letter by letter allocate different IDs.
+function deletedTarget(text: Text, key: string) {
+  const clocks = rootTextCharPositions(text, { includeSurrogateTails: true });
+  const at = clocks.findIndex(c => crdtIdKey(c.id) === key);
+  if (at < 0 || !clocks[at]!.deleted) return;
+  const live = clocks.filter(c => !c.deleted);
+  if (!live.length) return;
+  return Math.min(live.length - 1, clocks.slice(0, at).filter(c => !c.deleted).length);
+}
+
+type FrameFailure = { mode: string; [key: string]: unknown };
+
+function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, live: ReturnType<typeof view>,
+  source?: "peer" | "word" | "letters"): FrameFailure | undefined {
   const text = doc.rootTextBlock!.text;
   const stored = expectedParagraphs(text);
   const reopened = saved.rootTextBlock!.text;
@@ -471,9 +487,25 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
   if (!s || !line || !a || strokes.length !== 1) return { mode: "missing stroke" };
   if (!samePaint(s, edited.line)) return { mode: "editor placement", ...disagreement(s, edited.line) };
   const cold = strokesFor(saved)[0]?.line;
-  if (!samePaint(cold, s))
-    return { mode: "placed history", ...disagreement(cold, s) };
   const attached = raw?.type === "sceneLineItem" && crdtIdKey(raw.parentId) === crdtIdKey(a.nodeId);
+  if (source === "peer" && attached && (a.anchorType === 1 || a.anchorType === 2)) {
+    const key = crdtIdKey(a.anchorId);
+    const [other] = saved.anchoredGroups();
+    const copy = saved.blocks.find(b => b.type === "sceneLineItem" && !b.deletedLength);
+    const left = deletedTarget(text, key), right = deletedTarget(reopened, key);
+    if (left !== undefined && right !== undefined && left !== right &&
+        other && crdtIdKey(other.anchorId) === key && other.anchorType === a.anchorType && other.originX === a.originX &&
+        copy?.type === "sceneLineItem" && crdtIdKey(copy.parentId) === crdtIdKey(other.nodeId) && samePaint(copy.line ?? undefined, line)) {
+      // These are two different native placements. Require both to survive
+      // their own cold read, painted-caret check, editor and pixel checks.
+      const first = frame(doc, RmDocument.parse(doc.serialize()), scale, check, live, "word");
+      if (first) return first;
+      const second = view(saved, { authorUuid });
+      second.refresh();
+      return frame(saved, RmDocument.parse(saved.serialize()), scale, check, second, "letters");
+    }
+  }
+  if (!samePaint(cold, s)) return { mode: "placed history", ...disagreement(cold, s) };
   const { dx, dy } = attached ? paintedOrigin(doc, lines, content(paragraphs)) : { dx: 0, dy: 0 };
   for (const [i, p] of line.points.entries()) {
     const q = s.points[i]!;
@@ -486,7 +518,8 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
   const p = s.points[0]!;
   const camera = { scale, rasterScale: scale, width: 61, height: 53,
     x: 21 - Math.round(p.x * scale), y: 18 - Math.round(p.y * scale) };
-  return check({ strokes, camera }, { doc, saved, lines, paragraphs: stored, attached, dx, dy, textPath, bounds });
+  return check({ strokes, camera }, { doc, saved, lines, paragraphs: stored, attached, dx, dy, textPath, bounds,
+    ...(source && source !== "peer" ? { separateTarget: source } : {}) });
 }
 
 // A copy intentionally has a different timestamp and move ID.
@@ -596,7 +629,7 @@ export function inspectHistory(scene: TextScene, check: Check, declined?: () => 
           if (keep[j] && !same(keep[j], actual)) return { mode: "surviving style", step, at: j, expected: keep[j], actual };
         }
       }
-      const failure = frame(doc, saved, scale, check, live);
+      const failure = frame(doc, saved, scale, check, live, peer ? "peer" : undefined);
       if (failure) return { ...failure, step };
     }
   } catch (error) {

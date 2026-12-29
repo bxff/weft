@@ -237,6 +237,41 @@ test("either edge of a saved range can outlive one of its neighbours", () => {
   }
 });
 
+test("a deleted letter can follow different survivors in a saved word and in separate records", () => {
+  // The two files display X日. The word keeps deleted B before X, whereas
+  // separate records put B after 日. The Paper Pro draws at X and 日 respectively.
+  for (const suffix of ["日", "abc", "\n日"]) {
+    const positions: number[][] = [];
+    const encodings: string[] = [];
+    const scene: TextScene = {
+      tool: Pen.MARKER_2, scale: 1, peer: { word: "AB", at: 1, right: "end" },
+      history: [
+        { op: "anchor", target: -2, type: 1, x: 0 },
+        { op: "erase", at: 0, count: 2 }, { op: "type", at: -1, text: suffix },
+      ],
+    };
+    const failure = inspectHistory(scene, ({ strokes }, frame) => {
+      if (frame.paragraphs.flatMap(p => p.spans.map(s => s.text)).join("") === "X" + suffix.replace("\n", "")) {
+        const { x, y } = strokes[0]!.line.points[0]!;
+        positions.push([x, y]);
+        encodings.push(frame.separateTarget!);
+        expect(frame.saved).not.toBe(frame.doc);
+        expect(frame.saved.serialize()).toEqual(frame.doc.serialize());
+      }
+      return undefined;
+    });
+    expect(failure).toBeUndefined();
+    expect(encodings).toEqual(["word", "letters"]);
+    const axis = suffix.startsWith("\n") ? 1 : 0;
+    expect(positions[1]![axis]!).toBeGreaterThan(positions[0]![axis]!);
+    expect(positions[1]![1 - axis]).toBe(positions[0]![1 - axis]);
+    for (const target of encodings) {
+      const caught = inspectHistory(scene, (_, f) => f.separateTarget === target ? { mode: target } : undefined);
+      expect(caught).toMatchObject({ mode: target, step: 2 });
+    }
+  }
+});
+
 test("splitting an imported word cannot move a peer's insertion during deletion", () => {
   for (const right of ["end", "absent", "next"] as const) {
     const scene: TextScene = {

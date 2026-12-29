@@ -387,12 +387,15 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
   if (pages) mkdirSync(pages);
   resetHits();
   let covered = 0, textCovered = 0, editCovered = 0, frames = 0, declinedDeletes = 0;
+  let distinctDeletedTargets = 0;
   const textPaths = { layout: 0, glyphs: 0, browserFallback: 0, unsupported: 0 };
   for (let i = 0; i < (replay ? 1 : runs); i++) {
     const scene = replay ?? draw(corpus);
     let last: TextFrame | undefined;
     const issue = inspectHistory(scene, (s, frame) => {
       if (pages) last = frame;
+      frames++;
+      if (frame.separateTarget === "letters") distinctDeletedTargets++;
       textPaths[frame.textPath]++;
       return check(s, frame);
     }, () => { declinedDeletes++ });
@@ -412,7 +415,6 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
       process.exitCode = 1;
       return;
     }
-    frames += scene.history.length;
     if (feedback) {
       covered = feedback.covered;
       textCovered = feedback.textCovered;
@@ -437,8 +439,9 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
   const result = declinedDeletes
     ? `Replay matched with ${declinedDeletes} declined deletion${declinedDeletes === 1 ? "" : "s"}`
     : "Replay matched";
-  console.log(replay ? result : JSON.stringify({
-    seed, runs, frames, textPaths, declinedDeletes, fresh: values.fresh, covered, ...functionSummary(), textCovered, editCovered, parents: corpus.length, profile,
+  const separate = distinctDeletedTargets ? `. The number of edits with different surviving targets was ${distinctDeletedTargets}.` : "";
+  console.log(replay ? result + separate : JSON.stringify({
+    seed, runs, frames, textPaths, declinedDeletes, distinctDeletedTargets, fresh: values.fresh, covered, ...functionSummary(), textCovered, editCovered, parents: corpus.length, profile,
   }));
 }
 

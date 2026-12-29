@@ -222,6 +222,19 @@ entering the same text one Unicode scalar at a time and reopening the file
 after each edit. The number is the iteration, so gaps are normal. The two
 files can store different clocks and still draw the same page.
 
+There is one case where the same visible text has two different placements.
+Save `AB` as one word or as two records. A second author appends `X` with
+only `A` as its left neighbour. Anchor a stroke to `B`, delete `AB`, then
+append `日`. Both files show `X日`. The deleted word stays together before
+`X`, while the separate deleted `B` can follow `日`. On Paper Pro firmware
+3.29.1.0, the stroke followed `X` in the first file and `日` in the second.
+
+`distinctDeletedTargets` counts edits where the two histories resolve a
+deleted anchor to different visible positions. For each such edit we check
+both placements against their own painted carets and freshly reopened files.
+That adds one frame. If a retained history ends on that edit, the exported
+pair is the separate-letter file and its own round trip.
+
 The last command packages up to 325 pairs in a disposable notebook. The
 TSV maps each page number to its file. The command runs locally and needs
 the [revision bindings](../../../../device/revisions/build.sh). For a device
