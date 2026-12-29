@@ -359,7 +359,7 @@ jobs:
   # The Linux browser job can't execute the AppKit guard or renamex_np.
   mac-handoff:
     needs: prepare-e2e
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
