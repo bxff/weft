@@ -43,7 +43,7 @@ function imageFor(sheet: Sheet | undefined, geo: PageGeometry | null) {
     try {
         const svg = renderTemplateSvg(sheet.dsl, {
             width, height: sheet.landscape ? w : h, viewportWidth,
-            viewportX: (width - viewportWidth) / 2, fillHeight: Math.ceil(geo.h / RM_SCALE),
+            viewportX: (width - viewportWidth) / 2, fillHeight: geo.h / RM_SCALE,
         })
         return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
     } catch { return undefined }
