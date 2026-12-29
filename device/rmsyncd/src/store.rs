@@ -3,6 +3,7 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ pub struct Store {
     recent: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
     // A rename by this process also wakes the native watcher. Remember
     // the exact target inode briefly, never just a path or a time interval.
-    published: Arc<std::sync::Mutex<HashMap<PathBuf, (FileStamp, Instant)>>>,
+    published: Arc<std::sync::Mutex<Publications>>,
     extra_files: Arc<std::sync::Mutex<Option<ExtraFiles>>>,
     pub(crate) stock_owns_index: bool,
     // Only the stopped paired scan owns the strong reference. A cloned
@@ -44,6 +45,47 @@ pub struct Store {
     pub(crate) stopped_downloads: std::sync::Weak<BTreeMap<String, FileStamp>>,
     #[cfg(target_os = "linux")]
     editor_page_locks: bool,
+}
+
+#[derive(Default)]
+struct Publications {
+    names: HashMap<PathBuf, (Publication, Instant)>,
+    sweep: Option<Instant>,
+}
+
+enum Publication {
+    File(FileStamp),
+    // Child installs change directory timestamps. Only the exact directory
+    // held open by an ongoing enrollment can witness its own rename.
+    Folder(std::sync::Weak<File>),
+}
+
+impl Publication {
+    // Do not follow a replaced folder to the very same ink inode.
+    fn matches(&self, root: &Path, relative: &Path) -> Option<bool> {
+        use crate::native_capture::{optional_directory, regular_file};
+        use std::os::unix::fs::MetadataExt;
+        let mut dir = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)
+            .ok()?;
+        for component in relative.parent()?.components() {
+            dir = optional_directory(&dir, component.as_os_str()).ok()??;
+        }
+        let name = relative.file_name()?;
+        Some(match self {
+            Self::File(stamp) => {
+                let named = regular_file(&dir, name, stamp.size).ok()?.metadata().ok()?;
+                FileStamp::from_metadata(&named).as_ref() == Some(stamp)
+            }
+            Self::Folder(folder) => {
+                let named = optional_directory(&dir, name).ok()??.metadata().ok()?;
+                let actual = folder.upgrade()?.metadata().ok()?;
+                actual.dev() == named.dev() && actual.ino() == named.ino()
+            }
+        })
+    }
 }
 
 struct ExtraFiles {
@@ -182,29 +224,103 @@ impl Store {
         }
     }
 
-    pub(crate) fn installed_page_event(&self, relative: &Path) -> bool {
-        if relative.extension().is_none_or(|ext| ext != "rm") {
-            return false;
-        }
+    pub(crate) fn published_event(&self, relative: &Path) -> bool {
         let mut published = self.published.lock().unwrap();
-        let Some((stamp, until)) = published.get(relative) else {
+        let Some((stamp, until)) = published.names.get(relative) else {
             return false;
         };
-        if Instant::now() < *until
-            && self
-                .xochitl_dir
-                .join(relative)
-                .symlink_metadata()
-                .ok()
-                .filter(|m| m.is_file())
-                .and_then(|m| FileStamp::from_metadata(&m))
-                .as_ref()
-                == Some(stamp)
-        {
+        if Instant::now() < *until && stamp.matches(&self.xochitl_dir, relative) == Some(true) {
             return true;
         }
-        published.remove(relative);
+        published.names.remove(relative);
         false
+    }
+
+    // Only the rename and identity check are serialized with the watcher.
+    // Keep the staged descriptor across publication. The name can already
+    // point at a different pen save by the time we read the new ctime.
+    fn publish(
+        &self,
+        path: &Path,
+        staged: &File,
+        expected: &FileStamp,
+        rename: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Option<Arc<File>>> {
+        let name = path
+            .strip_prefix(&self.xochitl_dir)
+            .map_err(io::Error::other)?;
+        let mut published = self.published.lock().unwrap();
+        if FileStamp::from_metadata(&staged.metadata()?).as_ref() != Some(expected) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        rename()?;
+        let Ok(meta) = staged.metadata() else {
+            return Ok(None);
+        };
+        let Some(after) = FileStamp::from_metadata(&meta) else {
+            return Ok(None);
+        };
+        let folder = if meta.is_dir() {
+            staged.try_clone().ok().map(Arc::new)
+        } else {
+            None
+        };
+        let mut before = expected.clone();
+        before.changed = after.changed;
+        if before == after {
+            let now = Instant::now();
+            let until = now + Store::QUIET;
+            // Sweep once per window, not once per page of a large restore.
+            if published.sweep.is_none_or(|at| at <= now) {
+                published.names.retain(|_, (_, end)| *end > now);
+                published.sweep = Some(until);
+            }
+            let witness = match &folder {
+                Some(dir) => Publication::Folder(Arc::downgrade(dir)),
+                None => Publication::File(after),
+            };
+            published.names.insert(name.to_path_buf(), (witness, until));
+        }
+        Ok(folder)
+    }
+
+    pub(crate) fn publish_new(
+        &self,
+        dir: &std::fs::File,
+        from: &Path,
+        path: &Path,
+        expected: &FileStamp,
+    ) -> io::Result<Option<Arc<File>>> {
+        let source = from.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let target = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let rename = || crate::native_capture::rename_new(dir, source, target);
+        let staged = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(from)?;
+        self.publish(path, &staged, expected, rename)
+    }
+
+    pub(crate) fn publish_staged(
+        &self,
+        path: &Path,
+        staged: tempfile::NamedTempFile,
+        create: bool,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (file, tmp) = staged.into_parts();
+        let expected =
+            FileStamp::from_metadata(&file.metadata()?).ok_or(io::ErrorKind::InvalidData)?;
+        check()?;
+        self.publish(path, &file, &expected, || {
+            if create {
+                tmp.persist_noclobber(path)
+            } else {
+                tmp.persist(path)
+            }
+            .map_err(|err| err.error)
+        })
+        .map(drop)
     }
 
     pub(crate) fn publish_page(
@@ -214,16 +330,9 @@ impl Store {
         create: bool,
         check: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let relative = path
-            .strip_prefix(&self.xochitl_dir)
+        path.strip_prefix(&self.xochitl_dir)
             .map_err(io::Error::other)?;
-        write_checked(
-            path,
-            bytes,
-            create.then_some(0o666),
-            check,
-            Some((self, relative)),
-        )
+        write_checked(path, bytes, create.then_some(0o666), check, Some(self))
     }
 
     pub(crate) fn native_write(&self, doc: &str) {
@@ -920,7 +1029,7 @@ fn write_checked(
     bytes: &[u8],
     create_mode: Option<u32>,
     check: impl FnOnce() -> io::Result<()>,
-    page: Option<(&Store, &Path)>,
+    store: Option<&Store>,
 ) -> io::Result<()> {
     let dir = path
         .parent()
@@ -933,33 +1042,16 @@ fn write_checked(
     let mut staged = builder.tempfile_in(dir)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
-    let before = page.and_then(|_| FileStamp::from_metadata(&staged.as_file().metadata().ok()?));
-    check()?;
-    {
-        // Serialize just publication and the watcher's identity check.
-        // The returned descriptor still refers to our staged file even if
-        // the editor has already replaced its name. Rename changes ctime.
-        let mut guard = page.map(|(store, name)| (store.published.lock().unwrap(), name));
-        let file = if create_mode.is_some() {
+    if let Some(store) = store {
+        store.publish_staged(path, staged, create_mode.is_some(), check)?;
+    } else {
+        check()?;
+        if create_mode.is_some() {
             staged.persist_noclobber(path)
         } else {
             staged.persist(path)
         }
         .map_err(|err| err.error)?;
-        if let (Some((published, name)), Some(mut staged)) = (&mut guard, before) {
-            let now = Instant::now();
-            published.retain(|_, (_, until)| *until > now);
-            if let Some(installed) = file
-                .metadata()
-                .ok()
-                .and_then(|m| FileStamp::from_metadata(&m))
-            {
-                staged.changed = installed.changed;
-                if staged == installed {
-                    published.insert(name.to_path_buf(), (installed, now + Store::QUIET));
-                }
-            }
-        }
     }
     sync_directory(dir)
 }
@@ -975,22 +1067,113 @@ mod tests {
         let page = Path::new("one.rm");
         let file = root.path().join(page);
         store.publish_page(&file, b"first", true, || Ok(()))?;
-        assert!(store.installed_page_event(page));
-        assert!(store.installed_page_event(page));
+        assert!(store.published_event(page));
+        assert!(store.published_event(page));
         // A simultaneous pen write to another page must keep its quiet gate.
-        assert!(!store.installed_page_event(Path::new("two.rm")));
+        assert!(!store.published_event(Path::new("two.rm")));
         store.native_write("doc");
         store.publish_page(&file, b"second", false, || Ok(()))?;
-        assert!(store.installed_page_event(page));
+        assert!(store.published_event(page));
         assert!(store.quiet_in("doc").is_some());
         std::fs::write(&file, b"physical pen")?;
-        assert!(!store.installed_page_event(page));
+        assert!(!store.published_event(page));
         store.publish_page(&file, b"third", false, || Ok(()))?;
         atomic_write_checked(&file, b"third", || Ok(()))?;
-        assert!(!store.installed_page_event(page));
+        assert!(!store.published_event(page));
         store.publish_page(&file, b"fourth", false, || Ok(()))?;
         std::fs::remove_file(file)?;
-        assert!(!store.installed_page_event(page));
+        assert!(!store.published_event(page));
+        Ok(())
+    }
+
+    fn stamp(path: &Path) -> FileStamp {
+        FileStamp::from_metadata(&path.symlink_metadata().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn staged_data_must_still_match_the_verified_file() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned());
+        let path = root.path().join("one.rm");
+        let result = store.publish_page(&path, b"ink", true, || {
+            let tmp = std::fs::read_dir(root.path())?.next().unwrap()?.path();
+            std::fs::write(tmp, b"different bytes")
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(!path.exists());
+        assert!(!store.published_event(Path::new("one.rm")));
+        let ready = root.path().join(".weft-install-book");
+        let meta = root.path().join("book.metadata");
+        std::fs::write(&ready, b"first")?;
+        let expected = stamp(&ready);
+        atomic_write_checked(&ready, b"first", || Ok(()))?;
+        assert!(store
+            .publish_new(&File::open(root.path())?, &ready, &meta, &expected)
+            .is_err());
+        assert!(!meta.exists());
+        assert!(!store.published_event(Path::new("book.metadata")));
+        Ok(())
+    }
+
+    #[test]
+    fn enrollment_echo_requires_the_live_folder_and_exact_files() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned());
+        let dir = File::open(root.path())?;
+        let stage = tempfile::tempdir_in(root.path())?;
+        let folder = root.path().join("book");
+        let enrollment = store.publish_new(&dir, stage.path(), &folder, &stamp(stage.path()))?;
+        let page = Path::new("book/page.rm");
+        let mut pen = tempfile::NamedTempFile::new_in(&folder)?;
+        pen.write_all(b"first")?;
+        store.publish_staged(&root.path().join(page), pen, true, || Ok(()))?;
+        let installed = |name: &str| store.published_event(Path::new(name));
+        // The staged page changed the parent timestamps before its notification.
+        assert!(installed("book"));
+        assert!(installed("book/page.rm"));
+        std::fs::write(folder.join("other.rm"), b"pen")?;
+        assert!(!installed("book/other.rm"));
+        let ready = root.path().join(".weft-install-book");
+        let meta = root.path().join("book.metadata");
+        std::fs::write(&ready, b"first")?;
+        store.publish_new(&dir, &ready, &meta, &stamp(&ready))?;
+        assert!(installed("book.metadata"));
+        std::fs::write(&ready, b"second")?;
+        assert!(store
+            .publish_new(&dir, &ready, &meta, &stamp(&ready))
+            .is_err());
+        assert_eq!(std::fs::read(&meta)?, b"first");
+        // Even the same bytes at a different inode must arm the pen gate.
+        atomic_write_checked(&meta, b"first", || Ok(()))?;
+        assert!(!installed("book.metadata"));
+        std::fs::write(folder.join("page.rm"), b"edit")?;
+        assert!(!installed("book/page.rm"));
+        drop(enrollment);
+        assert!(!installed("book"));
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_an_enrolling_directory_and_native_locks_always_win() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned());
+        let dir = File::open(root.path())?;
+        let stage = tempfile::tempdir_in(root.path())?;
+        let folder = root.path().join("book");
+        let _enrollment = store.publish_new(&dir, stage.path(), &folder, &stamp(stage.path()))?;
+        assert!(store.published_event(Path::new("book")));
+        store.publish_page(&folder.join("page.rm"), b"ink", true, || Ok(()))?;
+        std::fs::rename(&folder, root.path().join("other"))?;
+        std::os::unix::fs::symlink("other", &folder)?;
+        assert!(!store.published_event(Path::new("book/page.rm")));
+        std::fs::remove_file(&folder)?;
+        std::fs::create_dir(&folder)?;
+        assert!(!store.published_event(Path::new("book")));
+        std::fs::write(root.path().join("book.lock"), b"")?;
+        assert_eq!(
+            store.check_quiet("book").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         Ok(())
     }
 

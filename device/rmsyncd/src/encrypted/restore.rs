@@ -1,6 +1,6 @@
 //! Install the pinned version before the new tablet starts its own branch.
 use super::*;
-use crate::{native_capture::rename_new, server::AppState, store::install_new_file};
+use crate::{server::AppState, store::install_new_file};
 use std::os::unix::fs::PermissionsExt;
 use weft_revisions::catalogue::{complete, document_parent};
 
@@ -8,6 +8,11 @@ use weft_revisions::catalogue::{complete, document_parent};
 // error (including an agreement mismatch) can stand in for this proof.
 #[derive(Debug)]
 pub(super) struct PendingDependency;
+
+pub(super) enum Installation {
+    CaptureExisting,
+    Installed(Option<Arc<File>>),
+}
 
 impl std::fmt::Display for PendingDependency {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -174,7 +179,7 @@ impl Notebook {
         local: Local<'_>,
         pin: &str,
         writer: &str,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Installation> {
         self.journal
             .lock()
             .unwrap()
@@ -187,7 +192,7 @@ impl Notebook {
         pin: &str,
         writer: &str,
         log: &mut Journal,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Installation> {
         if log.install_blocked() {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -225,7 +230,7 @@ impl Notebook {
                 owned(&folder, &marker, pin)?;
                 sync_directory(root)?;
             }
-            return Ok(false);
+            return Ok(Installation::CaptureExisting);
         }
         store.check_quiet(doc)?;
         // An unfamiliar file stays encrypted and pending. It is never a
@@ -253,7 +258,7 @@ impl Notebook {
             };
             targets.insert(key, path);
         }
-        if absent(&folder)? {
+        let published_folder = if absent(&folder)? {
             for ext in ["content", "pagedata", "pdf", "epub"] {
                 if !absent(&root.join(format!("{doc}.{ext}")))? {
                     return Err(invalid());
@@ -268,13 +273,13 @@ impl Notebook {
                 0o666,
                 || Ok(()),
             )?;
+            let stamp =
+                FileStamp::from_metadata(&stage.path().symlink_metadata()?).ok_or_else(invalid)?;
             local.verify_document(doc)?;
-            rename_new(
-                &File::open(root)?,
-                stage.path().file_name().unwrap(),
-                doc.as_ref(),
-            )?;
-        }
+            store.publish_new(&File::open(root)?, stage.path(), &folder, &stamp)?
+        } else {
+            None
+        };
         // Only the marker moves into place. Native files are created once,
         // directly in this enrollment's folder, with metadata still absent.
         owned(&folder, &marker, pin)?;
@@ -294,12 +299,13 @@ impl Notebook {
             }
             if absent(path)? {
                 let staged = stage(log, pin, key, &folder, &partial)?;
-                if !absent(&meta)? {
-                    return Err(invalid());
-                }
-                owned(&folder, &marker, pin)?;
-                local.verify_document(doc)?;
-                staged.persist_noclobber(path).map_err(|err| err.error)?;
+                store.publish_staged(path, staged, true, || {
+                    if !absent(&meta)? {
+                        return Err(invalid());
+                    }
+                    owned(&folder, &marker, pin)?;
+                    local.verify_document(doc)
+                })?;
             }
             // Also covers a crash after the rename and before the sync.
             sync_directory(dir)?;
@@ -339,9 +345,14 @@ impl Notebook {
             return Err(invalid());
         }
         local.verify_document(doc)?;
-        rename_new(&dir, ready.as_ref(), meta.file_name().ok_or_else(invalid)?)?;
+        store.publish_new(
+            &dir,
+            &root.join(&ready),
+            &meta,
+            &files.get("metadata").ok_or_else(invalid)?.1,
+        )?;
         // finish_restore syncs this rename after join has pinned this writer.
-        Ok(true)
+        Ok(Installation::Installed(published_folder))
     }
 
     pub(super) async fn finish_restore(
