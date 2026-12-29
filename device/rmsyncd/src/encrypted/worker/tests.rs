@@ -742,9 +742,19 @@ async fn native_writes_defer_installation_but_not_local_capture() -> io::Result<
     f.state.store.native_write(DOC);
     fs::write(f.page(), DIVERGED)?;
     f.step(&mut worker).await?;
+    let (installed, ids) = {
+        let log = f.book.journal.lock().unwrap();
+        let installed = log.head(&f.writer).unwrap();
+        assert!(log.matches_entry(&installed, &format!("{PAGE}/ink"), DIVERGED));
+        (installed, log.ids().cloned().collect::<Vec<_>>())
+    };
+    assert_eq!(fs::read(f.page())?, DIVERGED);
+    // A paired rename can also cause a later settled inventory pass.
+    // It must not record the native edit a second time.
+    f.step(&mut worker).await?;
     let log = f.book.journal.lock().unwrap();
-    let installed = log.head(&f.writer).unwrap();
-    assert!(log.matches_entry(&installed, &format!("{PAGE}/ink"), DIVERGED));
+    assert_eq!(log.head(&f.writer).as_ref(), Some(&installed));
+    assert!(log.ids().eq(ids.iter()));
     assert_eq!(fs::read(f.page())?, DIVERGED);
     Ok(())
 }
