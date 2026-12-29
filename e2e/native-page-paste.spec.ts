@@ -305,7 +305,7 @@ test('pasted text stays editable and anchored ink keeps its page position when t
     expect(checkInk(saved)).toEqual(placed)
 })
 
-test('a photo that loses precision at the destination cancels the whole paste and leaves the next save working', async ({ page }) => {
+for (const w of [0.01, 0.001]) test(`a photo that loses precision at the destination cancels the paste and leaves the next save working (width ${w})`, async ({ page }) => {
     await open(page)
     const doc = RmDocument.parse(fixturePage({ photos: true }))
     const first = doc.blocks.find(b => b.type === 'sceneImageItem')!
@@ -319,8 +319,11 @@ test('a photo that loses precision at the destination cancels the whole paste an
         const v = editor.getViewportScreenBounds()
         editor.setCamera({ x: v.w / 6 - 200 * scale, y: v.h / 6 - 300 * scale, z: 3 }, { immediate: true })
     }, RM_SCALE)
-    // Valid near the origin. After translation, float32 loses the right angle.
-    photo.vertices = [0, 0, 0, 0, 0.0006, 0.0008, 1, 0, -79.9994, 60.0008, 1, 1, -80, 60, 0, 1]
+    // Valid near the origin. After translation, the wider quad still
+    // decodes but its reconstructed corners drift. The thinner one
+    // loses the right angle outright. Neither can enter the save queue.
+    const x = 0.6 * w, y = 0.8 * w
+    photo.vertices = [0, 0, 0, 0, x, y, 1, 0, -80 + x, 60 + y, 1, 1, -80, 60, 0, 1]
     const book = fixtureBook([doc.serialize()], { photoPage: 0 })
     await paste(page, 'Narrow.rmdoc', book)
     await expect(page.getByText(/^A photo .*this position/)).toBeVisible({ timeout: 10000 })

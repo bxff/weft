@@ -40,6 +40,7 @@ import {
     layerIdToRef,
     layerKey,
     shapeOpacity,
+    validImagePlacement,
     type InkTransform,
     type ItemRef,
     type LayerRef,
@@ -110,7 +111,7 @@ import { canvasGroups, displayStack, validIndex } from './canvas-order'
 import { extractPlainText, projectionKeys, projectionRevision, RETRY_TEXT_PROJECTION, ShapeInkProjector } from './shape-projection'
 import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts'
 import { atom, getPointsFromDrawSegments, react } from 'tldraw'
-import { imageCorners, linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
+import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
 type InitialInk = [CrdtId, SceneItem][]
 
@@ -2915,8 +2916,8 @@ export class StudioController {
         }
         const point = input.point ?? (input.type === 'tldraw' ? undefined : editor.getViewportPageBounds().center)
         let images: ClipboardImage[] = []
-        let pageMark: string | undefined
-        const pagePhotos: TLShapeId[] = []
+        let pasteMark: string | undefined
+        let expectedPhotos = 0
         try {
             const prepared = input.type === 'tldraw' ? { type: 'diagram' as const, content: input.content }
                 : await prepareCanvasPaste(editor, input, !!notebook.sharedEditor)
@@ -2968,12 +2969,11 @@ export class StudioController {
                     this.pasteFailed('This page has too many shapes. Try pasting on a new page.')
                     return
                 }
-                if (lines) {
-                    if (!this.listLayers().some(l => l.active && l.visible))
-                        throw new CanvasPasteError('Select a visible layer to paste this page.')
-                    pageMark = editor.markHistoryStoppingPoint('paste')
-                }
+                if (lines && !this.listLayers().some(l => l.active && l.visible))
+                    throw new CanvasPasteError('Select a visible layer to paste this page.')
+                if (lines || images.length) pasteMark = editor.markHistoryStoppingPoint('paste')
                 if (images.length) {
+                    expectedPhotos = content.shapes.filter(s => s.type === 'image').length
                     editor.createAssets(images.map(image => image.asset))
                     for (const image of images) {
                         this.clipboardImages.set(editor.getAsset(image.asset.id)!, { ...image, layer })
@@ -2986,7 +2986,6 @@ export class StudioController {
                     for (const shape of content.shapes) {
                         const created = editor.getShape(shape.id)
                         if (!created) throw Error('Incomplete page paste')
-                        if (created.type === 'image') pagePhotos.push(created.id)
                         const source = lines.get(shape.id)
                         if (source && created.type === 'draw') this.pastedLines.set(created.props.segments, source)
                     }
@@ -2996,16 +2995,30 @@ export class StudioController {
             if (!input.point) this.keepPasteOnPaper(selected)
             // Translation can collapse an edge after native float32 rounding.
             // Check the actual destination while the whole paste can roll back.
-            for (const id of pagePhotos) {
-                const op = this.projectImageMove(id)
-                if (op?.type !== 'insert-image' || !imageCorners(op.vertices, [0, 1, 2, 2, 3, 0]))
-                    throw new CanvasPasteError('A photo can’t be saved at this position. The page was not pasted.')
+            if (images.length) {
+                // The SDK remaps shape IDs. Only this paste owns these fresh
+                // assets, and one asset may have several different placements.
+                const assets = new Set(images.map(image => image.asset.id))
+                let count = 0, hasAltText = false
+                for (const shape of editor.getCurrentPageShapes()) {
+                    if (shape.type !== 'image' || !shape.props.assetId || !assets.has(shape.props.assetId)) continue
+                    if (editor.getShapeAncestors(shape).some(parent => parent.opacity !== 1))
+                        throw new CanvasPasteError('Paste photos outside groups with reduced opacity.')
+                    const op = this.projectImageMove(shape.id)
+                    if (op?.type !== 'insert-image' || !validImagePlacement(op))
+                        throw new CanvasPasteError('A photo can’t be saved at this position. Nothing was pasted.')
+                    hasAltText ||= !!shape.props.altText
+                    count++
+                }
+                if (count !== expectedPhotos) throw new CanvasPasteError('Some photos were missing. Nothing was pasted.')
+                if (hasAltText) this.pasteNotice?.('Photo descriptions won’t be saved in the reMarkable notebook.')
             }
             if ('notice' in prepared && prepared.notice) this.pasteNotice?.(prepared.notice)
         } catch (error) {
             if (!current()) return
-            if (pageMark) editor.bailToMark(pageMark)
-            else if (images.length) editor.deleteAssets(images.map(image => image.asset.id))
+            if (pasteMark) editor.bailToMark(pasteMark)
+            // The SDK creates assets outside history. Rollback only undoes the shapes.
+            if (images.length) editor.deleteAssets(images.map(image => image.asset.id))
             if (error instanceof CanvasPasteError) this.pasteFailed(error.message)
             else if (signal) this.pasteFailed('Couldn’t paste this page. Check the file and try again, or use Import in the library.')
             else if (input.type === 'tldraw') this.unsupportedPaste()

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { nativePaste } from './canvas-paste'
+import { nativePaste, unreadableDrawing } from './canvas-paste'
 import { mermaidSource } from './paste-diagram'
 
 test('native paste recovers JSON literals and link lists without intercepting the SDK formats', () => {
@@ -41,4 +41,21 @@ test('unrepresentable Mermaid and inputs that can load other resources stay as s
         'graph TD\nA[' + 'X'.repeat(50_000) + ']']) {
         expect(mermaidSource(source)?.supported).toBe(false)
     }
+})
+
+test('a preview file cannot replace a drawing wrapper left undecoded by the SDK', () => {
+    const files = [new File(['image'], 'preview.png', { type: 'image/png' })]
+    for (const html of ['<div data-tldraw></div>', '<div data-tldraw>one\ntwo</div>',
+        '<html><div data-tldraw="">truncated', '<DIV dir="auto" DATA-TLDRAW="">data</DIV>']) {
+        expect(unreadableDrawing({ type: 'text', subtype: 'html', data: html })).toBe(true)
+        expect(nativePaste({ files, getData: () => html } as unknown as DataTransfer)).toBeUndefined()
+    }
+    expect(unreadableDrawing({ type: 'text', subtype: 'text', data: '  <div data-tldraw>broken' })).toBe(true)
+    expect(unreadableDrawing({ type: 'error', data: null, reason: 'found tldraw data comment but could not parse' })).toBe(true)
+    for (const data of ['<div data-tldraw-tools>toolbar</div>', '<div data-other-data-tldraw>text</div>',
+        '<span>preview</span>', '&lt;div data-tldraw&gt;']) {
+        expect(unreadableDrawing({ type: 'text', subtype: 'html', data })).toBe(false)
+    }
+    expect(unreadableDrawing({ type: 'text', subtype: 'text', data: 'Write <div data-tldraw>' })).toBe(false)
+    expect(unreadableDrawing({ type: 'error', data: null, reason: 'error reading clipboard data' })).toBe(false)
 })

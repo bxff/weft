@@ -194,7 +194,7 @@ const guestOverrides: TLUiOverrides = {
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
 import { canCut, PAPER_PRO_SCREEN_WIDTH, StudioController, type DeviceTextConflict, type NotebookPage, type PageGeometry } from './controller'
-import { nativePaste } from './canvas-paste'
+import { nativePaste, unreadableDrawing } from './canvas-paste'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { pageWidthCamera, restorePageCamera } from './page-camera'
@@ -223,10 +223,7 @@ const editorOptions: Partial<TldrawOptions> = {
         // of the editable selection it already decoded from the same paste.
         const drawing = content.sources?.find(source => source.type === 'tldraw')
         if (drawing && content.type === 'files') return { type: 'tldraw', content: drawing.data, point: content.point }
-        // The SDK only supplies a reason string for a broken data-tldraw
-        // envelope. Leave generic HTML and file read errors alone.
-        if (content.sources?.some(source => source.type === 'error' &&
-            /^(found tldraw |failed to decompress version \d+ clipboard data)/.test(source.reason))) {
+        if (content.sources?.some(unreadableDrawing)) {
             controllers.get(editor)?.unsupportedPaste()
             return false
         }

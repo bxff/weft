@@ -1,7 +1,8 @@
-import { assertNoOpaqueRootText, imageCorners, RmDocument } from '@weft/rm-format'
+import { assertNoOpaqueRootText, RmDocument } from '@weft/rm-format'
 import { applyOps, hasUnresolvedLayer, type ApplyResult, type InkTransform, type NativeReplacement, type LocalOp } from './apply-ops'
 import { checkText, requireTextLayout, textFits } from './page-text'
 import { itemRefKey, type ItemRef, type OverlayDocument } from './types'
+import { validPlacement } from './image-publication'
 
 type PageView = { revision: string; doc: RmDocument; overlay: OverlayDocument }
 
@@ -97,7 +98,7 @@ export class OfflineSession {
     private validate(op: LocalOp) {
         if (op.type === 'insert-image') {
             if (!op.file?.byteLength) throw Error('An image requires its file')
-            if (!imageCorners(op.vertices, [0, 1, 2, 2, 3, 0])) throw Error('Invalid image placement')
+            if (!validPlacement(op)) throw Error('Invalid image placement')
         }
         if (op.type === 'edit-root-text') {
             requireTextLayout(this.base.doc)
