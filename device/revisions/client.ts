@@ -2738,6 +2738,7 @@ export class Notebook {
     private closed = false
     private displayed: string | undefined
     private displayedRepair = 0
+    private checkedMain: { tag: string; repair: number } | undefined
     private author: string | undefined
     get editorAuthor(){ return this.author }
     private writes: Promise<unknown> = Promise.resolve()
@@ -2987,7 +2988,11 @@ export class Notebook {
     get generation(){ return this.main.generation }
     get editingScope(){ return this.active.scope }
     events(account: string) {
-        const feeds = [this.active.events(account)]
+        const displayed = this.active === this.main ? () =>
+            !this.closed && this.active === this.main && !!this.displayed &&
+            this.checkedMain?.tag === this.main.tag && this.checkedMain.repair === this.main.repairCount &&
+            !this.editorUpdate() : undefined
+        const feeds = [this.active.events(account, displayed)]
         // A private branch can be archived without a change to its pages.
         if (this.active !== this.main && this.catalogue) feeds.push(this.catalogue.events(account))
         return feeds
@@ -3248,6 +3253,7 @@ export class Notebook {
     async sync(_live=this.library,signal?:AbortSignal){return this.syncEditor(_live,signal)}
     async pull(_inline=true,signal?:AbortSignal){
         this.checkOpen()
+        this.checkedMain = undefined
         await this.active.pull(signal)
     }
 
@@ -3292,6 +3298,9 @@ export class Notebook {
     }
     async exchangeEditor(_live=this.library,signal?:AbortSignal):Promise<string[]>{
         this.checkOpen()
+        // A failed authority check can leave the last good inventory in
+        // memory. Never suppress a new retry against that earlier view.
+        this.checkedMain = undefined
         const stream=this.active
         if(this.preview) await stream.pull(signal)
         else {
@@ -3309,6 +3318,10 @@ export class Notebook {
         if(!this.preview && !stream.connection.guest) stream.maintain()
         const separate=stream.log.separate()
         const pending=new Set(stream.log.pending())
+        // A verified inventory can still leave a page waiting on an older PDF
+        // or a native dependency. Reuse the checks from this exchange only.
+        if (stream === this.main) this.checkedMain = !pending.size && !separate.length
+            ? { tag: stream.tag, repair: stream.repairCount } : undefined
         if(!pending.size) return separate
         // A save can change more than one page. Keep unaffected pages
         // usable and show the relevant inputs only on the affected page.

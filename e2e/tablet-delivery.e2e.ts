@@ -595,6 +595,122 @@ timed('a finished native pen save reaches the browser during an unrelated burst'
     })
 })
 
+timed('moving one stroke confirms once even when the notification overtakes its receipt', async ({ page, link }) => {
+    timed.setTimeout(60_000)
+    const notices: string[] = []
+    await page.exposeFunction('sawNotice', (value: string) => { notices.push(value) })
+    // Observe the real, authenticated stream alongside the app. No fake
+    // frames or inventory responses. A silent stream must fail the test.
+    await page.addInitScript(() => {
+        const original = window.fetch
+        window.fetch = async (...args) => {
+            const response = await original(...args)
+            if (response.ok && response.url.endsWith('/events')) {
+                const reader = response.clone().body!.pipeThrough(new TextDecoderStream()).getReader()
+                const browser = window as Window & { sawNotice(value: string): void }
+                void (async () => {
+                    let buffer = ''
+                    while (true) {
+                        const { value, done } = await reader.read()
+                        if (done) return
+                        const events = (buffer + value).split('\n\n')
+                        buffer = events.pop()!
+                        for (const event of events) {
+                            const token = /^data: changed (\d+\.\d+\.[0-9a-f]{64})$/.exec(event)?.[1]
+                            if (token) browser.sawNotice(token)
+                        }
+                    }
+                })().catch(() => {}) // navigation aborts the stream
+            }
+            return response
+        }
+    })
+    await liveNotebook(page, link, async ({ canvas, file, refreshes, index }) => {
+        const directory = directoryId(page)
+        const synced = page.getByText('Synced with Weft.', { exact: true })
+        const x = canvas.x + canvas.width / 2, y = canvas.y + 230
+        await page.keyboard.press('d')
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        await page.mouse.move(x + 90, y + 30, { steps: 5 })
+        const saved = page.waitForRequest(r => notebookAppend(r, directory))
+        await page.mouse.up()
+        const book = (await saved).url().slice(0, -'append'.length)
+        const agreement = (tag?: string) => page.waitForResponse(r =>
+            r.url() === book + 'agreement' && r.ok() && (!tag || r.request().postDataJSON().tag === tag))
+        const initial = agreement()
+        await expect.poll(() => pens(readFileSync(file)).length).toBe(1)
+        await expect(synced).toBeVisible()
+        await initial
+        const requests: string[] = []
+        page.on('request', request => {
+            const path = new URL(request.url()).pathname
+            if (notebookAppend(request, directory)) requests.push('append')
+            if (path.endsWith('/inventory')) requests.push(path.includes(directory) ? 'directory' : 'notebook')
+        })
+        await page.keyboard.press('v')
+        for (const [rtt, concurrent] of [[0, false], [160, false], [0, true]] as const) {
+            // On the shaped link the notification arrives while the regular
+            // exchange is still fetching the inventory. Include maintenance
+            // and both directions on both connections, up to the comparison.
+            link.shape(rtt, 5000)
+            await page.keyboard.press('ControlOrMeta+a')
+            const box = (await page.locator('.tl-shape[data-shape-type=draw]').boundingBox())!
+            const cx = box.x + box.width / 2, cy = box.y + box.height / 2
+            await page.mouse.move(cx, cy)
+            await page.mouse.down()
+            await page.mouse.move(cx + 18, cy + 6, { steps: 5 })
+            let release!: () => void
+            const pause = new Promise<void>(resolve => { release = resolve })
+            let version = '', tag = ''
+            await page.route(book + 'inventory', async route => {
+                const response = await route.fetch()
+                const view = await response.json()
+                tag = view.tag
+                version = [view.generation, response.headers()['x-weft-revision'], tag].join('.')
+                await pause
+                await route.fulfill({ response })
+            }, { times: 1 })
+            const before = pens(readFileSync(file))[0]!.points[0]!
+            const count = refreshes().length
+            requests.length = 0
+            notices.length = 0
+            const sent = link.sentBytes(), received = link.receivedBytes()
+            try {
+                await page.mouse.up()
+                await expect.poll(() => notices.includes(version)).toBe(true)
+                await expect.poll(() => refreshes().length).toBe(count + 1)
+                if (concurrent) {
+                    const extra = penDocument(RmDocument.parse(readFileSync(file)))
+                    writeFileSync(file + '.pen', extra)
+                    renameSync(file + '.pen', file)
+                    index(extra)
+                    await expect.poll(() => notices.some(value => value !== version)).toBe(true)
+                }
+            } finally { release() }
+            const checked = agreement(concurrent ? undefined : tag)
+            if (concurrent) await expect(page.locator('.tl-shape[data-shape-type=draw]')).toHaveCount(2)
+            await expect(synced).toBeVisible()
+            await (await checked).finished()
+            const up = link.sentBytes() - sent, down = link.receivedBytes() - received
+            console.log('short move', rtt, 'ms RTT, HTTP bytes up/down', up, down, requests)
+            expect(requests.filter(r => r === 'append')).toHaveLength(1)
+            if (!concurrent) {
+                expect(requests.filter(r => r === 'directory')).toHaveLength(1)
+                expect(requests.filter(r => r === 'notebook')).toHaveLength(1)
+                // Includes the device status heartbeat when it overlaps.
+                expect(up + down).toBeLessThan(20 * 1024)
+            } else {
+                expect(requests.filter(r => r === 'notebook').length).toBeGreaterThanOrEqual(2)
+            }
+            const after = pens(readFileSync(file))
+            expect(after).toHaveLength(concurrent ? 2 : 1)
+            expect(after.some(line => line.points[0]!.x > before.x)).toBe(true)
+            expect(pens(await exported(page))).toEqual(after)
+        }
+    })
+})
+
 timed('live latency from pen up to native reload and from tablet save to browser paint', async ({ page, link }) => {
     timed.setTimeout(100_000)
     await liveNotebook(page, link, async ({ root, file, health, canvas, index, indexed, refreshes, exited }) => {

@@ -271,11 +271,12 @@ export async function authority(tx: SQL, ctx: PackContext, stream: string, gener
   if (write && ctx.via !== "share") {
     await tx`INSERT INTO pack_streams(user_id,stream) VALUES(${ctx.user},${stream}) ON CONFLICT DO NOTHING`;
   }
-  const [row] = await tx`SELECT shared,shared_closed,shared_snapshot,share_generation,revision FROM pack_streams
+  const [row] = await tx`SELECT shared,shared_closed,shared_snapshot,share_generation,revision,encode(tag,'hex') AS tag FROM pack_streams
     WHERE user_id=${ctx.user} AND stream=${stream}`;
   if (ctx.via === "share" && (!row?.shared || row.shared_closed || Number(row.share_generation) !== generation) ||
       write && (row?.shared_closed || row?.shared_snapshot && Number(row.revision) > 0)) fail(403, "Access denied");
-  return { generation: row?.shared ? Number(row.share_generation) : generation, revision: Number(row?.revision ?? 0) };
+  return { generation: row?.shared ? Number(row.share_generation) : generation, revision: Number(row?.revision ?? 0),
+    tag: row?.tag as string | undefined | null };
 }
 
 async function publish(tx: SQL, user: string, stream: string, charge: Charge, growth: number,

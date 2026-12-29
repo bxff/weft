@@ -6,9 +6,11 @@ export type EventFeed = {
     id: string
     signal: AbortSignal
     open(signal: AbortSignal): Promise<Response>
+    covers?(token: string): boolean
 }
 type Notice = 'live' | 'changed' | 'down'
-type Report = (notice: Notice) => void
+type Report = (notice: Notice, token?: string) => void
+const tagged = /^data: changed ((?:0|[1-9]\d{0,15})\.(?:0|[1-9]\d{0,15})\.[0-9a-f]{64})$/
 
 // A request timeout left on the fetch would also interrupt a healthy long
 // response. Arm an inactivity timer instead, renewed by valid frames only.
@@ -27,28 +29,36 @@ async function receive(feed: EventFeed, lifetime: AbortSignal, report: Report) {
         reader = response.body.getReader()
         signal.addEventListener('abort', release, { once: true })
         const decoder = new TextDecoder('utf-8', { fatal: true })
-        let pending = '', event: Notice | undefined
+        let pending = '', event: Notice | undefined, token: string | undefined
         while (!signal.aborted) {
             const { value, done } = await reader.read()
             if (done || signal.aborted || value.length > 65536) return
             const lines = (pending + decoder.decode(value, { stream: true })).split('\n')
             pending = lines.pop()!
             if (pending.length > 256) return
-            let notice: Notice | undefined
+            let notice: Notice | undefined, single: string | undefined
             for (const raw of lines) {
                 const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
-                if (line === 'data: changed') event = 'changed'
+                const match = tagged.exec(line)
+                if (line === 'data: changed' || match) {
+                    token = event ? undefined : match?.[1]
+                    event = 'changed'
+                }
                 else if (line === ': connected' || line === ': keepalive') event ??= 'live'
                 else if (line) return
                 else {
+                    // A coalesced burst may contain a different or legacy
+                    // invalidation. Only a single change can be redundant.
+                    if (event === 'changed') single = notice === 'changed' ? undefined : token
                     if (notice !== 'changed') notice = event ?? notice
                     event = undefined
+                    token = undefined
                 }
             }
             if (notice) {
                 clearTimeout(alarm)
                 alarm = setTimeout(cancel, 35_000)
-                report(notice)
+                report(notice, single)
             }
         }
     } finally {
@@ -77,9 +87,10 @@ async function withSlot(signal: AbortSignal, open: () => Promise<void>) {
 async function follow(feed: EventFeed, signal: AbortSignal, update: Report) {
     const id = 'weft-events/' + feed.id
     let tabs: BroadcastChannel | undefined
-    const publish: Report = notice => {
+    const publish: Report = (notice, token) => {
         if (signal.aborted) return
-        update(notice)
+        update(notice, token)
+        // Other tabs can run older readers and have their own receipts.
         tabs?.postMessage(notice)
     }
     const lead = async () => {
@@ -114,12 +125,12 @@ async function follow(feed: EventFeed, signal: AbortSignal, update: Report) {
     finally { tabs.close() }
 }
 
-export function watchChanges(feeds: EventFeed[], account: AbortSignal, changed: () => void, ready: (live: boolean) => void) {
+export function watchChanges(feeds: EventFeed[], account: AbortSignal, changed: (covered?: () => boolean) => void, ready: (live: boolean) => void) {
     const stop = new AbortController()
     const live = new Set<EventFeed>()
     for (const feed of feeds) {
         const signal = AbortSignal.any([feed.signal, account, stop.signal])
-        const update: Report = notice => {
+        const update: Report = (notice, token) => {
             if (signal.aborted) return
             const was = live.has(feed)
             if (notice === 'down') live.delete(feed)
@@ -127,7 +138,12 @@ export function watchChanges(feeds: EventFeed[], account: AbortSignal, changed: 
             if (was !== live.has(feed)) ready(live.size === feeds.length)
             // The first complete frame closes the gap between taking a
             // snapshot and registering its subscription, even on takeover.
-            if (notice === 'changed' || !was && notice === 'live') changed()
+            if (!was && notice !== 'down') changed()
+            else if (notice === 'changed') {
+                const covered = token && feed.covers ? () =>
+                    !signal.aborted && live.has(feed) && !!feed.covers?.(token) : undefined
+                if (!covered?.()) changed(covered)
+            }
         }
         void follow(feed, signal, update).catch(() => {}).finally(() => {
             if (live.delete(feed) && !stop.signal.aborted && !account.aborted) ready(false)

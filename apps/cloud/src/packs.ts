@@ -76,21 +76,23 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
 
   const get = req.method === "GET";
   const post = req.method === "POST";
-  const view = <T>(fn: (tx: SQL, state: {generation: number; revision: number}) => Promise<T>) =>
+  const view = <T>(fn: (tx: SQL, state: StreamState) => Promise<T>) =>
     ctx.transaction(false, async (tx, _, generation) =>
       fn(tx, await authority(tx, ctx, stream, generation)), stream);
   if (op === "inventory" && get) {
-    return view(async (tx, { generation }) => {
+    return view(async (tx, { generation, revision }) => {
       const state = await inventory(tx, ctx.user, stream);
       const want = recent(req.headers.get("x-weft-have"), state.have);
       const page = want && await read(tx, ctx.user, stream, want, false);
       const reply = json({ generation, ...state, ...(page && { page }) });
       reply.headers.set("x-weft-inline", "1");
+      reply.headers.set("x-weft-revision", String(revision));
       return reply;
     });
   }
   if (op === "events" && get) {
-    return events(req.signal, ctx.user, stream, () => view(async (_, state) => state.revision));
+    return events(req.signal, ctx.user, stream, () => view(async (_, state) => state),
+      req.headers.get("accept") === "text/event-stream; weft=revision");
   }
   if (op === "agreement" && post) {
     if (ctx.via === "share" || !owner(ctx) && !["device", "apikey"].includes(ctx.via)) denied();
@@ -194,8 +196,10 @@ export function notifyChanges(user: string, stream?: string) {
   }
 }
 
-async function events(signal: AbortSignal, user: string, stream: string, current: () => Promise<number>) {
-  let revision = await current();
+type StreamState = Awaited<ReturnType<typeof authority>>;
+
+async function events(signal: AbortSignal, user: string, stream: string, current: () => Promise<StreamState>, tagged: boolean) {
+  let { revision } = await current();
   if (signal.aborted) return new Response(null, { status: 204 });
   let stop: () => void, cancelled = false;
   const body = new ReadableStream<Uint8Array>({
@@ -230,10 +234,14 @@ async function events(signal: AbortSignal, user: string, stream: string, current
         try {
           const next = await current();
           if (done) return;
-          changed = next !== revision;
+          changed = next.revision !== revision;
           if (changed || performance.now() - last >= 9500) {
-            controller.enqueue(Buffer.from(changed ? "data: changed\n\n" : ": keepalive\n\n"));
-            revision = next;
+            // Identify an already verified inventory without adding a database
+            // read. Repackaging changes the revision even if the tag is stable.
+            const hint = tagged && isId(next.tag) && Number.isSafeInteger(next.generation) &&
+              Number.isSafeInteger(next.revision) ? ` ${next.generation}.${next.revision}.${next.tag}` : "";
+            controller.enqueue(Buffer.from(changed ? `data: changed${hint}\n\n` : ": keepalive\n\n"));
+            revision = next.revision;
             last = performance.now();
           }
         } catch {

@@ -651,6 +651,29 @@ test("corrupt ciphertext fails closed and header-only reads never touch bodies",
   await json("read", { want: [all(a.writer)] }, 500);
 });
 
+test("opt-in stream hints identify the exact inventory under the same authority", async () => {
+  const abort = new AbortController();
+  try {
+    const response = await route(new Request(api(stream, "events"), {
+      signal: abort.signal, headers: { accept: "text/event-stream; weft=revision" },
+    }));
+    const reader = response.body!.getReader();
+    const frame = async () => new TextDecoder().decode((await reader.read()).value);
+    expect(await frame()).toBe(": connected\n\n");
+    const saves = [save(a, stream, 1), save(b, stream, 1)];
+    for (const [i, edit] of saves.entries()) {
+      await append([edit]);
+      const inventory = await route(new Request(api(stream, "inventory")));
+      const revision = inventory.headers.get("x-weft-revision");
+      expect(revision).toBe(String(i + 1));
+      const { generation, tag } = await inventory.json() as { generation: number; tag: string };
+      expect(await frame()).toBe(`data: changed ${generation}.${revision}.${tag}\n\n`);
+    }
+    await sql`UPDATE accounts SET enabled=false WHERE user_id='alice'`;
+    expect((await reader.read()).done).toBe(true);
+  } finally { abort.abort(); }
+}, 6_000);
+
 test("stream events observe committed changes only and end on revocation", async () => {
   const abort = new AbortController();
   const listen = (ctx: PackContext) => route(new Request(api(stream, "events"), { signal: abort.signal }), ctx);
