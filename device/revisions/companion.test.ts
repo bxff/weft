@@ -1549,7 +1549,10 @@ test('idle tablets compare the same saves and publish a reusable checkpoint only
 for (const scenario of ['small', 'large', 'concurrent'] as const)
 test(`idle tablets replace an obsolete formatting checkpoint once with ${scenario} history`, () =>
     trial(async ({ cloud, tablet, peer, sync, intercept }) => {
-        const edits = scenario === 'large' ? 4 : 0
+        // One inline content edit keeps the competing writer below both
+        // checkpoint thresholds but gives the directory time to load before
+        // local replay. That path can restart without an initial exchange.
+        const edits = { small: 0, large: 4, concurrent: 1 }[scenario]
         const old = JSON.parse(readFileSync(new URL('./previous-format.fixture.json', import.meta.url), 'utf8')) as {
             saves: unknown[]; checkpoint: string; parts: Record<string, string>
         }
