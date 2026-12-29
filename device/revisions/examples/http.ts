@@ -143,11 +143,7 @@ function listen(port: number, authenticate: (token: string) => ReturnType<typeof
             const id = url.pathname.split('/')[3] ?? ''
             if (token !== cache.token) cache = { token, session: new ScriptSession() }
             try {
-                return await cache.session.use(id, async store => {
-                    const library = await open(store, req.signal)
-                    try { return await handle(req, url, library) }
-                    finally { library.close() }
-                })
+                return await cache.session.useLibrary(id, open, req.signal, library => handle(req, url, library))
             } catch (error) {
                 const status = (error as { status?: number })?.status
                 if (status === 423) return json({ error: 'Open this item on your tablet to sync it' }, status)

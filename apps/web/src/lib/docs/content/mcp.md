@@ -11,7 +11,7 @@ For computer use on a reMarkable, developers can install [`weft-tablet`](/docs/t
 
 ## Available tools
 
-Weft starts with eight read tools. Use `--write` to add seven page tools. A writer with access to the whole library gets eight more tools for organising files and folders, including Trash.
+Weft starts with eight read tools. Use `--write` to add seven page tools. A writer with access to the whole library gets nine more tools for organising files and folders, including Trash.
 
 | Tool | What the agent can do | Access |
 | --- | --- | --- |
@@ -33,6 +33,7 @@ Weft starts with eight read tools. Use `--write` to add seven page tools. A writ
 | [`create_notebook`](/docs/mcp-reference#library) | Create a blank notebook in My files or a folder. | Library write |
 | [`create_folder`](/docs/mcp-reference#library) | Create a folder, including a subfolder. | Library write |
 | [`move_item`](/docs/mcp-reference#library) | Move a file or folder within the library. | Library write |
+| [`move_items`](/docs/mcp-reference#library) | Move up to 127 files and folders together. | Library write |
 | [`move_to_trash`](/docs/mcp-reference#library) | Move a file or folder to Weft Trash. | Library write |
 | [`list_trash`](/docs/mcp-reference#library) | See which items can be restored. | Library write |
 | [`restore_item`](/docs/mcp-reference#library) | Put an item back in its original folder. | Library write |
@@ -46,11 +47,11 @@ The [MCP reference](/docs/mcp-reference) lists each tool’s inputs. For the edi
 The examples use macOS or Linux and [Node.js](https://nodejs.org/) 22.2 or later. Install [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) and list the pens. This command works offline once you’ve installed Weft.
 
 ```sh
-npm install --global @bxff/weft@0.1.19
+npm install --global @bxff/weft@0.1.22
 weft tool get_brushes
 ```
 
-If you see a list starting with `fineliner`, the CLI is ready. You can also run `npx -y @bxff/weft@0.1.19 tool get_brushes` without a global install.
+If you see a list starting with `fineliner`, the CLI is ready. You can also run `npx -y @bxff/weft@0.1.22 tool get_brushes` without a global install.
 
 ## Choose a notebook
 
@@ -78,7 +79,7 @@ export WEFT_DOCUMENT_ID="NOTEBOOK_UUID"
 printf '{"document":"%s"}\n' "$WEFT_DOCUMENT_ID" | weft tool list_pages
 ```
 
-The CLI supports 22 of the 23 tools. Only `apply_preview` needs a running MCP connection to remember the preview. In a shell, [preview and save the same edit](/docs/mcp-reference#preview-and-save) by passing the same file to `preview_ops` and then to `weft tool --write apply_ops`.
+The CLI supports 23 of the 24 tools. Only `apply_preview` needs a running MCP connection to remember the preview. In a shell, [preview and save the same edit](/docs/mcp-reference#preview-and-save) by passing the same file to `preview_ops` and then to `weft tool --write apply_ops`.
 
 ## Connect your client
 

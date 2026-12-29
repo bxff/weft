@@ -107,6 +107,8 @@ Run `list_documents` with an unrestricted writer. Choose a notebook, PDF or fold
 
 The root folder uses `""`. Moving a folder carries its children. A folder can’t move inside itself or one of its children.
 
+For several files in one folder, use `move_items` with the same fields except for `document`. Pass 1–127 distinct IDs as `documents`. Weft checks all of them and moves them together. A successful response confirms the change in Weft. The tablet and reMarkable desktop app receive it separately.
+
 If the directory changes or the connection drops, list the items again. The move may already have landed. Check both folders before sending a new request.
 
 ## Undo a move to Trash

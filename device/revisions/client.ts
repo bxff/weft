@@ -482,7 +482,21 @@ export function apiAccess(secret: string, relay: string) {
 export class ScriptSession {
     private storage = new MemoryStorage()
     private document = ''
+    private directory?: string
     private active = 0
+
+    // Keep only the encrypted directory log hot. Recover authenticates and
+    // refreshes on every call, including after another writer moves an item.
+    async useLibrary<T>(document: string, open: ReturnType<typeof apiAccess>, signal: AbortSignal,
+        action: (library: Library) => Promise<T>) {
+        return this.use(document, async store => {
+            const library = await open(store, signal)
+            this.directory = library.id
+            try { return await action(library) }
+            finally { library.close() }
+        })
+    }
+
     async use<T>(document: string, action: (store: MemoryStorage) => Promise<T>) {
         // Repeated create requests use the same route for different documents.
         if (document && (document === 'new' || this.document !== document)) {
@@ -492,12 +506,12 @@ export class ScriptSession {
         this.active++
         try { return await action(this.storage) }
         finally {
-            if (!--this.active && this.document === '*') this.trim()
+            if (!--this.active && (this.document === '*' || this.document === 'new')) this.trim()
         }
     }
 
     private trim() {
-        LocalLog.dropScriptCache(this.storage)
+        LocalLog.dropScriptCache(this.storage, this.directory)
         this.document = ''
     }
 }
