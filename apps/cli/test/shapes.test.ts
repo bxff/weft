@@ -413,7 +413,8 @@ test('an accepted solid with separate edge passes survives a fresh read and comp
         // Native coordinates are immutable. A position edit uses fresh
         // compact lines at the requested offset, including for an old page.
         const moved = write({ type: 'update_shape', shapeId, x: 10 }).shapes[0]!
-        expect(moved.x).toBeCloseTo(old.x + 10, 4)
+        expect(old.x).toBe(0)
+        expect(moved.x).toBeCloseTo(10, 4)
         expect(moved.bounds!.left).toBeCloseTo(old.bounds!.left + 10, 2)
         expect(moved.strokeIds).toHaveLength(text ? 7 : 3)
         expect(moved.strokeIds.every(id => !old.strokeIds.includes(id))).toBe(true)
