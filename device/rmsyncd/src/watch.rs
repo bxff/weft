@@ -45,7 +45,7 @@ pub fn start(state: &AppState) -> notify::Result<notify::RecommendedWatcher> {
                     if !publish
                         || !path
                             .strip_prefix(&watched)
-                            .is_ok_and(|name| store.installed_page_event(name))
+                            .is_ok_and(|name| store.published_event(name))
                     {
                         store.native_write(doc);
                     }
