@@ -7,7 +7,7 @@ import { rasterizePaperProInk } from '@weft/rm-ink/paper-pro'
 import { addInkGroup } from '../../../../fixtures/text-group'
 import { strokesFor } from './strokes'
 
-function savedPage(hidden: number | number[], dx?: number) {
+function savedPage(mark: number | number[], dx?: number, glyphBelowTile = false) {
     const authorUuid = '3613d8fe-efa4-4d6d-9169-3ab7426b0ee2'
     const doc = RmDocument.empty(authorUuid)
     if (dx !== undefined) createRootText(doc)
@@ -35,16 +35,16 @@ function savedPage(hidden: number | number[], dx?: number) {
     const far = dx === -240 ? 1200 : 920
     draw(outer.nodeId, far, PenColor.RED)
     const child = addInkGroup(doc, authorUuid, outer.nodeId)
-    child.visible = lww(child.nodeId, false)
-    if (typeof hidden === 'number') {
-        draw(child.nodeId, hidden, PenColor.RED)
+    child.visible = lww(child.nodeId, glyphBelowTile)
+    if (typeof mark === 'number') {
+        draw(child.nodeId, mark, PenColor.RED)
     } else {
         const stub = draw(child.nodeId, 30, PenColor.RED)
         const { line: _, ...fields } = stub
         doc.blocks[doc.blocks.indexOf(stub)] = {
             ...fields, type: 'sceneGlyphItem', glyph: {
                 kind: 'glyphRange', start: 0, length: 1, text: 'x', color: PenColor.GREEN,
-                rectangles: hidden.map(x => ({ x, y: 40, w: 16, h: 12 })),
+                rectangles: mark.map(x => ({ x, y: glyphBelowTile ? 1250 : 40, w: 16, h: 12 })),
             },
         }
     }
@@ -53,7 +53,7 @@ function savedPage(hidden: number | number[], dx?: number) {
     return RmDocument.parse(doc.serialize())
 }
 
-test('hidden ink and highlight bounds inherit their group placement before tile selection', () => {
+test('ink and highlight bounds inherit their group placement before tile selection', () => {
     // Top-left crops from saved scene rendering. The outer group has no visible
     // ink on this tile. Entering it changes which backdrop the final erase restores.
     const blue = 'e516fc7853efed409788a222c076c4062599770544614d4a679bfd1736172e71'
@@ -62,6 +62,8 @@ test('hidden ink and highlight bounds inherit their group placement before tile 
         [savedPage(900, -240), blue], [savedPage(650, 240), white],
         [savedPage([915, 30]), blue], [savedPage([810]), white],
         [savedPage([569.875], 240), blue], [savedPage([570], 240), white],
+        // Visible child below the tile. Its parent spans the tile in both axes.
+        [savedPage([360], undefined, true), blue], [savedPage([915], undefined, true), white],
     ] as const) {
         const strokes = strokesFor(page)
         expect(strokes).toHaveLength(4)

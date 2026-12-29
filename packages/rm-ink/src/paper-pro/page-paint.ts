@@ -24,7 +24,7 @@ function include(box: NativeRasterRegion, part: NativeRasterRegion, dx = 0, dy =
 export function walkPagePaint(root: Group, paint: (
     group: Group, id: CrdtId, item: Exclude<SceneItem, Group>, snapshot?: Snapshot,
 ) => Line | NativeRasterRegion | undefined, enter?: (child: Group) => boolean,
-    hiddenOffset?: (group: Group, id: CrdtId) => { dx: number; dy: number } | undefined,
+    savedOffset?: (group: Group, id: CrdtId) => { dx: number; dy: number } | undefined,
 ) {
     const seen = new Set<Group>()
     let snapshot: Snapshot | undefined
@@ -50,11 +50,12 @@ export function walkPagePaint(root: Group, paint: (
                 visit(item, depth + 1, bounds, boundsOnly)
                 continue
             }
-            if (boundsOnly) {
-                // A hidden item has no live shape. Resolve its saved placement without
-                // asking the paint callback to emit it or open a new snapshot.
-                if (!bounds) continue
-                const offset = hiddenOffset?.(group, id)
+            const mark = boundsOnly ? undefined : paint(group, id, item, snapshot)
+            if (!mark) {
+                // The line-only view omits highlight paint. The saved rectangles
+                // can still admit an ancestor even when their own tile is culled.
+                if (!bounds || (!boundsOnly && item.kind !== 'glyphRange')) continue
+                const offset = savedOffset?.(group, id)
                 if (item.kind === 'line' && item.points.length) {
                     include(bounds, paperProTileBounds(item), offset?.dx, offset?.dy)
                 } else if (item.kind === 'glyphRange') {
@@ -64,8 +65,6 @@ export function walkPagePaint(root: Group, paint: (
                 }
                 continue
             }
-            const mark = paint(group, id, item, snapshot)
-            if (!mark) continue
             pending = false
             if (bounds && (!('kind' in mark) || mark.points.length))
                 include(bounds, 'kind' in mark ? paperProTileBounds(mark) : mark)
