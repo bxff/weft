@@ -1,4 +1,4 @@
-import { expect, type Page } from '@playwright/test'
+import { expect, webkit, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -57,7 +57,7 @@ test('an unresolved style reports a missing dependency and leaves the library us
 // The first page has two format markers. Its closing origin names a clock
 // from another writer. The returned page keeps the opening marker as a
 // one-clock deletion. Both paint plain AB, but their histories differ.
-for (const name of ['format-origin', 'format-origin-reopened']) test(`editable label preserves ${name} across a browser return`, async ({ page, browser }) => {
+for (const name of ['format-origin', 'format-origin-reopened']) test(`editable label preserves ${name} across a browser return`, async ({ page, browser, baseURL }) => {
     const key = await createLibrary(page)
     const buffer = await readFile(`fixtures/${name}.rm`)
     const column = (doc: RmDocument) => rootTextIdentity(doc.rootTextBlock, doc.authorTable())
@@ -93,8 +93,10 @@ for (const name of ['format-origin', 'format-origin-reopened']) test(`editable l
     expect(marks.length).toBeGreaterThan(0)
     await button(page, 'Close').click()
 
-    // A fresh profile must recover the label as editable text from the relay.
-    const peer = await browser.newPage()
+    // Use a second engine when available. Rounding the positions of the
+    // earlier letters differently used to erase and replace their native IDs.
+    const second = process.env.WEFT_LABEL_PEER === 'webkit' ? await webkit.launch({ channel: '' }) : browser
+    const peer = await second.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
     try {
         await login(peer)
         await unlock(peer, key)
@@ -117,7 +119,10 @@ for (const name of ['format-origin', 'format-origin-reopened']) test(`editable l
         await openNotebook(page, name)
         await expect(label(page)).toHaveText('Inky')
         expect(await inspect(page)).toEqual(revised)
-    } finally { await peer.close() }
+    } finally {
+        await peer.close()
+        if (second !== browser) await second.close()
+    }
 })
 
 test('shortcuts cannot edit a small page while its first font is loading', async ({ page }) => {

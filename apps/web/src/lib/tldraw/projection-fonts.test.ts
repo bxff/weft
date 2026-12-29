@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { editorAssets } from './editor-assets'
-import { ProjectionFontLoader, projectionFontKey, type ProjectionFamily } from './projection-fonts'
+import { ProjectionFontLoader, type ProjectionFamily } from './projection-fonts'
+import { projectionFontKey } from './richtext-projection'
 
 // Depending on the Bun version, ?inline yields a file path or the same data URL as Vite.
 const fonts = { ...editorAssets.fonts }
@@ -105,4 +106,32 @@ test('reuses a loaded browser face without registering another', async () => {
     expect(await new ProjectionFontLoader(fonts).ensure('mono:bold', doc)).not.toBeNull()
     expect(loads()).toBe(0)
     expect(faces.size).toBe(1)
+})
+
+// Recorded Range measurements for the same text in a 106 px wide SDK box.
+// Both engines split it into the same glyphs but disagree about their origins.
+test('the same edit in WebKit and Chromium keeps native glyph positions and unchanged ink', async () => {
+    const { doc } = browserFaceHarness()
+    const loader = new ProjectionFontLoader(fonts)
+    const face = (await loader.ensure('draw', doc))!
+    const starts = [0, 14.625, 29.4375, 45.140625, 56.875, 71.125, 86.609375]
+    function measure(engine: 'webkit' | 'chromium', align: string, word = 'BeaconQ') {
+        const webkit = engine === 'webkit'
+        const y = webkit ? -0.078125 : 0
+        const offset = align === 'center' ? 0.572 : align === 'end' ? 1.144 : 0
+        const spans = [...word].map((text, i) => ({
+            text, sourceIndex: i, font: face, fontSize: 24, baseline: y + 24, y,
+            x: webkit ? Math.floor(offset + starts[i]!) : Math.floor(offset * 64) / 64 + starts[i]!,
+            w: webkit ? 15 : 14.6, h: webkit ? 32.15625 : 32,
+        }))
+        loader.place(spans, { align, left: 0, top: 0, width: 106, lineHeight: 32, scale: 1 })
+        return spans.map(({ x, w, baseline }) => [x, w, baseline])
+    }
+    for (const align of ['start', 'center', 'end']) {
+        expect(measure('webkit', align)).toEqual(measure('chromium', align))
+    }
+    const kept = measure('webkit', 'start')
+    expect(kept.map(cell => cell[0])).toEqual(starts)
+    expect(kept.slice(0, 6).map(([x, , y]) => [x, y]))
+        .toEqual(measure('chromium', 'start', 'Beacon').map(([x, , y]) => [x, y]))
 })

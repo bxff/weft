@@ -1,30 +1,62 @@
+import { document_pages } from '../../../device/target/revisions/weft_revisions.js'
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
-import { createServer, type IncomingMessage } from 'node:http'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { homedir } from 'node:os'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { initSync } from '../../../device/target/revisions/weft_revisions.js'
-import { catalogue, libraries, LibraryError, readAsset, readPaper, uuid } from './mac-library'
-import { archiveSheet, check, maxDraftBytes, openSheet, saveSheet, sendSheet } from './mac-drafts'
+import { catalogue, libraries, LibraryError, readAsset, readPaper, uuid, type MacPaper } from './mac-library'
+import { check, detachedDraft, maxDraftBytes, openSheet, resolveDraft, saveSheet, sendSheet } from './mac-drafts'
 
 const cli = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../dist/' : './', import.meta.url))
 const types: Record<string, string> = {
-    '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
+    '.json': 'application/json', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
     '.wasm': 'application/wasm', '.png': 'image/png', '.svg': 'image/svg+xml', '.woff': 'font/woff',
     '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.txt': 'text/plain',
 }
 const limit = 'This request is too large for the Mac companion.'
 const denied = 'Run the Terminal command again to reopen Weft.'
-const csp = [
+const policy = [
     "default-src 'none'", "connect-src 'self' blob: data:", "script-src 'self' 'wasm-unsafe-eval'",
     "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:", "font-src 'self' data: blob:",
-    "frame-src https://weft.page/mac-editor http://localhost:*/mac-editor http://127.0.0.1:*/mac-editor",
-    "worker-src 'self' blob:", "frame-ancestors 'none'", "form-action 'none'", "base-uri 'none'",
+    "worker-src 'self' blob:", "form-action 'none'", "base-uri 'none'",
 ].join('; ')
+
+function headers(res: ServerResponse, frames: string) {
+    res.setHeader('Content-Security-Policy', policy + '; ' + frames)
+    res.setHeader('Cache-Control', 'no-store')
+    res.setHeader('Referrer-Policy', 'no-referrer')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
+}
+
+// Only the two static trees and their common revision engine are public.
+// The per-run origin is substituted in HTML, never taken from a request.
+async function assets(name: 'mac' | 'mac-editor') {
+    const dir = join(cli, name)
+    const shell = await readFile(join(dir, 'index.html'), 'utf8')
+    if (!shell.includes('__WEFT_PEER_ORIGIN__')) throw Error('Reinstall Try Weft to restore the local editor.')
+    return async (req: IncomingMessage, res: ServerResponse, peer: string) => {
+        const path = req.url ?? ''
+        if (req.method !== 'GET') return res.writeHead(404).end()
+        if (path === (name === 'mac' ? '/' : '/mac-editor')) {
+            return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+                .end(shell.replace('__WEFT_PEER_ORIGIN__', 'http://' + peer))
+        }
+        const file = path.slice(1)
+        const type = types[extname(file)]
+        if (!type || !/^\/(?:[\w-]+\/)*[\w.-]+\.[a-z0-9]+$/i.test(path)) return res.writeHead(404).end()
+        try {
+            const bytes = await readFile(join(file === 'weft_revisions_bg.wasm' ? cli : dir, file))
+            if (file.startsWith('assets/')) res.setHeader('Cache-Control', 'private, max-age=31536000, immutable')
+            res.writeHead(200, { 'Content-Type': type }).end(bytes)
+        } catch { res.writeHead(404).end() }
+    }
+}
 
 async function payload(req: IncomingMessage, max: number) {
     check(req.headers['content-type'] === 'application/json')
@@ -41,8 +73,7 @@ async function payload(req: IncomingMessage, max: number) {
     return value as Record<string, string>
 }
 
-// WebKit scopes the embedded editor cache to the top-level origin, port
-// included. Remember only the OS-assigned port. A fresh key protects each run.
+// Keep the previous library address if available. A new key protects each launch.
 async function localPort(home: string) {
     const dir = join(home, 'Library/Caches/page.weft.mac')
     const path = join(dir, 'port')
@@ -61,12 +92,26 @@ async function localPort(home: string) {
 
 export async function startMac(home: string, readOnly: boolean) {
     home = await realpath(home)
-    const web = join(cli, 'mac')
-    await readFile(join(web, 'index.html'))
+    const libraryAssets = await assets('mac')
+    const editorAssets = await assets('mac-editor')
     initSync({ module: await readFile(join(cli, 'weft_revisions_bg.wasm')) })
     const key = randomBytes(32).toString('hex')
     const roots = new Map<string, string>()
-    const opened = new Map<string, string>()
+    // One receipt per exact opening. Keep the source for first-save races
+    // within a smaller budget. An evicted source needs a fresh matching read.
+    type Opening = { photos: Map<string, string> | undefined; pdfHash: string | undefined; paper: MacPaper | undefined }
+    const opened = new Map<string, Opening>()
+    function remember(id: string, paper: MacPaper) {
+        opened.delete(id)
+        opened.set(id, { photos: paper.native?.photos, pdfHash: paper.pdfHash, paper: readOnly ? undefined : paper })
+        if (opened.size > 256) opened.delete(opened.keys().next().value!)
+        let count = 0, bytes = 0
+        for (const entry of [...opened.values()].reverse()) {
+            if (!entry.paper) continue
+            bytes += entry.paper.ink.length + entry.paper.content.length
+            if (++count > 8 || bytes > 72 * 1024 * 1024) entry.paper = undefined
+        }
+    }
     async function api(action: string, req: IncomingMessage) {
         const data = await payload(req, action === 'save' ? maxDraftBytes : 4096)
         if (action === 'profiles') {
@@ -86,38 +131,67 @@ export async function startMac(home: string, readOnly: boolean) {
         if (action === 'document') return { content: (await readPaper(root, doc)).content.toString('base64') }
         check(typeof page === 'string' && uuid.test(page))
         const sheet = { home, root, doc, page }
-        const id = [profile, doc, page].join('/')
+        // A newer reader does not invalidate another tab's first edit.
+        // The persisted version still serializes competing writes.
+        const opening = (base: string) => [profile, doc, page, base].join('/')
         if (action === 'page') {
-            const result = await openSheet(sheet, readOnly)
-            opened.set(id, result.base)
+            let paper!: MacPaper
+            let result: Awaited<ReturnType<typeof openSheet>>
+            try {
+                result = await openSheet(sheet, readOnly, value => { paper = value })
+            } catch (error) {
+                // A sheet may still be listed after its local ink was evicted.
+                // Never grant an opening receipt for a detached preview.
+                if (paper || !(error instanceof LibraryError)) throw error
+                const draft = await detachedDraft(sheet)
+                if (!draft) throw error
+                const { content } = await readPaper(root, doc)
+                if (!document_pages(content).includes(page)) throw error
+                return { ...draft, state: 'detached', content: content.toString('base64') }
+            }
+            remember(opening(result.base), paper)
             return result
         }
-        check(opened.has(id), 'Reopen the page first.')
+        check(typeof data.base === 'string', 'Reopen the page first.')
+        const id = opening(data.base)
+        const current = opened.get(id)
+        check(current, 'Reopen the page first.')
+        opened.delete(id)
+        opened.set(id, current)
         if (action === 'asset') {
+            const pdf = data.name === 'pdf'
+            const expected = pdf ? current.pdfHash : current.photos?.get(data.name!)
+            check(expected && (!pdf || expected === data.pdfHash),
+                'The page changed. Refresh before loading its background.')
             const bytes = await readAsset(root, doc, page, data.name!)
-            if (data.name === 'pdf') {
-                check(createHash('sha256').update(bytes).digest('hex') === data.pdfHash,
-                    'The PDF changed. Refresh the page before drawing.')
-            }
+            check(createHash('sha256').update(bytes).digest('hex') === expected,
+                'The background changed. Refresh the page before drawing.')
             return bytes
         }
         check(!readOnly && typeof version === 'string', 'This session is read-only.')
         switch (action) {
             case 'save':
-                check(data.base === opened.get(id), 'The page changed. Refresh before saving.')
-                return saveSheet(sheet, version, { base: data.base!, ink: data.ink!, overlay: data.overlay! })
+                return saveSheet(sheet, version, { base: data.base, ink: data.ink!, overlay: data.overlay! }, current.paper)
             case 'archive':
-                await archiveSheet(sheet, version)
+            case 'copy':
+                check(data.confirm === (action === 'copy' ? 'copy-strokes' : 'archive-draft'), 'Confirm the desktop copy first.')
+                await resolveDraft(sheet, version, data.base, action)
                 return {}
             case 'send':
                 check(data.confirm === 'send-page', 'Confirm the page before sending it.')
-                await sendSheet(sheet, version)
+                await sendSheet(sheet, version, undefined, data.base)
                 return {}
             default: throw new LibraryError('Unknown action.')
         }
     }
 
-    let host: string
+    let host: string, editorHost: string
+    // The editor gets no API handler, launch key, library paths or CORS grant.
+    const editor = createServer((req, res) => {
+        if (!host || !editorHost || req.headers.host !== editorHost) return res.writeHead(403).end()
+        headers(res, "frame-src 'none'; frame-ancestors http://" + host)
+        return editorAssets(req, res, host)
+    })
     const unopened = new Set<Socket>()
     const pending = new Set<Promise<unknown>>()
     const server = createServer(async (req, res) => {
@@ -127,12 +201,8 @@ export async function startMac(home: string, readOnly: boolean) {
                 .end(JSON.stringify({ error: denied }))
         }
         const path = req.url ?? ''
-        res.setHeader('Content-Security-Policy', csp)
-        res.setHeader('Cache-Control', 'no-store')
-        res.setHeader('Referrer-Policy', 'no-referrer')
-        res.setHeader('X-Content-Type-Options', 'nosniff')
-        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
-        if (!host || req.headers.host !== host) return res.writeHead(403).end()
+        if (!host || !editorHost || req.headers.host !== host) return res.writeHead(403).end()
+        headers(res, "frame-ancestors 'none'; frame-src http://" + editorHost + '/mac-editor')
         if (req.method === 'POST' && path.startsWith('/api/')) {
             res.setHeader('Content-Type', 'application/json')
             if (req.headers.origin !== 'http://' + host || req.headers.authorization !== 'Bearer ' + key) {
@@ -156,19 +226,15 @@ export async function startMac(home: string, readOnly: boolean) {
             }
             return
         }
-        const file = path === '/' ? 'index.html' : path.slice(1)
-        const type = types[extname(file)]
-        if (req.method !== 'GET' || !type || !/^(?:[\w-]+\/)*[\w.-]+\.[a-z0-9]+$/i.test(file)) {
-            return res.writeHead(404).end()
-        }
-        try {
-            const bytes = await readFile(join(file === 'weft_revisions_bg.wasm' ? cli : web, file))
-            res.writeHead(200, { 'Content-Type': type }).end(bytes)
-        } catch { res.writeHead(404).end() }
+        return libraryAssets(req, res, editorHost)
     })
     server.on('connection', socket => {
         unopened.add(socket)
         socket.once('close', () => unopened.delete(socket))
+    })
+    server.once('close', () => {
+        editor.close()
+        editor.closeAllConnections()
     })
     async function stop() {
         const closed = new Promise<void>(resolve => server.close(() => resolve()))
@@ -193,10 +259,23 @@ export async function startMac(home: string, readOnly: boolean) {
         })
         server.listen(preferred.port ?? 0, '127.0.0.1')
     })
+    try {
+        editorHost = await new Promise<string>((resolve, reject) => {
+            editor.once('error', reject)
+            editor.listen(0, '127.0.0.1', () => {
+                const address = editor.address()
+                if (!address || typeof address === 'string') return reject(Error('Could not open local editor.'))
+                resolve('127.0.0.1:' + address.port)
+            })
+        })
+    } catch (error) {
+        await stop()
+        throw error
+    }
     if (preferred.path) {
         await writeFile(preferred.path, String(port), { flag: 'wx', mode: 0o600 }).catch(() => {})
     }
-    return { server, stop, url: 'http://' + host! + '/#' + key }
+    return { server, stop, editorOrigin: 'http://' + editorHost, url: 'http://' + host! + '/#' + key }
 }
 
 export async function runMac(args: string[]) {

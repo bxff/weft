@@ -209,6 +209,7 @@ export interface NotebookPage {
         saved?: Pick<TLInstance, 'stylesForNextShape' | 'opacityForNextShape' | 'isToolLocked'> & { tool: string }
     } | undefined
     camera?: import('./page-camera').PageCamera | undefined
+    initialFocus?: { x: number; y: number } | undefined
     templates?: {
         current: string
         readOnly?: boolean
@@ -227,6 +228,8 @@ export interface NotebookPage {
     asset(name: string, signal?: AbortSignal): Promise<Uint8Array | undefined>
     assetFingerprint?(name: string): string | undefined
     photos?: { missing: boolean }
+    /** Mac handoff can carry existing photos only at their exact original placements. */
+    lockNativePhotos?: boolean
     /** A merge preview must show the complete page before it can be approved. */
     requireFullPreview?: boolean
     status(message: 'saving' | 'saved' | { error: string }): void
@@ -360,22 +363,20 @@ export class StudioController {
         }
         editor.registerExternalAssetHandler('url', null)
         editor.registerExternalAssetHandler('file', null)
+        // A Mac draft can itself be the review surface for a merged
+        // drawing. Check admission before either editor becomes usable.
+        if (notebook.requireFullPreview) {
+            if (this.session.document.rootTextBlock && !this.session.visibleText) throw Error('Incomplete text preview')
+            this.previewPhotos = []
+        }
         if (notebook.preview) {
             editor.registerExternalContentHandler('tldraw', null)
             editor.registerExternalContentHandler('files', null)
             editor.registerExternalContentHandler('text', null)
-            if (notebook.requireFullPreview) {
-                if (this.session.document.rootTextBlock && !this.session.visibleText) throw Error('Incomplete text preview')
-                this.previewPhotos = []
-            }
             this.renderInitial()
             void this.settleDeviceFonts()
             editor.updateInstanceState({ isReadonly: true })
-            if (this.previewPhotos) {
-                const photos = this.previewPhotos
-                this.previewPhotos = undefined
-                await Promise.all(photos.map(load => load()))
-            }
+            if (this.previewPhotos) await this.loadPreviewPhotos()
             return !this.disposed && notebook.current()
         }
         editor.registerExternalContentHandler('tldraw', input => this.paste(input))
@@ -407,6 +408,13 @@ export class StudioController {
             ? await this.stageInitialInk() : undefined
         if (this.disposed || !notebook.current()) return false
         this.renderInitial(prepared)
+        if (this.previewPhotos) {
+            await this.loadPreviewPhotos()
+            if (this.disposed || !notebook.current()) return false
+            // ImageLoads reports failures through a callback. Resolving its
+            // promise alone does not prove every placement is readable.
+            if (this.failedImages.get().size) throw Error('Incomplete photo preview')
+        }
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
         void this.settleDeviceFonts()
@@ -947,6 +955,7 @@ export class StudioController {
     /** Create the ink + overlay shapes for the current session state. Caller
      *  owns the remote() wrapper (so it composes inside onPatch). */
     private renderSceneShapes(unreadable = this.unreadableShapes(), loose?: Set<string>, prepared?: InitialInk): void {
+        if (this.previewPhotos && unreadable.size) throw Error('Incomplete shape preview')
         const _t = performance.now()
         const _lap = (l: string) =>
             console.debug(`weft:render ${l} +${(performance.now() - _t).toFixed(0)}ms`)
@@ -1433,7 +1442,7 @@ export class StudioController {
                 if (item.kind === 'image' && live.type === 'image') {
                     const frame = imageFrame(item)
                     if (!frame) continue
-                    const readOnly = !!frame.mesh || !!this.paintColors?.opaqueImages.has(crdtIdKey(itemId))
+                    const readOnly = !!this.opts.notebook.lockNativePhotos || !!frame.mesh || !!this.paintColors?.opaqueImages.has(crdtIdKey(itemId))
                     const lockChanged = readOnly !== (live.meta.weftReadOnlyNative === true)
                     const geometry = this.nativeImageGeometry(frame, off, live)
                     const asset = live.props.assetId ? this.editor.getAsset(live.props.assetId) : undefined
@@ -1498,7 +1507,7 @@ export class StudioController {
                 record.y += off.dy * RM_SCALE
                 record.meta = { ...record.meta, rmArgb, weftAnchorX: off.dx, weftAnchorY: off.dy }
             }
-            if (record.type === 'image' && this.paintColors?.opaqueImages.has(crdtIdKey(itemId))) {
+            if (record.type === 'image' && (this.opts.notebook.lockNativePhotos || this.paintColors?.opaqueImages.has(crdtIdKey(itemId)))) {
                 record.isLocked = true
                 record.meta = { ...record.meta, weftReadOnlyNative: true }
             }
@@ -1535,6 +1544,7 @@ export class StudioController {
         if (records.length) {
             const shapes = records.map(({ shape }) => shape)
             const room = this.editor.options.maxShapesPerPage - this.editor.getCurrentPageShapeIds().size
+            if (this.previewPhotos && shapes.length > room) throw Error('Incomplete ink preview')
             if (localPhoto) this.editor.markHistoryStoppingPoint('insert photo')
             this.editor.createShapes(shapes)
             if (room > 0 && shapes.length > room) {
@@ -1658,6 +1668,12 @@ export class StudioController {
             },
         ])
         return assetId
+    }
+
+    private async loadPreviewPhotos() {
+        const photos = this.previewPhotos!
+        this.previewPhotos = undefined
+        await Promise.all(photos.map(load => load()))
     }
 
     private previewPhotos: (() => Promise<void> | undefined)[] | undefined

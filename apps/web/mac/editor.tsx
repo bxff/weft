@@ -1,11 +1,12 @@
 import { createRoot, type Root } from 'react-dom/client'
 import { RmDocument } from '@weft/rm-format'
+import { penToBrush } from '@weft/rm-ink/pure'
 import { hasUnresolvedLayer, type PageJournal } from '@weft/sync-engine'
 import { applyOps } from '../../../packages/sync-engine/src/apply-ops'
 import { parseTextPage } from '../../../packages/sync-engine/src/page-text'
 import { sameBytes } from '../../../packages/sync-engine/src/storage'
 import { isPageOverlay } from '../../../packages/sync-engine/src/types'
-import { valid_asset_filename, valid_image } from '../../../device/target/revisions/weft_revisions.js'
+import { desktop_photos_unchanged, valid_asset_filename, valid_image } from '../../../device/target/revisions/weft_revisions.js'
 import type { NotebookPage, StudioController } from '../src/lib/tldraw/controller'
 import { preparePage, ready, type PageInput, type Actions, type Sheet } from './page'
 
@@ -43,6 +44,8 @@ export function draftJournal(input: Pick<PageInput, 'page' | 'ink' | 'overlay' |
             const before = JSON.stringify(shapes)
             const bindings = applyOps(next, shapes, ops, { authorUuid })
             const bytes = next.serialize()
+            if (!desktop_photos_unchanged(ink, bytes))
+                throw Error('Existing photos are locked on this Mac. The drawing has not changed.')
             const saved = parseTextPage(bytes, inkOnly)
             if (!sameBytes(bytes, saved.serialize())) throw Error('The native page did not round-trip.')
             const after = JSON.stringify(shapes)
@@ -120,7 +123,8 @@ function notebookPage(input: Sheet & Actions): NotebookPage {
         if (!input.readOnly) input.status({ error: 'This page has native records that Mac drafts can only display.' })
     }
     return {
-        journal: { ...journal, source }, paper,
+        journal: { ...journal, source }, paper, lockNativePhotos: true, requireFullPreview: true,
+        initialFocus: input.focus,
         preview: journal.doc.readOnly || hasUnresolvedLayer(journal.doc),
         current: () => !signal.aborted,
         async asset(name, request) {
@@ -160,6 +164,23 @@ function blockImageImports(host: HTMLElement, page: NotebookPage, signal: AbortS
     }, options)
 }
 
+// Reject definite overflow before mounting SDK controls or constructing
+// thousands of draw records. Count a lower bound. An attached projection
+// replaces its native marks, a detached one displays both. Highlights,
+// groups and the native text column still face the exact admission checks.
+function checkCapacity({ doc, overlay }: PageJournal, limit: number) {
+    if (doc.blocks.length + overlay.shapes.length <= limit) return
+    let count = 0
+    for (const shape of overlay.shapes) {
+        if (shape.kind !== 'group') count++
+        if (shape.state === 'live') for (const part of shape.rendered) count -= part.items.length
+    }
+    for (const [, mark] of doc.tree().walk()) {
+        if (mark.kind === 'image' || mark.kind === 'line' && mark.points.length && penToBrush(mark.tool)) count++
+    }
+    if (count > limit) throw Error('This drawing has too many marks to display the full page. Download the drawing or reopen it in reMarkable.')
+}
+
 export async function mountCanvas(host: HTMLElement, input: Sheet & Actions) {
     const stop = new AbortController()
     const signal = AbortSignal.any([stop.signal, input.signal])
@@ -172,17 +193,21 @@ export async function mountCanvas(host: HTMLElement, input: Sheet & Actions) {
     }
     try {
         signal.throwIfAborted()
-        const [{ TldrawApp }] = await Promise.all([import('../src/lib/tldraw/TldrawApp'), ready()])
+        const [{ TldrawApp }, { weftRendererOptions }] = await Promise.all([
+            import('../src/lib/tldraw/TldrawApp'), import('../src/lib/tldraw/renderer-options'), ready(),
+        ])
         const notebook = notebookPage({ ...input, signal })
         signal.throwIfAborted()
+        checkCapacity(notebook.journal, weftRendererOptions.options.maxShapesPerPage)
         await new Promise<void>((resolve, reject) => {
-            const failed = (message: string) => {
+            const failed = () => {
+                const message = 'Weft couldn’t display the full page. Your drawing is unchanged. Refresh to try again.'
                 notebook.status({ error: message })
                 reject(Error(message))
             }
             signal.addEventListener('abort', () => reject(signal.reason), { once: true })
             notebook.ready = resolve
-            root = createRoot(host, { onUncaughtError: () => failed('Could not display this page.') })
+            root = createRoot(host, { onUncaughtError: failed })
             root.render(<TldrawApp inline pageId={input.page} notebook={notebook} menuTarget={input.menuTarget}
                 onController={next => { controller = next }} failed={failed} />)
         })
@@ -196,6 +221,7 @@ export async function mountCanvas(host: HTMLElement, input: Sheet & Actions) {
         }, { signal })
         input.signal.addEventListener('abort', dispose, { once: true, signal: stop.signal })
         return {
+            readOnly: !!(input.readOnly || notebook.preview),
             async flush() {
                 signal.throwIfAborted()
                 if (!controller) throw Error('The editor is not available.')

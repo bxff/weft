@@ -1,4 +1,4 @@
-import { DEFAULT_EMBED_DEFINITIONS, iconTypes, type TLUiAssetUrlOverrides } from 'tldraw'
+import { DEFAULT_EMBED_DEFINITIONS, iconTypes, LANGUAGES, type TLUiAssetUrlOverrides } from 'tldraw'
 import sprite from '@tldraw/assets/icons/icon/0_merged.svg?url'
 import mono from '../../../static/fonts/projection/WeftOverlayMono.woff?inline'
 import monoItalic from '../../../static/fonts/projection/WeftOverlayMonoItalic.woff?inline'
@@ -20,6 +20,10 @@ import drawItalicBold from '../../../static/fonts/projection/WeftOverlayDrawBold
 // The canvas and the tablet ink renderer use the same bundled outlines.
 // Once the editor loads, changing a label never needs a font download.
 export const editorAssets = {
+    // The Mac package supplies every locale alongside the editor.
+    ...(import.meta.env.WEFT_MAC_EDITOR === '1' && {
+        translations: Object.fromEntries(LANGUAGES.map(({ locale }) => [locale, '/translations/' + locale + '.json'])),
+    }),
     icons: Object.fromEntries(iconTypes.map((name) => [name, `${sprite}#${name}`])),
     // Weft does not offer embeds. Empty URLs stop the SDK preloading their menu icons.
     embedIcons: Object.fromEntries(DEFAULT_EMBED_DEFINITIONS.map(({ type }) => [type, ''])),

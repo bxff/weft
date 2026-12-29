@@ -1,6 +1,6 @@
 #!/bin/sh
 # Weft Mac trial launcher
-# Start the browser trial on localhost. Only verified downloads are cached.
+# Keep the verified application and runtime across browser and macOS cache cleanups.
 set -eu
 umask 077
 
@@ -16,6 +16,18 @@ download() {
     [ ! -L "$file" ] || fail 'Cannot use a linked download.'
     [ ! -e "$file" ] || [ -f "$file" ] || fail 'Check the Weft download cache.'
     if [ -f "$file" ] && verify "$file" "$3"; then return; fi
+    # Older launchers used a purgeable cache. Reuse verified bytes across
+    # upgrades without removing the originals or doubling disk use.
+    old="$legacy/$3"
+    if [ ! -e "$file" ] && [ ! -L "$legacy" ] && [ ! -L "$old" ] && [ -f "$old" ] && verify "$old" "$3"; then
+        ln "$old" "$file" 2>/dev/null || { cp "$old" "$tmp/download" && mv "$tmp/download" "$file"; }
+        verify "$file" "$3" && return
+    fi
+    # Only an explicit installation can use the network.
+    case "$0" in
+        sh|*/sh) ;;
+        *) fail 'Missing or damaged installation. Reconnect and run the install command on weft.page again.' ;;
+    esac
     printf 'Downloading %s…\n' "$1"
     case "$2" in
         http://localhost:*|http://127.0.0.1:*) curl -qfsS --noproxy '*' "$2" -o "$tmp/download" ;;
@@ -75,7 +87,8 @@ main() {
         *) fail 'Try Weft supports Apple silicon and Intel Macs.' ;;
     esac
 
-    cache="$HOME/Library/Caches/page.weft.mac"
+    legacy="$HOME/Library/Caches/page.weft.mac"
+    cache="$HOME/Library/Application Support/page.weft.mac"
     [ ! -L "$cache" ] || fail 'Cannot use a linked Weft cache.'
     mkdir -p "$cache"
     tmp=$(mktemp -d "$cache/run.XXXXXXXX")

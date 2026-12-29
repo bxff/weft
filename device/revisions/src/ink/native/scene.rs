@@ -183,10 +183,9 @@ pub(super) fn isolate_erasures<'a>(
 
 // Accept extra author declarations, but every old slot and every
 // non-author record must survive byte for byte before the new strokes.
-fn pen_tail(
+fn line_tail(
     (before, old): (&[u8], &Table),
     (scene, after, names): (&Page, &[u8], &Table),
-    installed_continuation: bool,
 ) -> Option<usize> {
     require(old.iter().all(|(k, v)| names.get(k) == Some(v)))?;
     // Adding a previously absent author can silently change an old stroke's
@@ -204,6 +203,16 @@ fn pen_tail(
         start = start.checked_sub(1)?;
     }
     require(start < scene.items.len())?;
+    Some(start)
+}
+
+fn pen_tail(
+    base: (&[u8], &Table),
+    next: (&Page, &[u8], &Table),
+    installed_continuation: bool,
+) -> Option<usize> {
+    let start = line_tail(base, next)?;
+    let scene = next.0;
     for (&id, pen) in scene.items.iter().skip(start) {
         let Value::Line((mut payload, _), time, None) = pen.value else {
             return None;
@@ -217,6 +226,34 @@ fn pen_tail(
         pen_payload(&mut payload, pen.header[2], false)?;
     }
     Some(start)
+}
+
+// Replacing a label leaves newly allocated, already erased pens in the
+// draft. Keep them as sequence anchors. The unchanged prefix, disjoint
+// ranges and full desktop edit check exclude erasures of desktop ink.
+// Only the live additions can become the projection of a copied shape.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(in crate::ink) fn added_pens(before: &[u8], after: &[u8]) -> Option<HashSet<Portable>> {
+    let names = authors(after)?;
+    let scene = Page::read(after, &Slots::new(&names, &names)?)?;
+    let start = line_tail((before, &authors(before)?), (&scene, after, &names))?;
+    let fresh: Vec<_> = scene.items.keys().skip(start).copied().collect();
+    scene.distinct(ranges(&scene.items)?)?;
+    scene.verify(&fresh, HashSet::new())?;
+    let mut added = HashSet::new();
+    for id in fresh {
+        require(id.0 != 0 && !scene.unbound.contains_key(&id))?;
+        let item = scene.items[&id];
+        match item.value {
+            Value::Empty if item.links.deleted > 0 => continue,
+            Value::Line((mut payload, _), time, None) if time == id => {
+                pen_payload(&mut payload, item.header[2], false)?;
+                added.insert((uuid(*names.get(&id.0)?), id.1));
+            }
+            _ => return None,
+        }
+    }
+    (!added.is_empty()).then_some(added)
 }
 
 // During delivery the editor may have extended the old file. Only

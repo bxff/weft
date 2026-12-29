@@ -4,6 +4,7 @@ import init, { document_pages, page_index } from '../../../device/target/revisio
 import { NotebookPdf } from '../src/lib/pdf-render'
 import type { NotebookPage } from '../src/lib/tldraw/controller'
 import { connectEditor } from './frame-host'
+import { localPeer } from './frame-port'
 
 export type PageInput = {
     doc: string
@@ -18,12 +19,14 @@ export type PageInput = {
     save: (ink: Uint8Array, overlay: Uint8Array) => Promise<void>
     status: NotebookPage['status']
     readOnly?: boolean
+    detached?: boolean
+    focus?: NotebookPage['initialFocus']
     disconnected?: () => void
 }
 
 // Only these values may cross the browser frame boundary. The desktop
 // document index, local API session and PDF file stay in the parent.
-export type Sheet = Pick<PageInput, 'page' | 'ink' | 'overlay' | 'readOnly'> & {
+export type Sheet = Pick<PageInput, 'page' | 'ink' | 'overlay' | 'readOnly' | 'focus'> & {
     source: NotebookPage['journal']['source']
     paper: NotebookPage['paper']
     legacy?: Uint8Array
@@ -52,6 +55,12 @@ export async function pageIds(content: Uint8Array) {
 export async function preparePage(input: PageInput): Promise<Sheet> {
     const { signal, content, page } = input
     signal.throwIfAborted()
+    // A legacy draft may predate this PDF remapping or even this page
+    // generation. Show the native drawing and its own overlay in isolation.
+    if (input.detached) {
+        if (!HEADER_V6.every((v, i) => input.ink[i] === v)) throw Error('This drawing cannot be previewed.')
+        return { page, ink: input.ink, overlay: input.overlay, readOnly: true, source: undefined, paper: undefined }
+    }
     if (!(await pageIds(content)).includes(page)) throw Error('The page list changed. Refresh the notebook.')
     signal.throwIfAborted()
     const file = JSON.parse(text.decode(content))
@@ -101,5 +110,5 @@ export async function preparePage(input: PageInput): Promise<Sheet> {
 export async function mountPage(host: HTMLElement, input: PageInput) {
     const sheet = await preparePage(input)
     input.signal.throwIfAborted()
-    return connectEditor(host, import.meta.env.WEFT_MAC_EDITOR_ORIGIN || 'https://weft.page', sheet, input)
+    return connectEditor(host, localPeer(), { ...sheet, focus: input.focus }, input)
 }

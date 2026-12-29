@@ -1144,7 +1144,12 @@ pub struct PageChanges {
     pub(crate) templates_only: bool,
 }
 
-fn pen_setting(key: &str) -> bool {
+/// Ignore the same pen presets when comparing page backgrounds on the desktop.
+#[cfg_attr(
+    target_arch = "wasm32",
+    wasm_bindgen::prelude::wasm_bindgen(js_name = desktop_pen_setting)
+)]
+pub fn pen_setting(key: &str) -> bool {
     if matches!(
         key,
         "LastPen" | "SecondaryPen" | "LastActiveTool" | "LastEraserTool"

@@ -19,15 +19,21 @@ async function archive(directory) {
     for (const path of files.sort()) {
         const name = 'payload/' + path.slice(directory.length + 1)
         const bytes = await readFile(path)
-        const websiteKey = process.env.PUBLIC_TLDRAW_LICENSE_KEY
-        if (websiteKey && bytes.includes(websiteKey)) throw Error('Website configuration in the local client')
+        // Only the editor bundle is licensed to include the public SDK key.
+        // The library, launcher and all other assets get no site configuration.
+        const editor = name.startsWith('payload/mac-editor/assets/') && name.endsWith('.js')
+        for (const value of [process.env.PUBLIC_CLERK_PUBLISHABLE_KEY, process.env.PUBLIC_TLDRAW_LICENSE_KEY]) {
+            if (!value || !bytes.includes(value)) continue
+            if (!editor || value !== process.env.WEFT_MAC_TLDRAW_LICENSE_KEY)
+                throw Error('Website configuration in the local client')
+        }
         await zip.add(name, new Uint8ArrayReader(bytes))
     }
     return zip.close()
 }
 
 // Build the same client for Pages and the isolated two-origin browser test.
-export async function buildCompanion(stage, origin) {
+export async function buildCompanion(stage) {
     const cwd = fileURLToPath(new URL('../', import.meta.url))
     const directory = join(stage, 'payload')
     await mkdir(directory)
@@ -36,13 +42,12 @@ export async function buildCompanion(stage, origin) {
         copy('../../device/target/revisions/weft_revisions_bg.wasm', 'weft_revisions_bg.wasm'),
         writeFile(join(directory, 'start.mjs'), "import { runMac } from './mac.mjs'\nawait runMac(process.argv.slice(2))\n"),
         copy('../cli/LICENSE', 'weft-license.txt'),
-        copy('node_modules/tldraw/LICENSE.md', 'tldraw-license.md'),
+        copy('static/licenses/tldraw.md', 'tldraw-license.md'),
     ])
     execFileSync('bun', ['build', '../cli/src/mac.ts', '--target=node', '--minify',
         '--outfile=' + join(directory, 'mac.mjs')], { cwd, stdio: 'inherit' })
     execFileSync(process.execPath, ['mac/build.mjs', directory], {
-        cwd, env: { ...process.env, WEFT_MAC_EDITOR_ORIGIN: origin },
-        stdio: 'inherit',
+        cwd, stdio: 'inherit',
     })
     return directory
 }
@@ -54,7 +59,7 @@ export async function packageMac() {
     if (!origin || !script.includes("archive=''")) throw Error('Missing Mac installer configuration')
     const stage = await mkdtemp(join(tmpdir(), 'weft-mac-'))
     try {
-        const directory = await buildCompanion(stage, origin)
+        const directory = await buildCompanion(stage)
         // A piped shell has no script file to copy. Ship the same launcher
         // inside the verified ZIP and fill in its digest at install time.
         await writeFile(join(directory, 'try-weft'), script)

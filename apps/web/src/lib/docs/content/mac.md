@@ -21,11 +21,11 @@ curl -fsSL https://weft.page/mac.sh | sh
 
 Your browser opens the library at `127.0.0.1`, a local address on your Mac. Leave Terminal open while you work. To stop Weft, wait for your draft to save and press **Control+C** in Terminal. Next time, open a new Terminal tab and type `try-weft`.
 
-The command downloads Weft and a private copy of Node.js for Apple silicon or Intel. It checks both downloads and starts a temporary web server that only this Mac can reach. It installs `~/.local/bin/try-weft` for your user account. If that directory isn’t on your path, it adds a shortcut to your Zsh or Bash profile. It doesn’t create a Mac app or run in the background.
+The command downloads Weft and a private copy of Node.js for Apple silicon or Intel. It checks both downloads and starts two temporary local servers, one for your library and one for the editor. Only this Mac can reach them. It installs `~/.local/bin/try-weft` for your user account. If that directory isn’t on your path, it adds a shortcut to your Zsh or Bash profile. It doesn’t create a Mac app or run in the background.
 
 Search for your notebook and open a page. If the desktop app has downloaded notes from more than one account, choose a library first.
 
-You need an internet connection to install or update `try-weft`. The first time you open a page, your browser loads the editor from `weft.page`. After that, `try-weft` can work offline as long as the downloads and browser cache are still available. If your browser clears the editor cache, reconnect and open the page again. If macOS clears the downloads, run the install command again.
+You need an internet connection to install or update `try-weft`. The download includes the editor, fonts and drawing engine. Even in a new browser, you can open downloaded pages, edit, save drafts and send a supported page to the desktop app while offline. Reconnect to sync with your tablet through reMarkable Cloud.
 
 ## Send a page back to your tablet
 
@@ -41,7 +41,7 @@ After you click **Refresh page** in Weft, **Seen by reMarkable** means the deskt
 
 ## Bring tablet edits into Weft
 
-Close the notebook on your tablet and let it sync. On your Mac, run **Check sync** in reMarkable. In Weft, choose **Refresh** in the library or **Refresh page** if the page is already open.
+Close the notebook on your tablet and let it sync. On your Mac, run **Check sync** in reMarkable. When you return to the Weft library, it checks for changes. If the page is already open, choose **Refresh page**.
 
 ## What you get with full Weft
 
@@ -59,9 +59,15 @@ Before you [connect your tablet](/docs#connect-your-tablet), send any drafts you
 
 ## If a page looks different
 
-**Two copies.** The page changed in reMarkable while you had a draft. Weft shows the desktop copy. Choose **Download draft** to keep your drawing as an `.rm` file. Choose **Keep desktop copy** to archive the draft and continue editing the desktop page.
+**Combined draft.** If the tablet and your Mac both changed the same page, Weft checks the original drawing saved with your draft. When the changes fit together, you can review both sets of strokes and erasures in one draft. The desktop copy stays unchanged until you confirm **Send page**.
 
-**Not saved.** Keep the tab open. Choose **Download unsaved drawing** before reloading or quitting. If another tab saved first, **Reload saved page** replaces the edits in this tab with the saved copy.
+**Two copies.** Your unsent draft opens first. On a long page, Weft brings the last edited shape into view so you can find it without scrolling. Switch between **View desktop copy** and **View Mac draft** to compare them. Both views are read-only during review. Weft leaves out any photo or background it can’t verify.
+
+Some older drafts have no saved original. If the draft contains the entire desktop drawing plus new strokes, check the background in **View desktop copy**. Choose **Copy draft strokes** if offered, then **Create local draft**. Weft keeps the old draft and brings the added strokes and their shapes onto the page you reviewed. You can edit the result before sending it.
+
+To continue with the desktop page alone, choose **Keep desktop copy**, then **Archive draft**. The earlier draft stays in the [page folder](#where-your-edits-live).
+
+**Not saved.** Keep the tab open. Choose **Download recovery file** before reloading or quitting. This keeps the native drawing, editable shapes and the versions they came from together in a JSON file. **Download unsaved drawing** exports the drawing alone. If another tab saved first, **Reload saved page** replaces the edits in this tab with the saved copy.
 
 **Review handoff.** The page changed while Weft was sending it. Leave reMarkable closed. Download the draft and [back up the page files](#where-your-edits-live) before changing anything else.
 
@@ -69,20 +75,20 @@ Before you [connect your tablet](/docs#connect-your-tablet), send any drafts you
 
 - **Send page is unavailable.** Finish **Check sync** in reMarkable, quit the app and refresh the page in Weft. If Weft still can’t verify the page, the draft stays on your Mac.
 - **The drawing only appears on your Mac.** Check that the notebook still [syncs through reMarkable](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
-- **The page opens read-only.** Weft can’t send EPUB pages or drawings that depend on photos. Older pages and PDFs with missing backgrounds may open read-only. Some paper templates are unavailable.
+- **The page opens read-only.** You can draw over a photo. Use reMarkable to add, move or delete the photo itself, then refresh the page in Weft. If a photo is missing, let the desktop app finish downloading it. EPUBs, older pages and pages with missing backgrounds may open read-only. Some paper templates are unavailable.
 
 ## Where your edits live
 
 In Finder, press **⇧⌘G** and paste `~/Library/Application Support/Weft/Mac/`. Back up this folder to keep your drafts, editable shapes and original drawings. An exported `.rm` file contains the drawing alone.
 
-If you’re recovering a page, keep the entire page folder. `draft.json` contains the editable draft. `original.rm` holds the drawing Weft first saw and `exchange.rm` holds the drawing it replaced. These can differ if the page changed during a send. A blank page may have neither file.
+If you’re recovering a page, keep the entire page folder. `draft.json` contains your draft and its editable shapes. The `.rm` file named by its SHA-256 hash is the original drawing Weft uses to combine edits. A completed send keeps the drawing it replaced in `exchange.rm`. A combined send also saves the result in `delivery.json`. Blank pages may have no previous drawing. Keep older `original.rm` files and archived drafts with the folder.
 
 ## Troubleshooting
 
 If the library is empty, open the notebook in the reMarkable desktop app and wait for the download to finish. Then choose **Refresh** in Weft.
 
-If you closed Terminal or restarted your Mac, run `try-weft`. Each launch creates a new private link. Use the new tab even if the address bar looks the same. If another session is still running, you may need to reconnect to load the editor.
+If you closed Terminal or restarted your Mac, run `try-weft`. Each launch creates a new private link. Use the new tab even if the address bar looks the same.
 
 To update `try-weft`, run the install command again. If Terminal reports an existing command or can’t add the shortcut, the install command still opens Weft in your browser.
 
-To uninstall `try-weft`, stop Weft and move `~/Library/Caches/page.weft.mac` to the Trash. Remove `~/.local/bin/try-weft` only if Weft installed it. If the installer added a shortcut, remove the line containing `alias try-weft=` from the profile it named. Your drafts stay in the separate Application Support folder. Developers can also [build from source or run in read-only mode](/docs/tools#build-try-weft).
+To uninstall `try-weft`, stop Weft and move `~/Library/Application Support/page.weft.mac` and `~/Library/Caches/page.weft.mac` to the Trash. Remove `~/.local/bin/try-weft` only if Weft installed it. If the installer added a shortcut, remove the line containing `alias try-weft=` from the profile it named. Your drafts stay in `~/Library/Application Support/Weft/Mac/`. Developers can also [build from source or run in read-only mode](/docs/tools#build-try-weft).
