@@ -8,7 +8,7 @@ import {
 } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
-import { itemRefKey } from '../../packages/sync-engine/src/types'
+import { itemRefKey, type OverlayDocument, type OverlayShape } from '../../packages/sync-engine/src/types'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { auditOverlay } from '../../packages/sync-engine/test/audit-overlay'
 import { new_catalogue, Vault } from '../target/revisions/weft_revisions.js'
@@ -577,6 +577,94 @@ test('offline tabs append independent canvas shapes to one durable editor', asyn
     waiting.close()
     fresh.close()
     reopened.close()
+})
+
+for (const gesture of ['erase', 'move']) for (const [initial, change] of [
+    ['loose', 'unrelated'], ['loose', 'claim'], ['detached', 'release'],
+    ['detached', 'same version'], ['detached', 'claim'], ['detached', 'different owner'],
+] as const) test(`delayed ${gesture} of ${initial} ink after a peer edit (${change})`, async () => {
+    const profile = newNotebookKey(relay), page = crypto.randomUUID()
+    const fresh = () => notebook(profile, new MemoryStorage(), 'online')
+    const peer = await notebook(profile)
+    const root = await peer.stage(profile.library, 'new', blankNotebook(crypto.randomUUID(), 'Ink', '', page))
+    const seed = await peer.saveOps(root, page, [canvasLabel('a'), canvasLabel('b', 'text', 30)])
+    const { overlay } = await peer.page(seed, page)
+    const first = overlay.shapes.find(s => s.shapeId === 'a')!
+    const other = overlay.shapes.find(s => s.shapeId === 'b')!
+    const ref = first.rendered[0]!.items[0]!
+    const detached = { ...first, state: 'detached' as const }
+    const owners = (shapes: OverlayShape[]) => shapes.map(({ shapeId, state, rendered }) => ({
+        shapeId, state, items: rendered.flatMap(part => part.items.map(itemRefKey)),
+    })).sort((a, b) => a.shapeId.localeCompare(b.shapeId))
+
+    // Change ownership without touching the native file. Keep deletion stamps
+    // across a later claim, just as a browser does when recreating a shape.
+    async function publish(shapes: OverlayShape[]) {
+        const parent = peer.editorTip(), key = page + '/overlay'
+        const prior = await peer.read(parent, key)
+        const { shapes: old, tombstones = {} }: OverlayDocument = JSON.parse(new TextDecoder().decode(prior))
+        for (const { shapeId } of old) {
+            if (!shapes.some(s => s.shapeId === shapeId)) tombstones[shapeId] = { ts: 10, actor: 'a' }
+        }
+        const edits = new EditSet()
+        edits.put(key, prior, encode(JSON.stringify({ shapes, tombstones })))
+        const id = await peer.saveEdit(parent, edits)
+        await peer.publish(id)
+        return id
+    }
+
+    const start = initial === 'loose' ? [] : [detached]
+    await publish(start)
+    const editor = await fresh(), journal = await editor.editorPage(page)
+    expect(owners(journal.overlay.shapes)).toEqual(owners(start))
+    const version = { ts: 11, actor: 'a' }
+    const shapes = change === 'release' ? [] : [{ ...other, version }]
+    if (change === 'same version') shapes.push(first)
+    if (change === 'claim') shapes.push({ ...first, version })
+    if (change === 'different owner') shapes.push({ ...first, version, shapeId: 'peer' })
+    const theirs = await publish(shapes)
+    const peerView = await peer.page(theirs, page)
+    expect(peerView.doc.serialize()).toEqual(journal.doc.serialize())
+    expect(owners(peerView.overlay.shapes)).toEqual(owners(change === 'same version' ? [detached, other] : shapes))
+
+    expect(editor.hasRevision(theirs)).toBe(false)
+    await editor.pull()
+    expect(editor.hasRevision(theirs)).toBe(true)
+    expect(editor.editorTip()).toBe(journal.revision)
+    const ours = await journal.commit(journal.revision, [gesture === 'erase'
+        ? { type: 'remove-ink', items: [ref] }
+        : { type: 'transform-ink', items: [{ ref, points: [], translation: { x: 13, y: 0 } }] }])
+    const before = pdfStrokes(journal.doc), after = pdfStrokes(ours.doc)
+    const touched = before.find(s => s.ref === itemRefKey(ref))!
+    const untouched = before.find(s => s.ref !== touched.ref)!
+    expect(before).toHaveLength(2)
+    expect(untouched.ref).toBe(itemRefKey(other.rendered[0]!.items[0]!))
+    expect(after.filter(s => s.ref === untouched.ref)).toEqual([untouched])
+    const changed = after.filter(s => s.ref !== untouched.ref)
+    if (gesture === 'erase') expect(changed).toEqual([])
+    else {
+        expect(changed).toEqual([{ ...touched, ref: expect.any(String), points: touched.points.map(p => ({ ...p, x: p.x + 13 })) }])
+        expect(changed[0]!.ref).not.toBe(touched.ref)
+    }
+    expect(ours.overlay.shapes).toEqual([])
+    const held = await editor.syncEditor()
+    const reader = await fresh()
+    expect(new Set(await reader.syncEditor())).toEqual(new Set(held))
+    const savedPeer = await reader.page(theirs, page), savedGesture = await reader.page(ours.revision, page)
+    expect(pdfStrokes(savedPeer.doc)).toEqual(before)
+    expect(owners(savedPeer.overlay.shapes)).toEqual(owners(peerView.overlay.shapes))
+    expect(pdfStrokes(savedGesture.doc)).toEqual(after)
+    expect(savedGesture.overlay.shapes).toEqual([])
+    if (change === 'different owner' || (initial === 'loose' && change === 'claim')) {
+        expect(held).toContain(theirs)
+        if (change === 'different owner') expect(held).toContain(ours.revision)
+    } else {
+        expect(held).toEqual([])
+        const merged = await reader.page(reader.editorTip(), page)
+        expect(pdfStrokes(merged.doc)).toEqual(after)
+        expect(owners(merged.overlay.shapes)).toEqual(owners(change === 'release' ? [] : [other]))
+        expect(auditOverlay(merged.doc, merged.overlay)).toEqual([])
+    }
 })
 
 test('a detached label follows a multi-selection erase and a peer erase in either order', async () => {
