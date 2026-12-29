@@ -53,8 +53,10 @@ export class ShapeInkProjector {
         const revision = !this.source.editor && this.source.legacyProjection
         const { previous, hatches, solids } = projectionMode(revision)
         let edgeStart: number | undefined
-        const join = { solids: solids && mayJoinPasses(shape.type, shape.props), hatches,
-            edges: hatches && edgePattern(shape.type, shape.props) ? (start: number) => { edgeStart = start } : undefined }
+        const join = {
+            solids: solids && mayJoinPasses(shape.type, shape.props), hatches,
+            ...(hatches && edgePattern(shape.type, shape.props) && { edges: (start: number) => { edgeStart = start } }),
+        }
         const legacy = previous === true || previous === 'v10' ? 'legacy' : undefined
         switch (shape.type) {
             case 'draw':
