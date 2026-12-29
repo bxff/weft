@@ -39,6 +39,8 @@ function readCase(scene: Scene & Origin & { gpu?: boolean }) {
   const { camera: v, strokes } = scene;
   if (
     !v ||
+    (scene.pan !== undefined && (!scene.pan || ![scene.pan.x, scene.pan.y].every(
+      n => Number.isFinite(n) && Math.abs(n) <= 0.5))) ||
     (v.landscape !== undefined && typeof v.landscape !== "boolean") ||
     ![v.x, v.y, v.width, v.height].every(Number.isSafeInteger) ||
     v.width < 1 ||
@@ -98,7 +100,7 @@ if (values.replay === undefined) instrument(textMode);
 const { Pen } = await import("@weft/rm-format");
 const { canRetainStroke } = await import("../../src/lib/tldraw/retained-pens");
 const { explorer, shrink } = await import("./scenes");
-const { rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProInk } = await import("@weft/rm-ink/paper-pro");
+const { paperProTileSize, rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProInk } = await import("@weft/rm-ink/paper-pro");
 const { paintReturnedInk, returnSurface } = await import("../../src/lib/tldraw/return-ink");
 if (replay?.strokes.some(({ line, argb }) => !supportsPaperProInk(line.tool, line.color, argb)))
   throw Error("Unsupported replay stroke");
@@ -109,7 +111,7 @@ const paint = compiledInk(
   ),
 );
 
-function check({ strokes, camera }: Scene, frame?: TextFrame) {
+function check({ strokes, camera, pan }: Scene, frame?: TextFrame) {
   const { width, height } = camera;
   const expected = rasterizePaperProInk(strokes, camera);
   const middle = height >> 1;
@@ -127,6 +129,18 @@ function check({ strokes, camera }: Scene, frame?: TextFrame) {
         };
       }
     }
+  }
+  // A subpixel pan moves the ink. It must never move the tile's byte
+  // addresses off the pixel grid. The compiled worker declines this view.
+  if (pan && strokes.some(({ line }) => line.tool === Pen.SHADER)) {
+    const view = { ...camera, x: camera.x + pan.x, y: camera.y + pan.y };
+    const shaderGrid = { x: Math.round(view.x), y: Math.round(view.y), ...paperProTileSize(view) };
+    const control = rasterizePaperProInk(strokes, { ...view, shaderGrid });
+    const retained = retainPaperProInk(strokes, view);
+    const issue = compare("subpixel pan", control, rasterizePaperProInk(strokes, view))
+      ?? compare("retained pan", control, retained())
+      ?? compare("repeated pan", control, retained());
+    if (issue) return issue;
   }
   // Text edits can invalidate a rectangle without changing the ink. Capture
   // from a partial paint, expand to the whole page and reuse on new backing.

@@ -165,11 +165,15 @@ The explorer varies pen samples, colour, order and zoom. It draws from all 154 p
 
 The report classifies each scene once under `novelty`. The first applicable category wins. A new decision outcome counts toward `newOutcome`, a newly entered body toward `newFunction`, and a new visit count range alone toward `newCount`. All other scenes count toward `repeated`. The first three counts add up to the number of parents on guided runs. A fresh run still measures these categories and retains no parents.
 
+The first call to an inline `sort` comparator counts as function coverage. Further calls to the same comparator earn no extra credit for their frequency. JavaScript engines can make different numbers of comparisons and still return exactly the same pixels.
+
 The report also works with `--text` and `--fresh`. It counts the loaded TypeScript modules selected in [feedback.ts](feedback.ts). A function that ran only during startup appears as unvisited. The counters do not measure the compiled worker, GPU shaders or tablet firmware.
 
 Use `--fresh` to draw every scene from scratch with the same checks. This gives rare point combinations more chances to occur. An earlier generator found a marker segment so short that adding a camera offset erased it. The worker showed the segment only when rendering part of the page. We now project each point relative to its tile and round the scaled tile bounds before adding the integer camera offset. Keep the reduced file for replay, as the same seed can produce different drawings when the generator changes.
 
 The explorer compares the full reference image with the worker output, first in one pass and then in two bands. The sheet check also tests transparency. A highlighter uses maximum coverage within a single stroke, so tracing the same loop twice within that stroke must give the same pixels. This catches a missing join even when the worker shares the reference implementation.
+
+For scenes containing Shader ink, the explorer also pans by a fraction of a pixel. The pen can move between pixels, but the tile origin must stay on a pixel boundary. The explorer compares the default grid and two retained paints with an explicitly aligned grid. It saves the pan with the drawing so a reduced case repeats the same view.
 
 A text edit can change the background under a stroke. The explorer starts the ink cache with a cropped view, paints the whole page and reuses the cache over a second crop with a different background. It checks each result against a fresh full render, including at every step in `--text` mode. A failure reports coordinates in the full image.
 

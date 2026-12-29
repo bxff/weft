@@ -292,6 +292,22 @@ test("Fineliner and Ballpoint close at the initial position with the last nib", 
   expect(paint([{ line }], view)).toEqual(frame);
 });
 
+test("Shader pans keep subpixel geometry on an integer tile grid", () => {
+  const { line } = stroke(Pen.SHADER, PenColor.BLACK);
+  line.points = [8, 24].map(x => ({ x, y: 16, width: 32, speed: 10, pressure: 128, direction: 0 }));
+  for (const landscape of [false, true]) {
+    const tile = landscape ? { width: 1080, height: 810 } : { width: 810, height: 1080 };
+    for (const d of [-0.25, -0.125, 0.125, 0.25]) {
+      for (const [x, y] of [[d, 0], [0, d]] as const) {
+        const view = { x, y, width: 32, height: 32, scale: 1, landscape };
+        const expected = rasterizePaperProInk([{ line }], { ...view, shaderGrid: { ...tile, x: 0, y: 0 } });
+        expect(expected.some(v => v !== 255)).toBe(true);
+        expect(rasterizePaperProInk([{ line }], view)).toEqual(expected);
+      }
+    }
+  }
+});
+
 test("Shader clips the triangle before stepping its edges along the tile", () => {
   // Recovered independently on all four sides of an 810 × 1080 Paper Pro tile.
   // Clamping a finished span gives a different slope in the visible rows.

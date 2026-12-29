@@ -78,8 +78,9 @@ function* layers(
   table: Uint8Array,
 ): Generator<RasterLayer> {
   const grid = camera.shaderGrid ?? {
-    x: camera.x,
-    y: camera.y,
+    // Tile spans address whole pixels. Keep the subpixel offset in the point transform.
+    x: Math.round(camera.x),
+    y: Math.round(camera.y),
     ...paperProTileSize(camera),
   };
   for (const { line, argb } of strokes) {

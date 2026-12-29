@@ -7,6 +7,7 @@ const hits: number[] = [], buckets: number[] = [];
 const sites: { file: string; line: number; column: number; kind: string; id: number; outcomes: string[] }[] = [];
 const functions: { file: string; line: number; column: number; name: string; id: number }[] = [];
 const layout = new Set<number>(), edits = new Set<number>(), entries = new Set<number>();
+const comparators = new Set<number>();
 // Classify each recorded scene once, including fresh runs that retain no parents.
 const novelty = { newOutcome: 0, newFunction: 0, newCount: 0, repeated: 0 };
 let covered = 0, textCovered = 0, editCovered = 0, functionsCovered = 0;
@@ -77,6 +78,11 @@ export function instrument(text = false) {
             entries.add(id);
             const pos = file.getLineAndCharacterOfPosition(node.getStart(file));
             const parent = node.parent;
+            // Array.sort may call a comparator a different number of times for
+            // the same input. Keep its first entry as feedback, like any body.
+            if (ts.isCallExpression(parent) && parent.arguments[0] === node &&
+                ts.isPropertyAccessExpression(parent.expression) && parent.expression.name.text === "sort")
+              comparators.add(id);
             const label = ts.isConstructorDeclaration(node) ? "constructor" : node.name?.getText(file) ??
               (ts.isVariableDeclaration(parent) || ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent)
                 ? parent.name.getText(file) : "(anonymous)");
@@ -152,7 +158,7 @@ export function record() {
         if (edits.has(i)) editCovered++;
       }
     }
-    const bit = 1 << Math.min(15, 31 - Math.clz32(count));
+    const bit = comparators.has(i) ? 1 : 1 << Math.min(15, 31 - Math.clz32(count));
     if (!((buckets[i] ?? 0) & bit)) {
       buckets[i] = (buckets[i] ?? 0) | bit;
       novel = true;

@@ -1,7 +1,7 @@
 import { END_MARKER, PaperProPen, Pen, PenColor, type Point } from "@weft/rm-format";
 import { supportsPaperProInk, type NativeCamera, type NativeStroke } from "@weft/rm-ink/paper-pro";
 
-export type Scene = { strokes: NativeStroke[]; camera: NativeCamera };
+export type Scene = { strokes: NativeStroke[]; camera: NativeCamera; pan?: { x: number; y: number } };
 // All edits are immutable. Previously interesting scenes remain usable as parents.
 export function choices(seed: number) {
   function random() {
@@ -81,7 +81,7 @@ export function explorer(seed: number, mode: "viewport" | "fixture" = "viewport"
     return color === PenColor.HIGHLIGHT ? { line, argb: int(8) ? int(2 ** 32) : 0 } : { line };
   }
 
-  return (corpus: readonly Scene[]): Scene => {
+  function draw(corpus: readonly Scene[]): Scene {
     if (!corpus.length || int(3) === 0) {
       const scale = zoom();
       const width = 97,
@@ -172,6 +172,16 @@ export function explorer(seed: number, mode: "viewport" | "fixture" = "viewport"
     const edited = strokes.slice();
     edited[i] = { ...current, line: { ...current.line, points } };
     return { camera, strokes: edited };
+  }
+
+  // Use a separate stream so requesting another view never changes a saved
+  // fixture or the next stroke. Keep the pan in the reduced replay file.
+  if (mode === "fixture") return draw;
+  const view = choices(seed ^ 0x7f4a7c15);
+  const offset = () => view.pick([0, -0.5, -0.25, -0.125, 0.125, 0.25, 0.5, view.random() - 0.5]);
+  return (corpus: readonly Scene[]): Scene => {
+    const scene = draw(corpus);
+    return { ...scene, pan: { x: offset(), y: offset() } };
   };
 }
 

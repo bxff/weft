@@ -182,6 +182,7 @@ test("body feedback retains a new function even when its caller takes the same b
         get next() { return ++this.value }
         *values() { yield this.next }
       }
+      export const sorted = (values: number[]) => values.sort((a, b) => a - b);
       export const first = (p: Pen) => p.next;
       export const second = (p: Pen) => p.next;
       export function run(fn: typeof first) {
@@ -194,16 +195,20 @@ test("body feedback retains a new function even when its caller takes the same b
     await Bun.write(driver, `
       import { coverage, instrument, record, resetHits } from ${JSON.stringify(join(import.meta.dir, "feedback.ts"))};
       instrument();
-      const { run, first, second } = await import(${JSON.stringify(source)});
+      const { run, first, second, sorted } = await import(${JSON.stringify(source)});
       resetHits();
       const results = [first, first, second, second].map(fn => [run(fn), record()]);
       run(first); run(first);
       record();
-      console.log(JSON.stringify({ results, novelty: coverage().novelty }));
+      const novelty = coverage().novelty;
+      // First enter sorted, then enter its comparator, then call it more often.
+      const sortFeedback = [[], [2, 1], [4, 3, 2, 1]].map(values => [sorted(values), record().novel]);
+      console.log(JSON.stringify({ results, novelty, sortFeedback }));
     `);
     const proc = Bun.spawnSync([process.execPath, driver]);
     expect(proc.exitCode, proc.stderr.toString()).toBe(0);
-    const { results, novelty } = JSON.parse(proc.stdout.toString());
+    const { results, novelty, sortFeedback } = JSON.parse(proc.stdout.toString());
+    expect(sortFeedback).toEqual([[[], true], [[1, 2], true], [[1, 2, 3, 4], false]]);
     expect(novelty).toEqual({ newOutcome: 1, newFunction: 1, newCount: 1, repeated: 2 });
     for (const [i, novel] of [true, false, true, false].entries()) {
       expect(results[i]).toMatchObject([[1, 2, 2], { novel, covered: 1 }]);
@@ -235,6 +240,8 @@ test("replay checks the saved scene and rejects empty input or budgets", async (
     points.splice(1);
     await Bun.write(file, JSON.stringify(scene));
     expect(run("--replay", file)).toMatchObject({ code: 0, out: "Replay matched" });
+    await Bun.write(file, JSON.stringify({ ...scene, pan: { x: -0.125, y: 0.75 } }));
+    expect(run("--replay", file).err).toContain("Expected a camera");
     const unsupported = structuredClone(scene);
     unsupported.strokes[0]!.line.tool = Pen.ERASER;
     await Bun.write(file, JSON.stringify(unsupported));
@@ -334,7 +341,8 @@ test("the guided explorer finds and reduces a discarded alpha plane", async () =
         setup(build) {
           build.onLoad({ filter: /\\/rm-ink\\/src\\/paper-pro\\/index\\.ts$/ }, () => ({
             loader: "ts",
-            contents: 'export * from "./rasterize"; import { progressivePaperProInk as paint } from "./rasterize";' +
+            contents: 'export * from "./rasterize"; export {paperProTileSize} from "./stroke-bounds";' +
+              'import { progressivePaperProInk as paint } from "./rasterize";' +
               'export const progressivePaperProInk = (strokes, view, frame) => paint(strokes, view, frame);',
           }));
         },
@@ -343,6 +351,7 @@ test("the guided explorer finds and reduces a discarded alpha plane", async () =
       Bun.spawnSync([process.execPath, "--preload", preload, command, ...args]);
     const trial = broken("--seed", "42", "--runs", "512", "--out", file);
     expect(trial.exitCode, trial.stderr.toString()).toBe(1);
+    expect(JSON.parse(trial.stderr.toString().split("\n")[0]!)).toMatchObject({ mode: "progressive" });
     const saved = await Bun.file(file).json();
     expect(saved.strokes).toHaveLength(2);
     const replay = broken("--replay", file);
