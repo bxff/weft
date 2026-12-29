@@ -119,6 +119,10 @@ impl Fixture {
     }
 
     async fn step(&mut self, worker: &mut Worker) -> io::Result<()> {
+        self.poll(worker, None).await
+    }
+
+    async fn poll(&mut self, worker: &mut Worker, root: Option<&relay::Signal>) -> io::Result<()> {
         let copy = Local {
             state: &self.state,
             writer: Some(&self.writer),
@@ -126,7 +130,7 @@ impl Fixture {
             wake: &self.signal.wake,
             deliver: true,
         };
-        worker.advance(&mut self.book, copy, &self.signal).await
+        worker.poll(&mut self.book, copy, &self.signal, root).await
     }
 
     fn interrupted(&self) -> io::Result<()> {
@@ -173,6 +177,41 @@ async fn privacy_and_free_changes_interrupt_idle_work_without_queuing_retries() 
     Ok(())
 }
 
+fn notified(signal: &relay::Signal) -> bool {
+    let waiting = signal.received.notified();
+    tokio::pin!(waiting);
+    waiting.as_mut().enable()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registered_paused_writer_records_ink_without_waking_discovery() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let mut worker = Worker::default();
+    let root = relay::Signal::new(&f.book.journal.lock().unwrap());
+    f.step(&mut worker).await?;
+    f.signal.pause(true);
+    let before = f.signal.report_state();
+    let length = f.book.journal.lock().unwrap().ids().len();
+    fs::write(f.page(), DIVERGED)?;
+    f.poll(&mut worker, Some(&root)).await?;
+    assert_eq!(f.signal.report_state(), before);
+    assert_eq!(f.book.journal.lock().unwrap().ids().len(), length + 1);
+    assert!(
+        !notified(&root),
+        "A Free hold is not a failed first publication"
+    );
+    // A missed status sample must still be delivered without another save.
+    {
+        let _busy = f.book.journal.lock().unwrap();
+        assert!(!f.signal.sample(&f.book.journal));
+    }
+    f.poll(&mut worker, Some(&root)).await?;
+    assert!(notified(&root));
+    f.poll(&mut worker, Some(&root)).await?;
+    assert!(!notified(&root));
+    Ok(())
+}
+
 #[test]
 fn a_missed_status_sample_wakes_once_even_without_a_new_receipt() -> io::Result<()> {
     let f = Fixture::new()?;
@@ -208,6 +247,52 @@ async fn a_confirmed_book_reports_the_first_local_scan_without_waiting_for_a_new
     Ok(())
 }
 
+#[test]
+fn invalid_data_diagnostics_are_redacted_and_scoped_to_notebook_updates() {
+    let mut worker = Worker::default();
+    let data = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    assert_eq!(
+        worker.reason(&data("Invalid encrypted journal at /private/document")),
+        " (Check, unclassified)"
+    );
+    let json = serde_json::from_slice::<serde_json::Value>(b"private data").unwrap_err();
+    assert_eq!(worker.reason(&json.into()), " (Check, JSON)");
+    assert_eq!(worker.reason(&invalid()), " (notebook validation)");
+    worker.pin = Some("private id".into());
+    assert_eq!(worker.reason(&data("Invalid encrypted journal")), "");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_archive_input_identifies_the_failed_retention_step() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    f.interrupted()?;
+    let content = f.state.store.xochitl_dir.join(format!("{DOC}.content"));
+    fs::hard_link(content, f._temp.path().join("alias"))?;
+    let mut worker = Worker::default();
+    let error = f.step(&mut worker).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(worker.reason(&error), " (Archive, native file)");
+    assert_eq!(fs::read(f.page())?, DIVERGED);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_page_index_is_identified_on_install_and_resume() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let mut worker = Worker::default();
+    let tree = f.state.store.xochitl_dir.join(".tree");
+    let ambiguous = format!("{DOC}/{PAGE}.rm").repeat(2);
+    fs::write(&tree, &ambiguous)?;
+    for label in [" (Install, page index)", " (Resume, page index)"] {
+        let error = f.step(&mut worker).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(worker.reason(&error), label);
+        assert_eq!(fs::read(&tree)?, ambiguous.as_bytes());
+        worker.failure.as_mut().unwrap().retry_at = Instant::now();
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replaced_source_and_its_pen_saves_are_retained_separately() -> io::Result<()> {
     for kind in ["pdf", "epub"] {
@@ -219,10 +304,9 @@ async fn a_replaced_source_and_its_pen_saves_are_retained_separately() -> io::Re
         for (source, pen) in [(b"replaced", INSTALLED), (b"changed!", DIVERGED)] {
             fs::write(&path, source)?;
             fs::write(f.page(), pen)?;
-            assert_eq!(
-                f.step(&mut worker).await.unwrap_err().kind(),
-                io::ErrorKind::InvalidData
-            );
+            let error = f.step(&mut worker).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(worker.reason(&error), " (Capture, source mismatch)");
             assert!(!f.signal.recording.load(Acquire));
             assert_eq!(fs::read(&path)?, source);
             assert!(fs::read(f.page())? == pen);
@@ -290,6 +374,7 @@ async fn failed_replay_is_quiet_until_real_change_and_keeps_all_versions() -> io
     let mut worker = Worker::default();
     let error = f.step(&mut worker).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(worker.reason(&error), " (Resume, journal validation)");
     let at = worker.failure.as_ref().unwrap().retry_at;
     assert!(at > Instant::now() + Duration::from_secs(90));
     assert!(f.book.stamps.is_empty());
@@ -567,8 +652,8 @@ async fn changing_ink_during_capture_retries_without_another_file_event() -> io:
     assert!(fs::read(f.page())? == DIVERGED);
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     let mut worker = Worker {
-        pin: None,
         failure: Some(Failure::new(None, input, error.kind(), None)),
+        ..Worker::default()
     };
     // No file notification or repair sweep. The short retry alone must wake us.
     tokio::time::timeout(Duration::from_secs(2), worker.wait(&f.signal))
@@ -733,6 +818,52 @@ async fn confirming_an_exact_local_echo_also_installs_an_independent_peer_edit()
     assert!(fs::read(f.page())? == f.projection);
     assert!(FileStamp::from_metadata(&path.symlink_metadata()?).unwrap() == before);
     assert!(!f.book.journal.lock().unwrap().needs_install(&f.writer));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_receipt_cannot_release_the_capture_wake_or_hide_another_status_event() -> io::Result<()>
+{
+    let mut f = Fixture::new()?;
+    let mut worker = Worker::default();
+    let root = relay::Signal::new(&f.book.journal.lock().unwrap());
+    f.step(&mut worker).await?;
+    f.signal.pause(true);
+    fs::write(f.page(), DIVERGED)?;
+    f.step(&mut worker).await?;
+    {
+        let mut log = f.book.journal.lock().unwrap();
+        f.signal.wait_for_capture(Some(&log));
+        let before = log.progress();
+        let count = log.ids().len();
+        let inventory = log.inventory();
+        log.confirm(&inventory)?;
+        assert!(log.progress() > before);
+        assert_eq!(log.ids().len(), count);
+        assert!(!f.signal.registration_changed(&log, &f.book.library));
+    }
+    for _ in 0..8 {
+        f.poll(&mut worker, Some(&root)).await?;
+        assert!(!notified(&root));
+    }
+    // Another writer may have posted a wake already. Never drain it.
+    root.received.notify_one();
+    f.poll(&mut worker, Some(&root)).await?;
+    assert!(notified(&root));
+    fs::write(
+        f.state.store.xochitl_dir.join(format!("{DOC}.pagedata")),
+        b"Blank\n",
+    )?;
+    f.poll(&mut worker, Some(&root)).await?;
+    assert!(notified(&root));
+    let count = f.book.journal.lock().unwrap().ids().len();
+    fs::write(
+        f.state.store.xochitl_dir.join(format!("{DOC}.pagedata")),
+        b"Another\n",
+    )?;
+    f.poll(&mut worker, Some(&root)).await?;
+    assert!(f.book.journal.lock().unwrap().ids().len() > count);
+    assert!(!notified(&root));
     Ok(())
 }
 

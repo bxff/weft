@@ -533,6 +533,13 @@ impl Runs<'_> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Projection {
+    pub(super) intact: bool,
+    pub(super) ignored: BTreeSet<Key>,
+    pub(super) omitted: Vec<u8>,
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Text<'a> {
     shell: Shell<'a>,
@@ -541,6 +548,48 @@ pub(super) struct Text<'a> {
 }
 
 impl<'a> Text<'a> {
+    // Only a complete observed column can show where the author placed
+    // a new command relative to unchanged letters. Sending the command
+    // alone loses the distinction between a snapshot and a later edit.
+    pub(super) fn introduces_format(&self, old: &Self) -> bool {
+        self.future_marks().any(|id| !old.runs.0.contains_key(&id))
+    }
+
+    pub(super) fn future_marks(&self) -> impl Iterator<Item = Key> + '_ {
+        self.runs.0.values().filter_map(|r| {
+            let Links {
+                id, left, right, ..
+            } = r.links;
+            (matches!(r.format, Some(1..=4)) && (left.1 >= id.1 || right.1 >= id.1)).then_some(id)
+        })
+    }
+
+    // A previous writer could send [open, close] for both [open, A, close]
+    // and [A, open, close]. A sparse change proves the original order only
+    // with the literal that one of the two commands actually surrounds.
+    pub(super) fn witnessed_marks(&self, table: &Table, complete: bool, marks: &mut BTreeSet<Key>) {
+        if complete {
+            marks.extend(self.future_marks());
+            return;
+        }
+        if self.future_marks().next().is_none() || self.runs.stored(table) {
+            return;
+        }
+        let spans = self.spans().collect();
+        for id in self.future_marks() {
+            let run = &self.runs.0[&id];
+            let origins = [run.links.left, run.links.right];
+            if origins.into_iter().any(|origin| {
+                origin != END
+                    && origin.1 < id.1
+                    && covering(&spans, origin)
+                        .is_some_and(|body| !self.runs.0[&body].value.is_empty())
+            }) {
+                marks.insert(id);
+            }
+        }
+    }
+
     // A first pen save can split runs at existing insertions and write the
     // previously implicit default width. Check the characters and origins.
     pub(super) fn reflow_of(&self, old: &Self) -> bool {
@@ -939,6 +988,35 @@ impl<'a> Text<'a> {
         output
     }
 
+    // Restore the exact rejected row into the merge input. Its author
+    // slots belong to the checkpoint, so apply the same dictionary as
+    // for visible rows. A later observation can refer to the row or
+    // supply the missing origin and make it necessary again.
+    pub(super) fn reinstate(&mut self, bytes: &'a [u8], slots: &Slots) -> Option<Key> {
+        let close = Run::read(bytes, slots)?;
+        let Links {
+            id, left, right, ..
+        } = close.links;
+        let prior = self.runs.0.get(&(id.0, id.1.checked_sub(1)?))?.links;
+        let other = if left == END { right } else { left };
+        require(
+            id.0 != 0
+                && matches!(close.format, Some(2 | 4))
+                && close.encoding == Encoding::Plain
+                && (left == END || right == END)
+                && other.0 != 0
+                && other != id
+                && other.1 >= id.1
+                && prior.deleted == 1
+                && prior.left.0 != 0
+                && prior.right == (prior.left.0, prior.left.1 + 1)
+                && self.runs.0.len() < MAX_RECORDS
+                && !self.runs.0.contains_key(&id),
+        )?;
+        self.runs.0.insert(id, close);
+        Some(id)
+    }
+
     // Split at observed run boundaries, not at every character. Surrogate
     // pairs remain intact. A prior scalar-count encoding that collides with
     // a UTF-16 continuation is ambiguous and stays pending.
@@ -947,6 +1025,7 @@ impl<'a> Text<'a> {
         table: &Table,
         order: &mut TextOrder,
         layers: Option<&IndexMap<Key, Node<'_>>>,
+        projection: &mut Projection,
     ) -> Option<Option<Self>> {
         let Some(best) = texts.iter().map(|t| &t.shell).max_by_key(|s| {
             s.stamp
@@ -1056,11 +1135,24 @@ impl<'a> Text<'a> {
         }
         require(disputed.is_empty())?;
         runs.split_origins(&splits)?;
-        let anchors = layers.map(|layers| Anchors {
+        let mut runs = runs.checked_boundaries()?;
+        if let Some(&id) = projection.ignored.first() {
+            require(projection.ignored.len() == 1)?;
+            projection.omitted = order.reopened(
+                id,
+                &mut runs,
+                table,
+                Anchors {
+                    layers: layers?,
+                    styles: &styles,
+                },
+            )?;
+        }
+        let anchors = layers.filter(|_| projection.intact).map(|layers| Anchors {
             layers,
             styles: &styles,
         });
-        let runs = order.arrange(runs.checked_boundaries()?, table, anchors)?;
+        let runs = order.arrange(runs, table, anchors)?;
         styles.sort_unstable_keys();
         Some(Some(Self {
             shell,
@@ -1121,6 +1213,7 @@ impl<'a> Text<'a> {
     pub(super) fn restore(
         current: Option<Self>,
         target: Option<&Self>,
+        layers: &IndexMap<Key, Node<'_>>,
         table: &Table,
         restore: &mut changes::Restore,
     ) -> Option<Self> {
@@ -1155,7 +1248,18 @@ impl<'a> Text<'a> {
         let desired = if let Some(t) = target {
             let mut layout = TextOrder::default();
             layout.observe(t, table);
-            layout.arrange(t.runs.clone(), table, None)?
+            let mut runs = t.runs.clone();
+            // Restore the text the tablet displayed. A matched opening
+            // command with an ignored future closer is written back as a
+            // one-clock deletion. Recreating both would invent a style.
+            if let Some(close) = layout.ignored_close(t, table, layers) {
+                runs.0.shift_remove(&close)?;
+                let open = runs.0.get_mut(&(close.0, close.1.checked_sub(1)?))?;
+                open.links.deleted = 1;
+                open.wire = &[];
+                open.format = None;
+            }
+            layout.arrange(runs, table, None)?
         } else {
             Runs::default()
         };
@@ -1287,7 +1391,13 @@ impl<'a> Text<'a> {
             }
         }
         out.runs = live;
-        let joined = Self::join(vec![out], table, &mut observed, None)??;
+        let joined = Self::join(
+            vec![out],
+            table,
+            &mut observed,
+            None,
+            &mut Projection::default(),
+        )??;
         if restore.anchored {
             let actual = joined
                 .runs

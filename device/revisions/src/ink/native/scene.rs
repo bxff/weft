@@ -183,10 +183,9 @@ pub(super) fn isolate_erasures<'a>(
 
 // Accept extra author declarations, but every old slot and every
 // non-author record must survive byte for byte before the new strokes.
-fn pen_tail(
+fn line_tail(
     (before, old): (&[u8], &Table),
     (scene, after, names): (&Page, &[u8], &Table),
-    installed_continuation: bool,
 ) -> Option<usize> {
     require(old.iter().all(|(k, v)| names.get(k) == Some(v)))?;
     // Adding a previously absent author can silently change an old stroke's
@@ -204,6 +203,16 @@ fn pen_tail(
         start = start.checked_sub(1)?;
     }
     require(start < scene.items.len())?;
+    Some(start)
+}
+
+fn pen_tail(
+    base: (&[u8], &Table),
+    next: (&Page, &[u8], &Table),
+    installed_continuation: bool,
+) -> Option<usize> {
+    let start = line_tail(base, next)?;
+    let scene = next.0;
     for (&id, pen) in scene.items.iter().skip(start) {
         let Value::Line((mut payload, _), time, None) = pen.value else {
             return None;
@@ -217,6 +226,39 @@ fn pen_tail(
         pen_payload(&mut payload, pen.header[2], false)?;
     }
     Some(start)
+}
+
+// Replacing a label leaves newly allocated, already erased pens in the
+// draft. Keep them as sequence anchors. The unchanged prefix, disjoint
+// ranges and full desktop edit check exclude erasures of desktop ink.
+// Only the live additions can become the projection of a copied shape.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(in crate::ink) fn added_pens(before: &[u8], after: &[u8]) -> Option<HashSet<Portable>> {
+    let names = authors(after)?;
+    let scene = Page::read(after, &Slots::new(&names, &names)?)?;
+    let previous = authors(before)?;
+    let start = line_tail((before, &previous), (&scene, after, &names))?;
+    let fresh: Vec<_> = scene.items.keys().skip(start).copied().collect();
+    scene.distinct(ranges(&scene.items)?)?;
+    scene.verify(&fresh, HashSet::new())?;
+    // Undo can also leave an exact prefix. An old, unbased Mac draft
+    // can only vouch for its own new writer, never another writer's ink.
+    let writer = fresh.first()?.0;
+    require(writer != 0 && !previous.contains_key(&writer))?;
+    let mut added = HashSet::new();
+    for id in fresh {
+        require(id.0 == writer && !scene.unbound.contains_key(&id))?;
+        let item = scene.items[&id];
+        match item.value {
+            Value::Empty if item.links.deleted > 0 => continue,
+            Value::Line((mut payload, _), time, None) if time == id => {
+                pen_payload(&mut payload, item.header[2], false)?;
+                added.insert((uuid(*names.get(&id.0)?), id.1));
+            }
+            _ => return None,
+        }
+    }
+    (!added.is_empty()).then_some(added)
 }
 
 // During delivery the editor may have extended the old file. Only
@@ -399,8 +441,8 @@ pub(super) fn merge<'a>(
 }
 
 impl<'a> Page<'a> {
-    // A move and a deletion both retire the old ID. When only one side
-    // kept the pen, apply the other side's explicit erase to its successor.
+    // A move and a deletion both retire the old ID. Verify the successor
+    // against that exact predecessor before deciding which erase applies.
     fn follow_erases(
         &mut self,
         base: &Self,
@@ -437,6 +479,11 @@ impl<'a> Page<'a> {
                             && *mark == old.erase(mark.header)
                             && moves.verified.get(&from)?.0 == id,
                     )?;
+                    // The eraser never saw this concurrent placement. Only
+                    // a recheck of an earlier undo can extend the retirement.
+                    if origin != Origin::Recheck {
+                        continue;
+                    }
                 }
                 // A later checkpoint can already contain either retirement.
                 // Only a match against a live predecessor can authorize it.

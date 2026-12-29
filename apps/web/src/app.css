@@ -1,8 +1,10 @@
 @import 'tailwindcss';
 @import 'tldraw/tldraw.css';
-@import './native-font-profile.generated.css';
 @import "tw-animate-css";
 @import "shadcn-svelte/tailwind.css";
+
+/* The standalone Mac build has a different project root. Include the same editor utilities there. */
+@source './lib/tldraw/**/*.tsx';
 
 /* Self-hosted JetBrains Mono (variable). Self-hosting avoids the Google Fonts
    FOUT and, critically, works OFFLINE — the app is served from the tablet over

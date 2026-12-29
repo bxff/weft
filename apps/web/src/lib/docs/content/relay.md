@@ -92,6 +92,14 @@ The [relay](https://github.com/bxff/weft/blob/main/apps/cloud/src/shares.ts) loo
 
 The relay sees identifiers, sizes, ranges and request times. [Free sync](/docs/library#free-sync) also tracks opens and tablet confirmations. For earlier accounts awaiting transfer and older readable backups, see [Privacy](/privacy#information-we-use).
 
+## How the tablet learns about an edit
+
+Suppose the browser saves a stroke just after the tablet checks for changes. With a ten-second poll the stroke could spend almost ten seconds at the relay before the tablet asked again.
+
+A tablet can now send up to 512 pairs of stream IDs and inventory tags to `POST /api/encrypted/v3/changes` with `Prefer: wait=9`. If a tag is already out of date the relay replies immediately. Otherwise it releases the database connection and waits up to nine seconds. A local commit prompts a fresh check of the device, its sync window and the tags. The response lists only the requested streams that need another look. The tablet still verifies the signed saves before changing a page.
+
+A lost notification, a commit on another server or a relay restart can delay delivery until the next check. The relay acknowledges the wait with `Preference-Applied: wait=9`. If the relay is busy or older, or the list needs several batches, the tablet keeps polling on its usual schedule.
+
 ## Fetch a cover without opening a book
 
 A second browser can show the cover of an 80 MiB PDF without downloading the PDF. The first browser renders the page locally, encrypts the image and sends it to `PUT /api/encrypted/v3/{stream}/browser-cover`. The next browser reads `GET /api/encrypted/v3/{stream}/cover`. Neither request adds a save.

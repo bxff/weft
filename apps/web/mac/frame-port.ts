@@ -1,8 +1,19 @@
 import type { Actions, Sheet } from './page'
 
+// Both origins are chosen by the same loopback server at launch. Never
+// infer the connection peer from a URL, referrer or incoming message.
+export function localPeer() {
+    const origin = document.querySelector<HTMLMetaElement>('meta[name="weft-peer"]')?.content
+    if (!origin || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin) || origin === location.origin)
+        throw Error('Restart Try Weft to reconnect the local editor.')
+    return origin
+}
+
 // The initial handshake contains no document data. Subsequent messages go
 // to the one frame holding the port, even if its window later navigates.
 export const protocol = 'weft-mac-page/1'
+// The editor can mount a read-only page even when a photo failed.
+export const mountedMode = { partial: 0, editable: 1, preview: 2 } as const
 export type Request =
     | { op: 'open'; sheet: Sheet }
     | { op: 'flush' | 'closed' }

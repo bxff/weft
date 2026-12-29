@@ -15,6 +15,8 @@ Two details matter when restarting. A `documentFinished` signal can leave the pr
 
 With `--sync-timings`, the local health probe reports `reloadReceipts` after a notified restore or delivery commits. It increments `bookChecks` once per successful notebook exchange or batch that confirms at least one active notebook. Empty polls, directory-only checks and failed requests don't qualify. Each test starts a relay containing just one book. After a restart it requires a fresh capture and a successful check, explicit zeroes for the pending counts and no extra reload.
 
+See [how four text columns stopped a library](paired-sync-recovery.md) for the separate failure during a first installation and the checks needed when upgrading an existing tablet.
+
 ## Regression cases
 
 A test that starts with a page ready for delivery skips the wait for a private download. Seed 0 of the [stopped handoff test](history-batches.md#the-stopped-worker) exposed a second error there. A neighboring file could change after capture while its filename and the original notification stayed the same. The last check now covers the bytes recorded for partial downloads and the names and file identities observed on disk. A separate test replaces the incoming sidecar just before cleanup. The replacement must still exist after the scan. A marked PDF over the size limit must also appear in the pending and oversized totals.
@@ -74,6 +76,12 @@ A warm browser used to pass the rollback test because it kept every signed recei
 Two checks came from reviewing the tests themselves. A checkpoint taken **before** the photo marker can hide proof of the earlier PNG. The browser must fetch the signed originals before classifying that marker. Adding an author to a page can also give an old timestamp a different meaning. Comparing the old stroke bytes alone misses this change.
 
 The text generator keeps a list of characters independent of Weft. One prior test erased a character in a single run. It missed the case where a deletion splits a run that was itself inserted between two existing characters. Only the final piece keeps the right neighbor. Weft now checks the order of the whole sequence after a split, including erased characters. The test prints the seed and the length of the first failing prefix.
+
+## Check how long a stroke waits
+
+Start two notebooks with confirmed receipts. Restart the companion, let the first remote save commit and refuse that notebook’s inventory reads. Edit the healthy notebook while the first is still behind. The [companion test](../device/revisions/companion.test.ts) checks that the healthy page reaches disk through a waiting request. Restore the first connection and add another stroke to the recovered notebook while its neighbour is quiet. A separate client must see the original and both edits in the recovered notebook, and the original and one edit in the healthy notebook.
+
+The [relay tests](../apps/cloud/test/change-wait.test.ts) also commit during the initial read, revoke a device during the wait, fill the listener budget and check the number of database reads while idle. The wake-up cannot stand in for a verified receipt. Record the time of the original file write, the end of the relay append, the first changed file on the receiving device and equality of the two verified pages separately. A sender can still be writing its normalized page when the receiving page first appears.
 
 ## A retry can pass for the wrong reason
 
@@ -137,6 +145,26 @@ After a real erase, a checkpoint drops the coordinates but remembers whether the
 
 The signed checkpoint covers those extra bytes. The state hash used by prior saves still covers the projected page and its original move evidence. That hash alone can't tell whether two hidden coordinate sets match. [Replay the returned pages](history-batches.md#two-moves-of-the-same-stroke) to check the difference.
 
+## When both readers agree and the tablet disagrees
+
+An edit that changes only ink can leave the same wrong text in every browser. We check the saved records and the displayed letters separately. Run both commands from the repository root after building the revision bindings.
+
+```sh
+bun test device/revisions/scene.test.ts -t 'neighbouring text runs|either side of an archived'
+bun scripts/compare-format-exports.ts
+```
+
+The first command checks ink, original text, author identity, neighbours and erasures through both save orders, checkpoint restart, the Mac merge and the tablet handoff. It also compares the original 272 formatting examples with the tablet exports before and after drawing.
+
+The second command compares **all 312** original pages with archived Paper Pro output. It prints each discrepancy and exits unsuccessfully if any remain. The fixtures contain synthetic page bytes and the exported characters. The low two bits after a character represent bold and italic.
+
+At the time of the investigation, 18 of the [40 additional pages](../fixtures/format-neighbours.json.gz) disagreed before anyone added ink. The references came from two exports of pages 121–160. Both exports showed the same letters and styles.
+
+* On 14 pages a literal refers to a later clock. For example, the tablet exported C while Weft displayed BC. Dropping every such character can hide text. The original Weft writer could merge A with ABC and produce a B that points to C. Dropping B would leave AC.
+* On four pages, a formatting boundary falls inside two adjacent runs. Page 131 shows bold BC on the tablet and only bold B in the browser. Joining the letters at open fixed the first view in an experiment. After a pen save the style changed again. A correction must survive the saved order and the guest projection too.
+
+The normal replay test requires all 40 pages to keep their original records, displayed text and both pen strokes. It cannot establish visual parity. Keep the comparison against the exports when changing how the reader interprets these files.
+
 ## Run the checks
 
 Start with the [SDK setup](../device/revisions/README.md#try-it-locally). Use disposable databases and browser profiles. For the browser tests, build the site with `bun run --cwd apps/web build` and install Chromium with `bunx playwright install chromium`. Put `dbus-daemon` and `dbus-monitor` on the path. Run from the repository root.
@@ -157,6 +185,27 @@ WEFT_FLOW_SEED=0 bun test -t 'typed page keeps' packages/rm-format/test/text-edi
 WEFT_FLOW_SEED=8 bunx playwright test e2e/browser-watch.spec.ts --grep 'tab handoff seed' --workers=1
 WEFT_BINDING_SEED=320 bunx playwright test e2e/editor-bindings.spec.ts --grep 'binding history seed' --workers=1
 ```
+
+### Reproduce a busy hosted directory
+
+Use the web build and Chromium above, with PostgreSQL 18 and its backup tools available. The [hosted replay](../e2e/hosted-contention.ts) creates a private relay, a synthetic Free account and a fresh browser. It reopens a cached blank page after a second writer adds ink. Cases 0 and 9 race the opened-date commit. Case 9 also advances the directory nine times during policy checks. Browser CI runs one case per shard on shards 2 through 5.
+
+```sh
+bun --no-env-file e2e/hosted-contention.ts 0
+bun --no-env-file e2e/hosted-contention.ts 9
+bun --no-env-file e2e/hosted-contention.ts --visit-races
+bun --no-env-file e2e/hosted-contention.ts --stalled-probe
+bun --no-env-file test --timeout 180000 ./device/revisions/refresh.test.ts
+bunx playwright test e2e/browser-watch.spec.ts e2e/library-reliability.spec.ts --workers=1
+```
+
+In `--visit-races`, a second writer changes the notebook twice while a hidden tab tries to confirm a visit. The relay rejects both stale proofs with 409. The local proxy then returns one 503. The fourth attempt must confirm the original visit time while the tab stays hidden.
+
+In `--stalled-probe`, a second writer advances the directory seven times. The first foreground read stalls until its deadline. The next pass gives pending work a turn, but all three policy requests conflict. The fifth conflict must trigger a fresh read. The screen must show the new stroke beside a locally typed label while its signed save stays in the outbox. After policy succeeds, the relay should accept the save exactly once and the outbox should clear. A fresh SDK reader checks the live label and the original stroke’s pen, color and coordinates.
+
+The browser suites also hold the foreground inventory across a deadline, then verify a separate browser can read a previously closed notebook’s offline edit while that hold remains. They cover a hidden tab through four rejected activity commits and a visible tab that misses a live event. A new page save should wake only the affected editor. Moving its parent folder to Trash should prompt a directory check even if the page is unchanged, without extra checks in the notifying or hidden tabs.
+
+The replay adds 55 ms to each browser request for encrypted data, excluding event streams. Its final JSON shows elapsed milliseconds from reopening to the cached canvas, visible ink and the sync notice. The stalled case samples the screen where the stroke crosses the page, since the label can put the stroke above the ink canvas. It records response codes and counts requests through 850 ms of quiet. It checks requests as they arrive to catch any upload or visit started before policy succeeds, including a late reply. Check the accepted visit time and all concurrent folders, and make sure the busy run shows the new stroke before the last rejected policy check. To compare with the original failure, copy the script into a checkout of `5682543d` after building it and add `--baseline` to cases 0 and 9. That build also submits one stale visit.
 
 ### Running a local page reader
 

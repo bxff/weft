@@ -302,7 +302,7 @@ impl Cached {
     pub fn bytes(&self, log: &Log, fetch: impl FnMut(&str) -> R<Vec<u8>>) -> R<Option<Vec<u8>>> {
         match self {
             Self::Absent => Ok(None),
-            Self::Page(p) => Ok(Some(p.page().to_vec())),
+            Self::Page(p) => Ok(Some(p.delivery_bytes().into_owned())),
             Self::Original(b, _) => Ok(Some(b.clone())),
             Self::File(f) | Self::Opaque(f) => f.read(log, fetch).map(Some),
         }
@@ -802,7 +802,7 @@ fn fold_selected(
                         {
                             continue;
                         }
-                        let installed = if !edits.is_empty() || initial.is_some() {
+                        let matches_prior = if !edits.is_empty() || initial.is_some() {
                             let n = ink::apply_borrowed(initial.as_deref(), &edits)
                                 .ok_or(UNREADABLE)?;
                             if binding.is_some() && n.selected_conversion() {
@@ -813,14 +813,19 @@ fn fold_selected(
                             } else {
                                 None
                             };
-                            let fingerprint = Sha256::digest(raw.unwrap_or(n.page())).into();
+                            // Only the exact original is valid for an untouched file.
+                            // A merged page can have been installed by either reader.
+                            let matches = prior.is_some_and(|digest| match raw {
+                                Some(bytes) => Sha256::digest(bytes).as_slice() == digest,
+                                None => n.matches_delivery_digest(&digest),
+                            });
                             initial = None;
                             edits.clear();
-                            Some(fingerprint)
+                            matches
                         } else {
-                            opaque.as_ref().map(File::digest)
+                            opaque.as_ref().map(File::digest) == *prior
                         };
-                        if installed != *prior {
+                        if !matches_prior {
                             if !intact
                                 || archive.is_some()
                                 || binding.is_some()

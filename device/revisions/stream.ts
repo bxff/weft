@@ -2,7 +2,7 @@
 // bytes are public. Wall time, file names and branch links stay inside saves.
 import {
     Vault, Blobs, ClientLog, EditSet, compiled_module, missing_ranges,
-    type Outgoing,
+    type ObsoleteCheckpoint, type Outgoing,
 } from '../target/revisions/weft_revisions.js'
 import { origin } from './relay-access'
 import { LocalLog, inputTurn, notifyBrowser, type Allocation, type Receipt, type Sealed, type Save } from './browser'
@@ -269,6 +269,9 @@ export class Stream {
     readonly relay: string
     private serial: Promise<unknown> = Promise.resolve()
     private checkpoints = 0
+    private obsolete?: { id: string; proof: ObsoleteCheckpoint }
+    private inspectedIndex?: string
+    private compared: Inventory | undefined
     preparingPdf = false
     private sealedSinceCheckpoint = 0
     private lastCheck?: { tag: string; at: number }
@@ -317,9 +320,17 @@ export class Stream {
     private get have(): Have[] { return JSON.parse(this.log.have()) }
     private get epochKey() { return 'v3/' + this.scope + '/changed' }
 
+    // Peer notifications carry no document ID. An unchanged local epoch
+    // can suppress a redundant wake, but never proves relay agreement.
+    async localChanged() {
+        const epoch = await this.store.get(this.epochKey)
+        return !epoch || !sameBytes(epoch, this.epoch ?? null) && !sameBytes(epoch, this.verifiedEpoch ?? null)
+    }
+
     close() {
         if (this.stop.signal.aborted) return
         this.stop.abort()
+        this.forgetProof()
         this.state.free()
         this.vault.free()
     }
@@ -566,22 +577,45 @@ export class Stream {
         if (updated && !this.signal.aborted && this.log === current) notifyBrowser(this.store, 'content')
     }
 
+    private forgetProof() {
+        this.obsolete?.proof.free()
+        delete this.obsolete
+    }
+
+    private async checkpointData(id: string, remote: boolean, signal?: AbortSignal) {
+        const material = await this.objects([id], undefined, remote, signal, 'checkpoint')
+        const manifest = material.get(id)!
+        const refs = this.log.checkpoint_objects(id, manifest)
+        const parts = await this.objects(refs, undefined, remote, signal, 'checkpoint')
+        for (const [k, v] of parts) material.set(k, v)
+        return { material, manifest, parts }
+    }
+
     private async resume(ids: string[], view?: Inventory, signal?: AbortSignal) {
         const remote = !!view
-        if (this.mismatch || this.connection.guest || this.connection.lineage || this.log.count()) return
+        if (this.mismatch || this.connection.guest || this.connection.lineage || this.log.count() || this.obsolete) return
         // A relay may still advertise the signed checkpoint that produced
         // the disagreement. This scope can use locally rebuilt ones instead.
         if (remote && this.appliedRepair) return
         const epoch = this.epoch
         for (const id of ids) {
             try {
-                const material = await this.objects([id], undefined, remote, signal, 'checkpoint')
-                const manifest = material.get(id)!
-                const refs = this.log.checkpoint_objects(id, manifest)
-                const parts = await this.objects(refs, undefined, remote, signal, 'checkpoint')
-                for (const [k, v] of parts) material.set(k, v)
+                const { material, manifest, parts } = await this.checkpointData(id, remote, signal)
                 if (!await this.unchanged(this.appliedRepair ?? null) || this.log.count()) return
-                this.replayStep(() => withBlobs(material, b => this.log.resume(id, b, view && string(view.have))))
+                // Preview readers cannot spend their bounded allowance on
+                // full history. They may still open a valid fallback.
+                const available = view && string(view.have)
+                const proof = this.replayStep(() => withBlobs(material, b =>
+                    this.connection.budget || this.connection.shared
+                        ? this.log.resume(id, b, available)
+                        : this.log.resume_or_obsolete(id, b, available)))
+                this.inspectedIndex = id
+                if (proof) {
+                    // A signed selection, never a page or a receipt. Replay
+                    // the originals instead of falling back to another prefix.
+                    this.obsolete = { id, proof }
+                    return
+                }
                 this.checkpoints = this.log.count()
                 this.sealedSinceCheckpoint = 0
                 if (remote && epoch !== undefined)
@@ -931,14 +965,16 @@ export class Stream {
         // histories agree, a fresh tab must check those retained receipts.
         if (this.log.needs_originals()) await this.expand(signal)
         const epoch = await this.store.get(this.epochKey)
-        if (this.verifiedEpoch !== undefined && sameBytes(this.verifiedEpoch, epoch) && this.log.tag() === view.tag)
+        if ((!this.obsolete || this.obsolete.id === view.checkpoints[0]) && this.verifiedEpoch !== undefined &&
+            sameBytes(this.verifiedEpoch, epoch) && this.log.tag() === view.tag)
             return view
         const receipts = await this.cache.receipts()
         const pending = new Set((await this.cache.pending()).map(p => p.commitment))
         const needed = receipts.filter(r => !includes(view.have, r) && !pending.has(r.commitment))
         // A fresh browser can go straight to a checkpoint, without saving
         // individual receipt rows. Its signed prefix still fences rollback.
-        const missingPrefix = () => this.log.reduced() && !this.log.checkpoint_covered(string(view.have))
+        const missingPrefix = () => this.log.reduced() && !this.log.checkpoint_covered(string(view.have)) ||
+            this.obsolete && view.checkpoints[0] === this.obsolete.id && !this.obsolete.proof.covered_by(string(view.have))
         if (needed.length || missingPrefix()) {
             view = await this.inventory(signal)
             if (missingPrefix() || needed.some(r => !includes(view.have, r)))
@@ -954,6 +990,17 @@ export class Stream {
                 throw Error('Local receipt does not match history')
         }
         this.verifiedEpoch = pending.size ? undefined : epoch
+        // A different tablet may already have replaced the advertised
+        // summary. Retire only our exact old cache entry after full replay.
+        const old = this.obsolete
+        if (old && old.id !== view.checkpoints[0]) {
+            if (!pending.size && !this.disagreement && !this.unsaved.size &&
+                this.log.tag() === view.tag && old.proof.verified_by(this.log)) {
+                this.verifiedEpoch = await this.cache.forgetCheckpoint(old.id, epoch, this.appliedRepair ?? null)
+                    .catch(() => undefined)
+            }
+            if (this.obsolete === old) this.forgetProof()
+        }
         return view
     }
 
@@ -1139,6 +1186,7 @@ export class Stream {
     }
 
     async verifyPeers(signal?: AbortSignal) {
+        this.compared = undefined
         const view = this.last
         if (!view || this.connection.guest || this.connection.shared || this.connection.lineage ||
             !this.log.count() || this.log.held() || this.log.tag() !== view.tag) return
@@ -1158,19 +1206,25 @@ export class Stream {
         const ours: Agreement = JSON.parse(this.log.agreement(seed, view.generation))
         const { peers } = await json<{ peers: Agreement[] }>(await this.request(this.path + 'agreement', post(ours, signal)))
         if (!current() || !Array.isArray(peers) || peers.length > 4) return
+        let failed = false
         const compare = (log: ClientLog) => {
             let matched = false
             for (const peer of peers) {
                 if (peer?.generation !== view.generation || peer.tag !== view.tag || peer.writer === ours.writer) continue
                 let result
-                try { result = log.compare(string(peer)) } catch { continue }
+                try { result = log.compare(string(peer)) } catch { failed = true; continue }
                 if (result === 'conflict') return 'conflict'
                 if (result === 'equal' || result === 'normalized') matched = true
             }
-            return matched ? 'checked' : 'waiting'
+            // A match cannot settle a hold while another applicable report
+            // failed verification. This also applies to a fresh replay.
+            return matched && !failed ? 'checked' : 'waiting'
         }
         const verdict = compare(this.log)
-        if (verdict === 'waiting') return verdict
+        if (verdict === 'waiting') {
+            if (!failed && !this.mismatch) this.compared = view
+            return verdict
+        }
         if (verdict === 'conflict' || this.mismatch) {
             // Protect the local copy before the first fallible read. The
             // fresh log receives originals only, never a checkpoint. Cache
@@ -1193,6 +1247,7 @@ export class Stream {
                 }
             } finally { fresh.close() }
         }
+        if (!failed && current() && !this.mismatch) this.compared = view
         return 'checked'
     }
 
@@ -1205,23 +1260,54 @@ export class Stream {
         if (await this.unchanged(null)) await this.confirmIndex(index.info, signal, index.tag)
     }
 
-    private async confirmIndex(info: unknown, signal?: AbortSignal, initial?: string) {
+    private async confirmIndex(info: unknown, signal?: AbortSignal, guard?: string) {
         const request = post(info, signal)
-        if (initial) request.headers = { ...request.headers, 'if-match': initial }
+        if (guard) request.headers = { ...request.headers, 'if-match': guard }
         const accepted = await json<{ ok: boolean }>(await this.request(this.path + 'checkpoints', request))
         if (!accepted.ok) throw Error('Checkpoint not confirmed')
     }
 
+    // A tab with a full journal never calls resume on a new relay index.
+    // Inspect it once during idle maintenance without adopting its state.
+    private async inspectIndex(view: Inventory, signal?: AbortSignal) {
+        const id = view.checkpoints[0]
+        if (!id || this.obsolete || this.inspectedIndex === id || this.connection.budget ||
+            this.log.reduced() || !this.log.revised_projection()) return
+        this.inspectedIndex = id
+        try {
+            const { material } = await this.checkpointData(id, true, signal)
+            if (this.last?.checkpoints[0] !== id || this.obsolete || this.signal.aborted || signal?.aborted) return
+            const scratch = new ClientLog(this.vault)
+            try {
+                const proof = withBlobs(material, b => scratch.resume_or_obsolete(id, b, string(view.have)))
+                if (proof) this.obsolete = { id, proof }
+            } finally { scratch.free() }
+        } catch {
+            signal?.throwIfAborted()
+            this.signal.throwIfAborted()
+            // Do not retry a missing or invalid manifest on each idle pass.
+        }
+    }
+
     async checkpoint(signal?: AbortSignal) {
-        if (this.connection.guest || this.connection.shared || this.connection.lineage || !this.log.can_checkpoint() ||
-            this.disagreement || this.unsaved.size || this.last?.tag !== this.log.tag() ||
-            (this.log.count() < this.checkpoints + 256 && this.sealedSinceCheckpoint < 1024 * 1024)) return
-        const tag = this.last.tag
-        const current = () => !this.signal.aborted && !signal?.aborted && !this.disagreement &&
-            this.last?.tag === tag && this.log.tag() === tag
+        if (this.connection.guest || this.connection.shared || this.connection.lineage || this.connection.budget ||
+            !this.log.can_checkpoint() ||
+            this.disagreement || this.unsaved.size || !this.last || this.last.tag !== this.log.tag()) return
+        const view = this.last, tag = view.tag, epoch = this.verifiedEpoch
+        const due = this.log.count() >= this.checkpoints + 256 || this.sealedSinceCheckpoint >= 1024 * 1024
+        if (!due && this.compared === view && epoch !== undefined) await this.inspectIndex(view, signal)
+        const old = this.obsolete
+        if (old) {
+            if (this.compared !== view || epoch === undefined || old.id !== view.checkpoints[0] ||
+                this.log.fingerprint(string(view.have)) !== tag || !old.proof.verified_by(this.log)) return
+        } else if (!due) return
         const token = this.appliedRepair ?? null
-        if (!await this.unchanged(token) || !current()) return
-        const epoch = this.verifiedEpoch
+        const current = async () => await this.unchanged(token) &&
+            (!old || epoch !== undefined && sameBytes(epoch, await this.store.get(this.epochKey)) &&
+                old === this.obsolete && this.compared === view && this.last === view) &&
+            !this.signal.aborted && !signal?.aborted && !this.disagreement &&
+            this.last?.tag === tag && this.log.tag() === tag
+        if (!await current()) return
         const coveredBytes = this.sealedSinceCheckpoint
         const index = this.log.checkpoint(randomKey(), this.generation)
         const info = JSON.parse(index.info())
@@ -1229,14 +1315,23 @@ export class Stream {
         const manifest = objects.get(info.id)!
         const count = this.log.count()
         await this.stage({ objects }, signal)
-        if (!await this.unchanged(token) || !current() || this.log.count() !== count) return
-        await this.confirmIndex(info, signal)
-        if (this.checkpoints >= count || !await this.unchanged(token) || this.signal.aborted || signal?.aborted) return
+        if (!await current() || this.log.count() !== count) return
+        try {
+            // The stream's tag does not change when another device
+            // publishes an index. Compare both values at commit time.
+            await this.confirmIndex(info, signal, old && tag + ':' + old.id)
+        } catch (error) {
+            if (!old || (error as { status?: number })?.status !== 412) throw error
+            if (this.compared === view) this.compared = undefined
+            return
+        }
+        if ((!old && this.checkpoints >= count) || !await this.unchanged(token) || this.signal.aborted || signal?.aborted) return
+        if (old && this.obsolete === old) this.forgetProof()
         this.checkpoints = count
         // Edits made during the upload belong to the next interval.
         this.sealedSinceCheckpoint -= coveredBytes
         objects.delete(info.id)
-        if (epoch !== undefined) await this.cache.checkpoint(info.id, manifest, objects, token, epoch)
+        if (epoch !== undefined) await this.cache.checkpoint(info.id, manifest, objects, token, epoch, old?.id)
     }
 
     async prune(signal?: AbortSignal) {

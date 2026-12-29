@@ -11,6 +11,7 @@ mod window;
 use super::*;
 use crate::server::AppState;
 use weft_revisions::directory::{decode, Book, Entry, Listing};
+use weft_revisions::relay::{Registration, StagedBook};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -648,7 +649,7 @@ pub(super) struct Directory {
     moves: folders::Moves,
     window: window::Window,
     retry_listing: bool,
-    retry_after: Option<String>,
+    staging: Staging,
     templates_due: std::time::Instant,
     renewing: BTreeMap<String, Renewal>,
     failed_renewal: BTreeMap<String, FailedRenewal>,
@@ -663,6 +664,10 @@ pub(super) struct Directory {
 }
 
 impl Key {
+    fn history_path(&self, parent: &Path, writer: &str) -> PathBuf {
+        parent.join(format!("history-{}-{writer}", self.library))
+    }
+
     pub(super) fn connect(&self, sync: &relay::Connection) -> io::Result<(Vault, relay::Relay)> {
         if sync.from.is_some() || self.pins.as_ref().is_some_and(|p| !p.valid(&self.library)) {
             return Err(invalid());
@@ -678,7 +683,7 @@ impl Key {
         live: &Path,
     ) -> io::Result<Directory> {
         let (vault, relay) = self.connect(sync)?;
-        let path = parent.join(format!("history-{}-{}", self.library, relay.writer));
+        let path = self.history_path(parent, &relay.writer);
         let home = Home::Standalone(live).prepare(&path)?;
         let dir = path.join("directory");
         Home::Library(&home).prepare(&dir)?;
@@ -701,7 +706,7 @@ impl Key {
             moves: folders::Moves::default(),
             window: window::Window::default(),
             retry_listing: false,
-            retry_after: None,
+            staging: Staging::default(),
             templates_due: std::time::Instant::now(),
             dirty: false,
             trash: Default::default(),
@@ -721,23 +726,157 @@ impl Key {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn pairing_binding(opt_in: &[u8], root: &fs::Metadata, log: &fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let profile = crate::store::sha256_hex(opt_in);
+    format!(
+        "{profile}:{}:{}:{}:{}",
+        root.dev(),
+        root.ino(),
+        log.dev(),
+        log.ino()
+    )
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Profile {
+    // Check the pinned local installation without Home::prepare, Journal::open
+    // or relay bootstrap. None of these files may be created or repaired here.
+    pub(crate) fn check_installed_pairing(
+        &self,
+        parent: &Path,
+        live: &Path,
+        opt_in: &[u8],
+    ) -> io::Result<()> {
+        let Self::Directory { directory, sync } = self else {
+            return Err(invalid());
+        };
+        let (_, relay) = directory.connect(sync)?;
+        let path = directory.history_path(parent, &relay.writer);
+        if path.canonicalize()? != path {
+            return Err(invalid());
+        }
+        let home = open_separate_capture_directory(&path, live)?;
+        require_private(&home, "Private history directory required")?;
+        let log = crate::native_capture::private_child(&home, &path.join("directory"))?;
+        log.try_lock()?;
+        let expected = pairing_binding(opt_in, &home.metadata()?, &log.metadata()?);
+        let receipt = regular_file(&home, "paired-v2".as_ref(), 256)?;
+        require_private(&receipt, "Private pairing receipt required")?;
+        if crate::store::read_stable(&receipt, 256, None)? != expected.as_bytes() {
+            return Err(invalid());
+        }
+        for name in ["journal.v3", "saves.v3"] {
+            let file = regular_file(&log, name.as_ref(), u64::MAX)?;
+            require_private(&file, "Private journal required")?;
+            if file.metadata()?.len() == 0 {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn installed_pairing_checks_only_existing_local_receipts() -> io::Result<()> {
+    use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
+    let tmp = tempfile::tempdir()?;
+    let parent = tmp.path().canonicalize()?;
+    let editor = tempfile::tempdir()?;
+    let live = editor.path().canonicalize()?;
+    let config = || -> io::Result<Profile> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "directory":{"library":"a".repeat(32), "key":"b".repeat(64), "from":"c".repeat(64)},
+            "sync":{
+                "relay":"http://127.0.0.1:1", "token":format!("che_{}", "1".repeat(64)),
+                "replica":"2".repeat(32)
+            }
+        }))?)
+    };
+    let profile = config()?;
+    let opt_in = b"installed profile";
+    let check = || profile.check_installed_pairing(&parent, &live, opt_in);
+    let home = parent.join(format!("history-{}-{}", "a".repeat(32), "2".repeat(32)));
+    let dir = home.join("directory");
+    let receipt = home.join("paired-v2");
+    assert!(check().is_err() && !home.exists());
+    let Profile::Directory { directory, sync } = config()? else {
+        unreachable!()
+    };
+    let opened = directory.open(&sync, &parent, &live)?;
+    let mut save = weft_revisions::log::Batch::default();
+    save.put("api/file".to_owned(), None, Some(vec![1]))
+        .unwrap();
+    opened.journal.lock().unwrap().publish("edit", save)?;
+    // The legacy receipt records the identity of both directories.
+    let root = home.metadata()?;
+    let log = dir.metadata()?;
+    let binding = format!(
+        "{}:{}:{}:{}:{}",
+        crate::store::sha256_hex(opt_in),
+        root.dev(),
+        root.ino(),
+        log.dev(),
+        log.ino()
+    );
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&receipt)?;
+    fs::write(&receipt, &binding)?;
+    assert!(
+        check().is_err(),
+        "an active journal writer must be excluded"
+    );
+    drop(opened);
+    let saves = dir.join("saves.v3");
+    let state = dir.join("journal.v3");
+    let committed = fs::read(&state)?;
+    // A normal writable open can truncate an uncommitted tail. Preflight cannot.
+    std::io::Write::write_all(
+        &mut fs::OpenOptions::new().append(true).open(&saves)?,
+        b"tail",
+    )?;
+    let pending = fs::read(&saves)?;
+    check()?;
+    assert!(profile
+        .check_installed_pairing(&parent, &live, b"different")
+        .is_err());
+    assert_eq!(fs::read(&state)?, committed);
+    assert_eq!(fs::read(&saves)?, pending);
+    for path in [&receipt, &state, &saves] {
+        let moved = home.join("prior");
+        fs::rename(path, &moved)?;
+        assert!(check().is_err() && !path.exists());
+        symlink(&moved, path)?;
+        assert!(check().is_err());
+        fs::remove_file(path)?;
+        fs::rename(&moved, path)?;
+    }
+    check()?;
+    fs::rename(&dir, home.join("original"))?;
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    fs::rename(home.join("original/saves.v3"), &saves)?;
+    fs::rename(home.join("original/journal.v3"), &state)?;
+    assert!(
+        check().is_err(),
+        "a copied directory cannot inherit a receipt"
+    );
+    assert_eq!(fs::read(&receipt)?, binding.as_bytes());
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 impl EnrollmentSet {
     // Bind admission to this directory and its journal. A copy of the
     // profile alone cannot create a second writer with an empty history.
     pub(crate) fn pairing_receipt(&self, opt_in: &[u8]) -> io::Result<(PathBuf, String)> {
-        use std::os::unix::fs::MetadataExt;
         let dir = self.directory.as_ref().ok_or_else(invalid)?;
         let root = dir.home.metadata()?;
         let log = dir.path.join("directory").symlink_metadata()?;
-        let profile = crate::store::sha256_hex(opt_in);
-        let binding = format!(
-            "{profile}:{}:{}:{}:{}",
-            root.dev(),
-            root.ino(),
-            log.dev(),
-            log.ino()
-        );
+        let binding = pairing_binding(opt_in, &root, &log);
         Ok((dir.path.join("paired-v2"), binding))
     }
 
@@ -764,7 +903,7 @@ impl Directory {
             self.offline.0.lock().unwrap().stock_pending = true;
         }
         self.status.start(&self.library, sync.clone());
-        let signal = relay::Signal::new(&self.journal.lock().unwrap());
+        let signal = relay::Signal::watch(&self.journal.lock().unwrap(), registry.recheck.clone());
         registry
             .lock()
             .unwrap()
@@ -781,6 +920,7 @@ impl Directory {
             let mut retry_at = tokio::time::Instant::now();
             loop {
                 if pull && tokio::time::Instant::now() >= retry_at {
+                    let transfer = signal.mark_transfer().await;
                     let result = if upgrading.is_some()
                         || self.opening.jobs.is_empty()
                         || self.journal.lock().unwrap().awaiting_key()
@@ -813,6 +953,7 @@ impl Directory {
                         }
                     }
                     signal.report(&self.journal.lock().unwrap());
+                    signal.finish_transfer(transfer, !pull);
                 }
                 if upgrading.is_some() {
                     self.status.checking();
@@ -823,6 +964,7 @@ impl Directory {
                 // Start offline writers before checking for an interrupted
                 // publication. A lost reply must be settled before retrying.
                 pull |= poll && (self.local.waiting() || !self.window.known());
+                let transfer = signal.mark_transfer().await;
                 let result = self
                     .refresh(&pin, &sync, &state, &registry, batch, pull)
                     .await;
@@ -831,12 +973,14 @@ impl Directory {
                     self.offline.0.lock().unwrap().refused = result
                         .as_ref()
                         .err()
-                        .and_then(relay::StorageLimit::from_error);
+                        .and_then(relay::StorageLimit::from_error)
+                        .or_else(|| self.staging.failed.values().find_map(|(_, limit)| *limit));
                 }
                 if pull || result.is_err() {
                     self.offline.0.lock().unwrap().paired_pending = None;
                     self.status.checking();
                 }
+                let published = matches!(result, Ok(true));
                 match result {
                     Ok(true) => {
                         last_write = std::time::Instant::now();
@@ -855,6 +999,11 @@ impl Directory {
                         }
                     }
                 }
+                if !published && !pull {
+                    signal.finish_local_scan(transfer);
+                } else {
+                    signal.finish_transfer(transfer, published);
+                }
                 if poll {
                     tokio::spawn(relay::poll(sync.clone(), registry.clone()));
                     poll = false;
@@ -864,12 +1013,8 @@ impl Directory {
                 }
                 let delay = if pull {
                     retry_at.saturating_duration_since(tokio::time::Instant::now())
-                } else if self.retry_listing || self.enrolling() != 0 || !self.renewing.is_empty() {
-                    Duration::from_secs(1)
-                } else if self.relay.window_enabled() {
-                    Duration::from_secs(10)
                 } else {
-                    Duration::from_secs(30)
+                    self.scan_interval(self.relay.window_enabled())
                 };
                 tokio::select! {
                     _ = signal.wake.notified() => {
@@ -877,11 +1022,29 @@ impl Directory {
                         retry_at = tokio::time::Instant::now();
                     },
                     _ = signal.received.notified(), if !pull => {},
+                    // Decode the new head and refresh eligibility before
+                    // issuing another write against the directory.
+                    refresh = self.staging.drive(), if !pull && !published && !self.staging.queue.is_empty() => {
+                        if refresh {
+                            pull = true;
+                            retry_at = tokio::time::Instant::now();
+                        }
+                    },
                     _ = self.opening.ready(|| state.store.recent_document()), if !self.opening.jobs.is_empty() => self.opening.resuming = true,
                     _ = tokio::time::sleep(delay) => {},
                 }
             }
         });
+    }
+
+    fn scan_interval(&self, window: bool) -> Duration {
+        if self.retry_listing || self.enrollment_due() || !self.renewing.is_empty() {
+            Duration::from_secs(1)
+        } else if window {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(30)
+        }
     }
 
     // Poll the pull in this task, never concurrently with a local pass.
@@ -929,6 +1092,14 @@ impl Directory {
         offline: bool,
     ) -> io::Result<bool> {
         let (head, mut entries) = self.entries(pin)?;
+        // A competing registration may need to reopen this very journal.
+        // Drop its owned transfer before attempting any writer handoff.
+        self.staging.queue.retain(|job| job.started);
+        for entry in &entries {
+            self.staging.queue.retain(|job| job.doc != entry.document);
+            self.staging.failed.remove(&entry.document);
+            self.staging.ready.remove(&entry.document);
+        }
         let view = weft_revisions::directory::visibility(&entries).map_err(io::Error::other)?;
         // A book registered in another directory can rotate independently.
         // Stop its old writer before exposing the new head. Enrollment will
@@ -1049,8 +1220,9 @@ impl Directory {
             return Ok(false);
         }
         self.report_status(&entries, changed || !additions.is_empty());
+        let (additions, registration) = self.stage_candidates(additions, registry)?;
         if !changed && additions.is_empty() {
-            return if batch || !self.renewing.is_empty() {
+            return if batch || !self.renewing.is_empty() || !self.staging.queue.is_empty() {
                 Ok(false)
             } else {
                 self.share_templates(&head).await
@@ -1061,34 +1233,7 @@ impl Directory {
         if batch && !changed && ready < self.enrolling() {
             return Ok(false);
         }
-        // One refused upload must not hold up folder moves or another
-        // registration. Retry individually until the backlog clears.
-        if let Some(after) = &self.retry_after {
-            retry_registration(&mut additions, changed, after);
-        }
-        let mut registration = weft_revisions::relay::Registration::default();
-        for entry in additions {
-            if let Some(book) = &entry.book {
-                if !self.local.deferred.contains_key(&book.library) {
-                    let pending = self
-                        .local
-                        .books
-                        .get_mut(&entry.document)
-                        .ok_or_else(invalid)?;
-                    let upload = pending.upload.take().ok_or_else(invalid)?;
-                    let log = pending.log.as_ref().ok_or_else(invalid)?;
-                    self.retry_after = Some(entry.document.clone());
-                    if !self
-                        .relay
-                        .stage_book(&mut registration, &head, log, &entry, upload)
-                        .await?
-                    {
-                        continue;
-                    }
-                }
-            }
-            entries.push(entry);
-        }
+        entries.extend(additions);
         entries.sort_by(|a, b| a.document.cmp(&b.document));
         let sealed = self
             .relay
@@ -1100,7 +1245,6 @@ impl Directory {
         self.relay
             .publish_registration(&self.journal, head, sealed, registration)
             .await?;
-        self.retry_after = None;
         Ok(true)
     }
 
@@ -1381,12 +1525,20 @@ impl Directory {
             if entry.book.is_none() || !self.opened.contains_key(&entry.document) {
                 match self.enroll(entry, sync, state, registry).await {
                     Ok(open) => {
-                        if self
+                        if let Some(pending) = self
                             .local
                             .books
                             .get(&entry.document)
-                            .is_some_and(|p| p.joined.is_none())
+                            .filter(|p| p.joined.is_none())
                         {
+                            // Use the confirmed listing, including after a lost
+                            // publication reply. Staging a child is not enough.
+                            if open
+                                .as_ref()
+                                .is_some_and(|book| book.key.library == pending.library)
+                            {
+                                self.window.registered(&pending.library);
+                            }
                             self.local.books.remove(&entry.document);
                             self.dirty = true;
                         }
@@ -1629,6 +1781,16 @@ impl Directory {
                     // reply can coincide with another client's key change.
                     local.stop().await;
                 } else if let Some(log) = &local.log {
+                    // Promotion reuses the worker. A later Free hold must
+                    // not inherit a failed first-publication wake.
+                    if let Some((_, signal)) = registry
+                        .lock()
+                        .unwrap()
+                        .get(doc)
+                        .filter(|(scope, _)| *scope == book.library)
+                    {
+                        signal.wait_for_capture(None);
+                    }
                     let mut open = OpenBook::new(book, log);
                     open.task = local.task.take();
                     return Ok(Some(open));
@@ -1786,18 +1948,191 @@ impl Directory {
     }
 }
 
-fn retry_registration(additions: &mut Vec<Entry>, changed: bool, after: &str) {
-    if changed || additions.iter().any(|e| e.book.is_none()) {
-        additions.retain(|e| e.book.is_none());
-    } else if let Some((index, _)) = additions
-        .iter()
-        .enumerate()
-        // Editor and stock scans each produce their own sorted run. Take
-        // the next document across both, wrapping only after the last ID.
-        .min_by_key(|(_, e)| (e.document.as_str() <= after, &e.document))
-    {
-        additions.swap(0, index);
-        additions.truncate(1);
+// Poll at most two initial uploads, leaving room for ordinary exchanges.
+// The directory owns the actual HTTP futures, not detached writer tasks.
+// A scan can interleave with a slow request but cannot race a journal write.
+struct InitialUpload {
+    doc: String,
+    started: bool,
+    transfer: futures_util::future::BoxFuture<'static, io::Result<StagedBook>>,
+}
+
+#[derive(Default)]
+struct Staging {
+    queue: std::collections::VecDeque<InitialUpload>,
+    ready: BTreeMap<String, StagedBook>,
+    failed: BTreeMap<String, (tokio::time::Instant, Option<relay::StorageLimit>)>,
+    cursor: String,
+}
+
+impl Staging {
+    fn failed(&mut self, doc: String, e: io::Error) {
+        eprintln!("Encrypted registration pending: {}", e.kind());
+        self.failed.insert(
+            doc,
+            (
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                relay::StorageLimit::from_error(&e),
+            ),
+        );
+    }
+
+    // Do not rescan the entire tablet for each completed notebook. Drain
+    // small batches together. The ordinary one-second enrollment scan
+    // publishes any partial progress even if a request is still pending.
+    async fn drive(&mut self) -> bool {
+        use std::task::Poll;
+        while !self.queue.is_empty() {
+            let (i, result) = std::future::poll_fn(|cx| {
+                for (i, job) in self.queue.iter_mut().take(2).enumerate() {
+                    if !job.started {
+                        self.cursor.clone_from(&job.doc);
+                        job.started = true;
+                    }
+                    if let Poll::Ready(result) = job.transfer.as_mut().poll(cx) {
+                        return Poll::Ready((i, result));
+                    }
+                }
+                Poll::Pending
+            })
+            .await;
+            let doc = self.queue.remove(i).unwrap().doc;
+            match result {
+                Ok(staged) => {
+                    self.failed.remove(&doc);
+                    self.ready.insert(doc, staged);
+                }
+                Err(e) => {
+                    let refresh = e.kind() == io::ErrorKind::AlreadyExists;
+                    self.failed(doc, e);
+                    if refresh {
+                        // The directory proof may be stale. Pull before retrying.
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn registration_order(additions: &mut [Entry], after: &str) {
+    // Editor and stock scans each produce their own sorted run. Rotate
+    // across both, including when arrivals keep sorting ahead of a retry.
+    additions.sort_unstable_by(|a, b| {
+        (a.document.as_str() <= after, &a.document)
+            .cmp(&(b.document.as_str() <= after, &b.document))
+    });
+}
+
+impl Directory {
+    fn stage_candidates(
+        &mut self,
+        mut additions: Vec<Entry>,
+        registry: &Registry,
+    ) -> io::Result<(Vec<Entry>, Registration)> {
+        let staging = &mut self.staging;
+        {
+            let clients = registry.lock().unwrap();
+            let allowed = |doc: &str| {
+                self.local.books.get(doc).is_some_and(|p| {
+                    p.target.is_none()
+                        && p.joined.is_none()
+                        && !self.hidden.contains(doc)
+                        && !self.local.deferred.contains_key(&p.library)
+                        && clients
+                            .get(doc)
+                            .is_some_and(|(scope, s)| scope == &p.library && !s.hidden())
+                })
+            };
+            staging.queue.retain(|job| allowed(&job.doc));
+            staging.ready.retain(|doc, _| allowed(doc));
+            staging.failed.retain(|doc, _| allowed(doc));
+        }
+        let now = tokio::time::Instant::now();
+        let mut ready = std::mem::take(&mut staging.ready);
+        let mut registration = Registration::default();
+        let mut accepted = Vec::new();
+        registration_order(&mut additions, &staging.cursor);
+        for entry in additions {
+            let Some(book) = &entry.book else {
+                accepted.push(entry);
+                continue;
+            };
+            if self.local.deferred.contains_key(&book.library) {
+                accepted.push(entry);
+                continue;
+            }
+            let doc = &entry.document;
+            let pending = self.local.books.get_mut(doc).ok_or_else(invalid)?;
+            if pending.target.is_some() || pending.joined.is_some() {
+                continue;
+            }
+            let log = pending.log.as_ref().ok_or_else(invalid)?;
+            let first = pending.upload.take().ok_or_else(invalid)?;
+            if let Some(receipt) = ready.remove(doc) {
+                match registration.include(&receipt, log, &entry) {
+                    Ok(true) => {
+                        staging.ready.insert(doc.clone(), receipt);
+                        accepted.push(entry);
+                        continue;
+                    }
+                    Ok(false) => (), // A later metadata save needs its own receipt.
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        staging.ready.insert(doc.clone(), receipt);
+                        continue;
+                    }
+                    Err(e) => {
+                        staging.failed(doc.clone(), e);
+                        continue;
+                    }
+                }
+            }
+            if staging.queue.len() + staging.ready.len() + ready.len() >= Registration::LIMIT
+                || staging.queue.iter().any(|job| &job.doc == doc)
+                || staging
+                    .failed
+                    .get(doc)
+                    .is_some_and(|(until, _)| *until > now)
+            {
+                continue;
+            }
+            let (root, signal) = {
+                let clients = registry.lock().unwrap();
+                let (_, root) = clients.get("").ok_or_else(invalid)?;
+                let Some((_, signal)) = clients
+                    .get(doc)
+                    .filter(|(scope, signal)| *scope == book.library && !signal.hidden())
+                else {
+                    continue;
+                };
+                (root.clone(), signal.clone())
+            };
+            let active = signal.clone();
+            let upload = self.relay.stage_book(
+                move || {
+                    if active.hidden() {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    Ok(root.directory.lock().unwrap().clone())
+                },
+                log.clone(),
+                &entry,
+                first,
+            )?;
+            staging.queue.push_back(InitialUpload {
+                doc: doc.clone(),
+                started: false,
+                transfer: Box::pin(async move {
+                    let _slot = relay::TRANSFERS.acquire().await.unwrap();
+                    let mark = signal.mark_transfer().await;
+                    let result = upload.await;
+                    signal.finish_transfer(mark, result.is_ok());
+                    result
+                }),
+            });
+        }
+        Ok((accepted, registration))
     }
 }
 
@@ -1913,6 +2248,45 @@ fn directory_tracks_confirmed_opens_without_replaying_page_turns() -> io::Result
     Ok(())
 }
 
+#[tokio::test]
+async fn initial_transfers_are_bounded_and_cancel_with_their_writer() {
+    use futures_util::FutureExt;
+    let mut staging = Staging::default();
+    let (tx, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let mut gates = BTreeMap::new();
+    for name in ["a", "b", "c", "d"] {
+        let tx = tx.clone();
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        gates.insert(name, release);
+        staging.queue.push_back(InitialUpload {
+            doc: name.into(),
+            started: false,
+            transfer: Box::pin(async move {
+                tx.send(name).unwrap();
+                wait.await.unwrap();
+                Err(io::ErrorKind::WouldBlock.into())
+            }),
+        });
+    }
+    assert!(staging.drive().now_or_never().is_none());
+    assert_eq!(starts.try_recv().unwrap(), "a");
+    assert_eq!(starts.try_recv().unwrap(), "b");
+    assert!(starts.try_recv().is_err());
+    // The first upload stays alive across polls. Its peer's failure
+    // yields a transfer slot immediately, with only that peer backed off.
+    gates.remove("b").unwrap().send(()).unwrap();
+    assert!(staging.drive().now_or_never().is_none());
+    assert_eq!(starts.try_recv().unwrap(), "c");
+    assert!(starts.try_recv().is_err());
+    assert_eq!(staging.cursor, "c");
+    assert_eq!(staging.failed.len(), 1);
+    assert!(staging.failed["b"].0 > tokio::time::Instant::now());
+    staging.queue.retain(|job| job.doc != "a");
+    assert!(gates.remove("a").unwrap().send(()).is_err());
+    drop(staging);
+    assert!(gates.into_values().all(|gate| gate.send(()).is_err()));
+}
+
 #[test]
 fn registration_retries_rotate_across_editor_and_stock() {
     let entry = |id: &str| Entry {
@@ -1933,24 +2307,12 @@ fn registration_retries_rotate_across_editor_and_stock() {
     let mut after = String::from("c");
     for expected in ["a", "b", "c", "a"] {
         let mut next = candidates.to_vec();
-        retry_registration(&mut next, false, &after);
-        assert_eq!(next.len(), 1);
+        registration_order(&mut next, &after);
+        assert_eq!(next.len(), 3);
         assert_eq!(next[0].document, expected);
         after = next.remove(0).document;
     }
-    let mut next = candidates.to_vec();
-    retry_registration(&mut next, true, &after);
-    assert!(next.is_empty());
-    let mut next = candidates.to_vec();
-    next.push(Entry {
-        book: None,
-        ..entry("d")
-    });
-    retry_registration(&mut next, false, &after);
-    assert_eq!(next.len(), 1);
-    assert!(next[0].book.is_none());
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};

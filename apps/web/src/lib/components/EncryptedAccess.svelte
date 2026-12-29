@@ -159,12 +159,26 @@
     // Share only an invalidation, then read values from our own library.
     let captions = $state(0)
     let searchRevision = $state(0)
-    $effect(() => library?.watchBrowserChanges(field => {
+    async function peerDirectory(open: Library) {
+        if (await open.browserDirectoryChanged().catch(() => true) && open === library) requestCheck(0)
+    }
+    async function peerDownload(book: Session['book']) {
+        // A sibling can verify a download even when our live feed missed
+        // the update. Ignore unrelated Main journals. A branch may also
+        // need a change to its parent, so keep its normal reconciliation.
+        if (!branch && !await book.main.localChanged().catch(() => true)) return
+        if (document.hidden || watchedBook !== book || archivedBranch || !access.current() || access.localOnly) return
+        hint()
+        pageChanged()
+    }
+    $effect(() => library?.watchBrowserChanges((field, peer) => {
         // A hidden sibling can deliver the last edit of a tab that closed.
         if (field === 'content' || field === 'lastModified' || field === 'lastOpened') schedule(650, true)
         if (document.hidden) return
-        if (field === 'directory') requestCheck(0)
-        if (field === 'content' && watchedBook && !navigator.onLine) hint()
+        if (peer && field === 'directory' && library) void peerDirectory(library)
+        const content = field === 'content' || field === 'received'
+        if (peer && field === 'received' && watchedBook) void peerDownload(watchedBook)
+        else if (content && watchedBook && !navigator.onLine) hint()
         // Another tab may have delivered our last edit. A receipt can
         // prompt a check, but only exchange() can confirm this canvas.
         if (field === 'size' && canvas && !canvas.preview && !access.localOnly && (background || awaitingReceipt())) {
@@ -172,8 +186,8 @@
             if (!background) hint()
         }
         if (canvas) return
-        if (field === sortMode || field === 'content') captions++
-        if (field === 'content' || field === 'lastModified' || field === 'size') searchRevision++
+        if (field === sortMode || content) captions++
+        if (content || field === 'lastModified' || field === 'size') searchRevision++
     }))
     const dateList = $derived([...entries.keys(), ...trash.keys()].sort().join())
     let dates = $state.raw<{ mode: Sort; values: Map<string, number> }>()
@@ -237,6 +251,9 @@
         for (const item of items) if (!item.excluded) (item.trashed ? removed : live).set(item.document, item)
         entries = live
         trash = removed
+        // A hold or move to Trash unmounts BranchPanel without a close
+        // event. Restoring this book must also restore the live editor.
+        if (!active || active.availability) branchDialog = false
         // A later policy refresh cannot turn a held view into a new visit.
         if (active?.availability) visited = true
         if (active) folder = here(active)
@@ -291,7 +308,7 @@
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let header = $state.raw<ReturnType<typeof NotebookHeader>>()
-    const watchedBook = $derived(!excluded && !active?.availability && canvas && !canvas.preview && session?.book)
+    const watchedBook = $derived(!excluded && !active?.availability && canvas && !canvas.preview && !branchDialog && session?.book)
     let status = $state('')
     let pendingShapes = $state(false)
     // A local page is immediately editable. Only a successful exchange
@@ -312,6 +329,9 @@
 
     let pdf = new NotebookPdf()
     let background: { stop: AbortController; task: Promise<void> } | undefined
+    let pendingPage = false, nextPageProbe = 0
+    let readDuringDrain: (() => void) | undefined
+    let drainFirst = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let due = 0
     let visiblePage = $state(!document.hidden)
@@ -332,6 +352,11 @@
     function hint() {
         if (!pendingHint) requestCheck(180)
     }
+    function pageChanged() {
+        pendingPage = true
+        nextPageProbe = 0
+        readDuringDrain?.()
+    }
 
     $effect(() => {
         if (!listen || !library) return
@@ -344,7 +369,11 @@
     $effect(() => {
         void watchedBranch
         if (!listen || !watchedBook) return
-        const close = watchChanges(watchedBook.events(access.scope.key), access.signal, hint, live => {
+        nextPageProbe = 0
+        const close = watchChanges(watchedBook.events(access.scope.key), access.signal, () => {
+            hint()
+            pageChanged()
+        }, live => {
             notebookLive = live
             if (!live) schedule()
         })
@@ -387,7 +416,8 @@
     })
 
     async function poll(stop: AbortSignal) {
-        let update = false, checked = false
+        let update = false, checked = false, probing = false
+        let owner: Session | undefined
         // Firefox can recover connectivity after an offline reload without
         // dispatching an online event to the new document.
         connected = navigator.onLine
@@ -400,7 +430,7 @@
             // IndexedDB can abort a read. Retry this hint once, even if
             // preparing the page changed the verification state.
             const retry = verification !== 'retry'
-            try { await exchange(signal, true) }
+            try { await exchange(signal, 'local') }
             catch {
                 if (current()) {
                     verification = 'retry'
@@ -411,21 +441,50 @@
         }
         try {
             // A different browser can pause sync while this page is open.
-            if (open && await open.refresh(signal) && current()) {
+            // A foreground exchange can leave too little of the deadline
+            // for a sibling. Reserve a fresh policy-checked pass if needed.
+            const drainOnly = drainFirst && !!open
+            // Consume the turn even if another directory race rejects it.
+            drainFirst = false
+            const foreground = watchedBook && !branch && session
+            const reader = foreground ? {
+                document: foreground.document, book: foreground.book,
+                onRead: async (changed: boolean) => {
+                    if (!current() || session !== foreground || !watchedBook || branch) return
+                    if (changed) await exchange(signal, 'pulled')
+                    // Directory-only hints can arrive on every rejected retry.
+                    // Even an unchanged page consumed an inventory request.
+                    // A new notebook hint cancels the cooldown immediately.
+                    if (current() && session === foreground && !pendingPage && !foreground.book.editorUpdate())
+                        nextPageProbe = performance.now() + 5000
+                },
+            } : undefined
+            const probe = !drainOnly && performance.now() >= nextPageProbe ? reader : undefined
+            probing = !!probe
+            if (open && await open.refresh(signal, probe) && current()) {
                 list()
                 if (!excluded) canvas?.templates?.refresh?.()
             }
-            if (!current() || canvas?.preview) return
-            if (!excluded && !active?.availability && canvas && session) {
+            probing = false
+            if (!current()) return
+            // History, Trash and Branches suspend this canvas. Keep its
+            // session reserved below while unrelated saves still drain.
+            if (!drainOnly && watchedBook && session) {
                 const parent = displayed
+                owner = session
                 try {
+                    // This exchange covers earlier hints, including the
+                    // initial live frame received during a reconnect.
+                    pendingPage = false
                     await exchange(signal)
                     if (current()) {
                         checked = true
                         deferred = !!session?.book.editorUpdate()
                     }
                 } catch (cause) {
-                    if (!current() || access.localOnly || !canvas || displayed !== parent) return
+                    // A new edit keeps its own save label. It must not
+                    // strand the other notebooks in this session.
+                    if (!current() || access.localOnly || !canvas || session !== owner) return
                     deferred = true
                     verification = 'retry'
                     const idle = editor?.idleNotebook()
@@ -435,18 +494,42 @@
                     else if (code === 409 || code === 423) {
                         if (status === 'synced') status = ''
                         if (await open?.refresh(signal) && current()) list()
-                    } else if (idle) status = code === 507
-                        ? 'Waiting for storage space. Weft will retry.' : 'Sync paused. Weft will retry.'
+                    } else if (code === 507 && idle && displayed === parent) {
+                        status = 'Waiting for storage space. Weft will retry.'
+                    }
                 }
             }
             if (!current()) return
             needsUpdate = update
             if (!open) return
-            const retrying = await open.resumeEdits(signal, session, true)
+            // Never abort an upload for a page hint. A burst can trigger
+            // one verified Main read alongside a slow drain. Keep the hint
+            // for a full policy-checked exchange when both tasks finish.
+            let delay: ReturnType<typeof setTimeout> | undefined
+            let reading: Promise<void> | undefined, readFailure: unknown
+            const readHint = reader ? () => {
+                if (delay !== undefined || !current()) return
+                const read = open.foregroundRead(reader, signal)
+                delay = setTimeout(() => {
+                    if (!current() || session !== foreground || !watchedBook || branch || document.hidden) return
+                    reading = read().catch(cause => { readFailure = cause })
+                }, 180)
+            } : undefined
+            readDuringDrain = readHint
+            if (pendingPage) readHint?.()
+            const retrying = await open.resumeEdits(signal, session, true).finally(async () => {
+                clearTimeout(delay)
+                if (readDuringDrain === readHint) readDuringDrain = undefined
+                await reading
+            })
             if (!current()) return
+            if (readFailure) throw readFailure
             heldEdits = open.heldEdits
             if (policy && (session || selected?.availability || [...entries.values()].some(i => i.availability))) list()
-            paused = false
+            // Draining can change policy and the listing. Recheck before
+            // exchanging the canvas and keep its outstanding send wakeup.
+            paused = drainOnly
+            if (drainOnly) requestCheck(180)
             waiting = retrying > heldEdits.paused.length + heldEdits.trash.length
         } catch (cause) {
             if (current()) {
@@ -457,7 +540,12 @@
             // A timed-out pass consumed its hint. A quiet live feed may
             // never send another one. Navigation aborts need no retry.
             if (!stop.aborted && access.current() && !access.localOnly && open === library) {
-                if (deadline?.aborted) paused = true
+                if (deadline?.aborted) {
+                    paused = true
+                    // Even a successful foreground exchange may have
+                    // consumed most of this pass before the drain expired.
+                    if (probing || owner && owner === session) drainFirst = true
+                }
                 if (paused && !checked && watchedBook && !needsUpdate) {
                     if (verification !== 'retry') schedule(1000)
                     verification = 'retry'
@@ -474,6 +562,15 @@
         if (!waitingForIdle || waitingForIdle !== canvas) return
         waitingForIdle = undefined
         hint()
+    }
+    // Adoption briefly disables or replaces header buttons. Keep the
+    // pressed control alive through pointer-up, even on a slow download.
+    const headerPointers = new Set<number>()
+    function releaseHeader(event?: PointerEvent) {
+        if (!headerPointers.size) return
+        if (event) headerPointers.delete(event.pointerId)
+        else headerPointers.clear()
+        if (!headerPointers.size) resumeHandoff()
     }
     // Dismissing the page picker or finishing a rename has no canvas
     // release event. An offline tab might get no further notifications.
@@ -500,13 +597,14 @@
         timer = setTimeout(() => {
             timer = undefined
             if (background) return // Its completion schedules the next pass.
-            if (busy || branchDialog || editing?.kind === 'revise') return schedule(pendingHint ? 1000 : 5000)
+            if (busy || editing?.kind === 'revise') return schedule(pendingHint ? 1000 : 5000)
             // Offline, only a visible editor with a fresh hint needs the
             // local journal. Keep the upload wakeup for reconnection.
             const offline = !navigator.onLine
             if (!access.current() || (offline ? document.hidden || !pendingHint : document.hidden && !outgoing)) return schedule(5000)
             const sending = outgoing
             pendingHint = false
+            if (!drainFirst) pendingPage = false
             outgoing = false
             const stop = new AbortController()
             const task = poll(stop.signal).finally(() => {
@@ -528,6 +626,7 @@
     function wake() {
         visiblePage = !document.hidden
         if (!visiblePage || !access.current()) return
+        nextPageProbe = 0
         connected = navigator.onLine
         captions++
         searchRevision++
@@ -548,13 +647,13 @@
             : 'Weft couldn’t merge ' + held.length + ' versions. Check History.'
     }
 
-    async function exchange(signal: AbortSignal, local = false) {
+    async function exchange(signal: AbortSignal, mode: 'sync' | 'local' | 'pulled' = 'sync') {
         const { book } = session!
         const view = canvas!
         const parent = displayed
         const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view && displayed === parent
         let sharingIssue: string | undefined
-        if (!local && branch && branches) {
+        if (mode === 'sync' && branch && branches) {
             const remote = await branches.exchange(signal).catch(cause => {
                 const issue = (cause as { sharing?: string })?.sharing
                 if (!issue) throw cause
@@ -574,13 +673,17 @@
                 return
             }
         }
-        const held = local ? await book.replayEditor() : await book.exchangeEditor(undefined, signal)
+        // A read-only pull during window contention may hand off a
+        // verified page, but only a full exchange confirms the outbox.
+        const held = mode === 'local' ? await book.replayEditor()
+            : mode === 'sync' ? await book.exchangeEditor(undefined, signal) : undefined
         if (!current()) return
         const target = book.editorUpdate()
-        if (local && !target) return
+        if (mode !== 'sync' && !target) return
         if (target) verification = 'checking'
         else editor?.imagesOnline()
-        if (!editor?.idleNotebook()) {
+        const idle = editor?.idleNotebook()
+        if (!idle) {
             if (verification || status === 'saved') waitingForIdle = view
             return
         }
@@ -594,22 +697,25 @@
             const labels = await book.pageNames(target, order)
             const next = order.indexOf(page)
             const data = next < 0 ? undefined : await book.page(target, page, true)
-            const idle = editor?.idleNotebook()
-            if (!current()) return
-            if (!idle || header?.picking()) {
-                waitingForIdle = view
-                return
+            // Keep the canvas live while the browser grants the key lock.
+            // Claim input only when this exact revision can be adopted.
+            const claim = () => {
+                if (!current() || watchedBook !== book || idle.localRevision !== parent) return
+                if (editor?.idleNotebook() !== idle || header?.picking() || headerPointers.size) {
+                    waitingForIdle = view
+                    return
+                }
+                const restore = { foreground: busy, titleFocused: header?.titleFocused(), focus: editor?.captureFocus() }
+                busy = true
+                return restore
             }
-            if (idle.localRevision !== parent || repair !== book.editorRepair) return
-            const foreground = busy
-            // A background handoff also replaces the header. Keep keyboard
-            // focus after a rename unless the user moved to another control.
-            const titleFocused = header?.titleFocused()
-            const focus = editor?.captureFocus()
-            busy = true
+            let handoff: ReturnType<typeof claim>
             try {
-                const revision = await book.adoptEditor(parent, target, repair)
-                if (!access.current() || canvas !== view) return
+                const revision = await book.adoptEditor(parent, target, repair, () => {
+                    handoff = claim()
+                    return !!handoff
+                })
+                if (!revision || !access.current() || canvas !== view) return
                 if (!data || book.editorAuthor !== view.journal.authorUuid ||
                     JSON.stringify(data.source) !== JSON.stringify(view.journal.source)) await readPage()
                 else {
@@ -629,21 +735,21 @@
             } catch {
                 // Once the writer has adopted a replacement, the old
                 // sheet must never accept new strokes.
-                if (canvas === view && book.editorTip() !== parent) {
+                if (handoff && canvas === view && book.editorTip() !== parent) {
                     closeBook()
                     error = 'Couldn’t open the updated page. Reopen the document to try again.'
                 }
                 throw Error()
             } finally {
-                busy = foreground
-                if (focus || titleFocused) {
+                if (handoff) busy = handoff.foreground
+                if (handoff?.focus || handoff?.titleFocused) {
                     await tick()
                     if (access.current() && canvas === view && document.activeElement === document.body) {
-                        if (titleFocused) header?.focusTitle()
-                        else focus?.restore()
+                        if (handoff.titleFocused) header?.focusTitle()
+                        else handoff.focus?.restore()
                     }
                 }
-                address()
+                if (handoff) address()
             }
         }
         if (!held || signal.aborted || !access.current() || book !== session?.book) return
@@ -674,6 +780,9 @@
 
     // A shallow history traversal does not run SvelteKit's navigation hooks.
     // Use the same save barrier as a click, serializing rapid Back/Forward.
+    // A directory refresh can finish after the URL changes but before
+    // hashchange runs. Only rewrite a hash we have followed or set ourselves.
+    let handledHash = ''
     let pendingLink = $state(false)
     let following = $state(false)
     $effect(() => {
@@ -723,11 +832,12 @@
     }
 
     function address(push = false) {
-        if (!library || settings || pendingLink || following || !access.current()) return
+        if (!library || settings || pendingLink || following || location.hash !== handledHash || !access.current()) return
         const target = canvas && session && pages[index] ? 'app/' + session.document + '/' + branchPath + pages[index]
             : folder ? 'folder/' + folder : ''
         const hash = target ? '#' + library.id + '/' + target : ''
         if (location.hash !== hash) (push ? pushState : replaceState)('/library' + hash, {})
+        handledHash = hash
     }
 
     function enter(id: string) {
@@ -739,6 +849,7 @@
     }
 
     async function follow() {
+        handledHash = location.hash
         pendingLink = false
         following = true
         try {
@@ -775,8 +886,10 @@
         preview?.original?.book.close()
         session?.book.close()
         inspecting = branchDialog = false
+        headerPointers.clear()
         branches = branch = undefined
         receiptView = waitingForIdle = undefined
+        drainFirst = false
         verification = undefined
         session = canvas = preview = retained = undefined
         tools = {}
@@ -954,6 +1067,7 @@
                         if (canvas === view) status = 'Saved in this browser. Reopen the notebook when your tablet is online.'
                     })
                 }
+                nextPageProbe = 0
                 schedule(650, true)
             },
         }
@@ -961,6 +1075,7 @@
         pendingText = typing = pendingShapes = false
         waitingForIdle = undefined
         verification = view.preview ? undefined : 'checking'
+        nextPageProbe = 0
         canvas = view
         if (!retained) {
             recovered = []
@@ -1650,6 +1765,7 @@
 {/snippet}
 
 <svelte:window onhashchange={() => { pendingLink = true; opening?.stop.abort(cancelledOpen) }}
+    onpointerupcapture={releaseHeader} onpointercancelcapture={releaseHeader} onblur={() => releaseHeader()}
     onfocus={wake} onpageshow={wake} onpagehide={() => visiblePage = false}
     ononline={wake} onoffline={() => { connected = false; hint() }}
     ondragover={drop} ondrop={drop} ondragleave={e => { if (!e.relatedTarget) fileTarget = '' }} />
@@ -1738,7 +1854,8 @@
 
 {#if canvas && session}
     <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0 max-sm:[--wf-dock-width:48px]!" style:--wf-dock-width={canvas.templates ? '90px' : '48px'}>
-        <header class="wf-notebook-header max-sm:gap-0!" aria-label="Encrypted notebook">
+        <header class="wf-notebook-header max-sm:gap-0!" aria-label="Encrypted notebook"
+            onpointerdowncapture={event => { if (event.button === 0) headerPointers.add(event.pointerId) }}>
             <span bind:this={menuTarget} inert={excluded || archivedBranch} class="wf-header-menu"></span>
             {#if library && !inspecting && !excluded && !active?.availability &&
                 (branchDialog || !preview || !branch && preview.position >= 0 && !preview.original && !preview.pending &&

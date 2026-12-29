@@ -49,10 +49,18 @@ async function offlineText(tab: Page, text: string) {
     // Branch dialogs can restore keyboard focus to the header. Exercise
     // the visible tool and wait until this canvas owns the input.
     await button(tab, 'Text — T').click()
+    await placeLabel(tab, text)
+}
+
+async function placeLabel(tab: Page, text: string, onFocus?: () => Promise<void>) {
     const box = (await canvas(tab).boundingBox())!
     await tab.mouse.click(box.x + box.width / 2, box.y + 260)
     const label = tab.locator('.tl-shape[data-shape-type=text]')
     await expect(label.locator('[contenteditable=true]')).toBeFocused()
+    if (onFocus) {
+        await onFocus()
+        await expect(label.locator('[contenteditable=true]')).toBeFocused()
+    }
     await tab.keyboard.type(text)
     await canvas(tab).click({ position: { x: 210, y: 340 } })
     await expect(label.locator('[contenteditable=true]')).toHaveCount(0)
@@ -227,6 +235,31 @@ test('active search catches a typed column edit in another tab without reopening
     await expect(canvas(page)).toHaveCount(0)
 })
 
+// Delay the browser's next write lock after reading the sibling's
+// journal. Forward the request unchanged, including its real callback.
+function holdAdoption(tab: Page) {
+    return tab.evaluateHandle(() => {
+        const get = IDBObjectStore.prototype.get
+        const resume = Promise.withResolvers<void>(), finished = Promise.withResolvers<void>()
+        const gate = { held: false, release() { resume.resolve(); return finished.promise } }
+        IDBObjectStore.prototype.get = function (key) {
+            if (this.transaction.mode === 'readonly' && typeof key === 'string' && key.includes('/save/')) {
+                IDBObjectStore.prototype.get = get
+                navigator.locks.request = new Proxy(navigator.locks.request, {
+                    apply(request, locks, args) {
+                        if (args[0] !== 'weft-key-change') return Reflect.apply(request, locks, args)
+                        navigator.locks.request = request
+                        gate.held = true
+                        return resume.promise.then(() => Reflect.apply(request, locks, args)).finally(finished.resolve)
+                    },
+                })
+            }
+            return get.call(this, key)
+        }
+        return gate
+    })
+}
+
 for (const closed of ['first', 'second']) test(`offline edits from both canvases survive losing the ${closed} tab`,
     async ({ page, context, browser }) => {
         const code = await createLibrary(page)
@@ -238,8 +271,14 @@ for (const closed of ['first', 'second']) test(`offline edits from both canvases
         await context.setOffline(true)
 
         const labels = ['From the first tab', 'From the second tab']
+        const gate = closed === 'first' ? await holdAdoption(peer) : undefined
+        if (gate) await button(peer, 'Text — T').click()
         await offlineText(page, labels[0]!)
-        await offlineText(peer, labels[1]!)
+        if (gate) {
+            await peer.bringToFront()
+            await expect.poll(() => gate.evaluate(g => g.held)).toBe(true)
+            await placeLabel(peer, labels[1]!, () => gate.evaluate(g => g.release()))
+        } else await offlineText(peer, labels[1]!)
         const [lost, survivor] = closed === 'first' ? [page, peer] : [peer, page]
         await loseTab(lost)
         await survivor.bringToFront()
@@ -433,3 +472,385 @@ test('one unreadable outbox leaves other notebooks free to sync and keeps the or
             await expect(text).toHaveText('Recover me')
         } finally { await fresh.close() }
     })
+
+async function cacheBranches(page: Page) {
+    await reviewBranch(page)
+    await button(page, 'Branches').click()
+    await button(page, 'Main').click()
+    await expect(page.getByRole('dialog')).toBeHidden()
+    await expect(button(page, 'Branches')).toContainText('Main')
+}
+
+for (const review of ['History', 'Branches']) test(`an offline sibling publishes while ${review} stays open`,
+    async ({ page, browser, context }) => {
+        const code = await createLibrary(page)
+        await createItem(page, 'Review')
+        await createItem(page, 'Queued')
+        await openNotebook(page, 'Review')
+        if (review === 'Branches') await cacheBranches(page)
+        await addText(page, 'Live page')
+        await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+        await button(page, 'Close').click()
+        await openNotebook(page, 'Queued')
+        await context.setOffline(true)
+        await offlineText(page, 'Offline edit')
+        await button(page, 'Close').click()
+        await openNotebook(page, 'Review')
+        await button(page, review).click()
+        const version = page.getByLabel('Page version', { exact: true })
+        if (review === 'History') {
+            await version.selectOption({ label: 'Version 1' })
+            await expect(version.locator('option:checked')).toHaveText('Version 1')
+        } else await expect(button(page, 'Review')).toBeVisible()
+
+        // Leave the review undisturbed. No other tab can send this edit.
+        const directory = directoryId(page)
+        const sent = page.waitForResponse(r => r.ok() && notebookAppend(r.request(), directory), { timeout: 10_000 })
+        await context.setOffline(false)
+        await sent
+        const reader = await browser.newPage()
+        try {
+            await login(reader)
+            await unlock(reader, code)
+            await openNotebook(reader, 'Queued')
+            await expect(reader.locator('.tl-shape[data-shape-type=text]')).toHaveText('Offline edit')
+        } finally { await reader.close() }
+        const label = page.locator('.tl-shape[data-shape-type=text]:visible')
+        if (review === 'History') {
+            await expect(version.locator('option:checked')).toHaveText('Version 1')
+            await expect(label).toHaveCount(0)
+            await button(page, 'Back').click()
+        } else await button(page, 'Close branches').click()
+        await expect(label).toHaveText('Live page')
+    })
+
+test('Trash during branch review keeps the offline edit until the notebook is restored', async ({ page, browser, context }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Archived', 'folder')
+    await button(page, 'Archived').click()
+    await createItem(page, 'Draft')
+    await openNotebook(page, 'Draft')
+    await cacheBranches(page)
+    const directory = directoryId(page)
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await context.setOffline(true)
+        await offlineText(page, 'Still mine')
+        await button(page, 'Branches').click()
+        await expect(button(page, 'Review')).toBeVisible()
+        await button(peer, 'Actions for Archived').click()
+        peer.once('dialog', dialog => dialog.accept())
+        await peer.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click()
+        await button(peer, 'Trash').click()
+        await expect(button(peer, 'Restore Archived')).toBeEnabled()
+        let sent = 0
+        page.on('request', request => { if (notebookAppend(request, directory)) sent++ })
+        await context.setOffline(false)
+        await expect(page.getByText('Moved to Trash. Unsynced edits stay in this browser.')).toBeVisible()
+        await expect(page.getByRole('dialog')).toBeHidden()
+        expect(sent).toBe(0)
+        await button(peer, 'Restore Archived').click()
+        await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+        await button(peer, 'Back to Library').click()
+        await button(peer, 'Archived').click()
+        await openNotebook(peer, 'Draft')
+        await expect(peer.locator('.tl-shape[data-shape-type=text]')).toHaveText('Still mine')
+    } finally { await peer.close() }
+})
+
+async function createStream(page: Page, name: string): Promise<string> {
+    const creating = page.waitForRequest('**/api/encrypted/v3/commit')
+    await createItem(page, name)
+    return (await creating).postDataJSON().items.find((item: { tag: string | null }) => item.tag === null).stream
+}
+
+test('an edit during a failed active inventory leaves a sibling free to upload', async ({ page, context, browser }) => {
+    const code = await createLibrary(page)
+    const active = await createStream(page, 'Foreground')
+    const queued = await createStream(page, 'Queued')
+    await openNotebook(page, 'Queued')
+    await context.setOffline(true)
+    await offlineText(page, 'Unrelated upload')
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Foreground')
+    const fail = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
+    let attempts = 0, delivered = false
+    await page.route('**/' + active + '/inventory', async route => {
+        if (++attempts === 1) {
+            await fail.promise
+            await route.fulfill({ status: 503 }).catch(() => {})
+        } else {
+            await resume.promise
+            await route.continue().catch(() => {})
+        }
+    })
+    page.on('response', response => {
+        if (response.ok() && response.url().endsWith('/' + queued + '/append')) delivered = true
+    })
+    try {
+        await context.setOffline(false)
+        await expect.poll(() => attempts).toBe(1)
+        await offlineText(page, 'Keep active')
+        fail.resolve()
+        await expect.poll(() => delivered).toBe(true)
+        await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    } finally { fail.resolve(); resume.resolve() }
+    await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    const reader = await browser.newPage()
+    try {
+        await login(reader)
+        await unlock(reader, code)
+        const text = reader.locator('.tl-shape[data-shape-type=text]')
+        await openNotebook(reader, 'Queued')
+        await expect(text).toHaveText('Unrelated upload')
+        await button(reader, 'Close').click()
+        await openNotebook(reader, 'Foreground')
+        await expect(text).toHaveText('Keep active')
+    } finally { await reader.close() }
+})
+
+test('a stalled sibling yields to active ink and resumes its exact offline save', async ({ page, browser, context }) => {
+    const code = await createLibrary(page)
+    const stalled = await createStream(page, 'Stalled')
+    const foreground = await createStream(page, 'Foreground')
+    const peer = await browser.newPage()
+    const delayed = Promise.withResolvers<void>()
+    const visit = Promise.withResolvers<void>(), incoming = Promise.withResolvers<void>()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Foreground')
+        await openNotebook(page, 'Stalled')
+        await context.setOffline(true)
+        await offlineText(page, 'Preserved offline')
+        await button(page, 'Close').click()
+        await openNotebook(page, 'Foreground')
+        let waiting = 0, interrupted = 0, reads = 0
+        page.on('requestfailed', request => {
+            if (request.url().endsWith('/' + stalled + '/inventory')) interrupted++
+        })
+        await page.route('**/' + stalled + '/inventory', async route => {
+            waiting++
+            await delayed.promise
+            await route.continue().catch(() => {})
+        })
+        // Finish the encrypted last-opened batch while a page read is in
+        // flight. The directory objects change, the registration does not.
+        await page.route('**/api/encrypted/v3/commit', async route => {
+            await visit.promise
+            await route.continue().catch(() => {})
+        })
+        await page.route('**/' + foreground + '/inventory', async route => {
+            if (waiting) {
+                reads++
+                await incoming.promise
+            }
+            await route.continue().catch(() => {})
+        })
+        await context.setOffline(false)
+        await expect.poll(() => waiting).toBe(1)
+        const text = '.tl-shape[data-shape-type=text]'
+        await addText(peer, 'Incoming')
+        await expect.poll(() => reads).toBe(1)
+        visit.resolve()
+        await expect.poll(() => activity(page), { timeout: 3000 }).toEqual({ views: 2, outgoing: 0 })
+        incoming.resolve()
+        // The sibling still has no reply. Waiting for the old, shared 20 s
+        // deadline would leave the active page stale.
+        await expect(page.locator(text)).toHaveText('Incoming', { timeout: 6000 })
+        // A new foreground hint must never cancel an otherwise viable
+        // transfer. A busy page could starve every retry the same way.
+        const next = peer.waitForResponse(r => r.ok() && r.url().endsWith('/' + foreground + '/append'))
+        await peer.keyboard.press('t')
+        await canvas(peer).click({ position: { x: 350, y: 400 } })
+        await peer.keyboard.type('Follow-up')
+        await peer.keyboard.press('Escape')
+        await next
+        await expect(peer.locator(text)).toHaveCount(2)
+        expect(reads).toBe(1)
+        expect(waiting).toBe(1)
+        const accepted = page.waitForResponse(r => r.url().endsWith('/' + stalled + '/append') && r.ok())
+        delayed.resolve()
+        await accepted
+        expect(interrupted).toBe(0)
+        // The coalesced follow-up gets a normal exchange after the
+        // original upload finishes, without having to wake the tab.
+        await expect(page.locator(text).filter({ hasText: 'Follow-up' })).toBeVisible()
+        await expect(page.locator(text).filter({ hasText: 'Incoming' })).toBeVisible()
+        await button(peer, 'Close').click()
+        await openNotebook(peer, 'Stalled')
+        await expect(peer.locator(text)).toHaveText('Preserved offline')
+    } finally {
+        visit.resolve()
+        incoming.resolve()
+        delayed.resolve()
+        await peer.close()
+    }
+})
+
+test('damaged activity stays isolated across restart and two rejected directory writes', async ({ page, context, browser }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Second')
+    await createItem(page, 'First')
+    await createItem(page, 'Archived', 'folder')
+    await button(page, 'Archived').click()
+    await createItem(page, 'Held')
+    await button(page, 'Back to Library').click()
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await context.setOffline(true)
+        await openNotebook(page, 'First')
+        await expect.poll(() => activity(page)).toEqual({ views: 1, outgoing: 1 })
+        await button(page, 'Close').click()
+        // One damaged packet and an older availability record without holders
+        // in this test's disposable browser journal. Neither grants a visit.
+        await page.evaluate(async () => {
+            const name = (await indexedDB.databases()).find(db => db.name?.startsWith('weft-encrypted/'))!.name!
+            await new Promise<void>((resolve, reject) => {
+                const open = indexedDB.open(name)
+                open.onerror = () => reject(open.error)
+                open.onsuccess = () => {
+                    const db = open.result
+                    const tx = db.transaction('pages', 'readwrite')
+                    const store = tx.objectStore('pages')
+                    const keys = store.getAllKeys()
+                    keys.onsuccess = () => {
+                        store.put(Uint8Array.of(0), keys.result.find(k => String(k).startsWith('activity/'))!)
+                        store.put(new TextEncoder().encode('{"plans":{},"status":{}}'), 'availability/' + location.origin)
+                    }
+                    tx.oncomplete = () => resolve()
+                    tx.onabort = () => reject(tx.error)
+                    db.close()
+                }
+            })
+        })
+        await button(page, 'Archived').click()
+        await openNotebook(page, 'Held')
+        await expect.poll(() => activity(page)).toEqual({ views: 2, outgoing: 2 })
+        await button(page, 'Close').click()
+        await button(page, 'Back to Library').click()
+        await openNotebook(page, 'Second')
+        await expect.poll(() => activity(page)).toEqual({ views: 3, outgoing: 3 })
+        await button(page, 'Close').click()
+        await page.goto('about:blank')
+        await context.setOffline(false)
+        const statuses: number[] = []
+        await page.route('**/api/encrypted/v3/commit', async route => {
+            if (!statuses.length) {
+                await button(peer, 'Actions for Archived').click()
+                peer.once('dialog', dialog => dialog.accept())
+                const trashed = peer.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit'))
+                await peer.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click()
+                await trashed
+            } else if (statuses.length === 1) await createItem(peer, 'Race', 'folder')
+            const response = await route.fetch()
+            statuses.push(response.status())
+            await route.fulfill({ response })
+        })
+        await page.goto('/library')
+        await expect.poll(() => statuses, { timeout: 12_000 }).toEqual([412, 412, 200])
+        await expect.poll(() => activity(page)).toEqual({ views: 3, outgoing: 2 })
+        await peer.reload()
+        await sort(peer, 'Last opened')
+        await expect(button(peer, 'Race')).toBeVisible()
+        await expect(peer.locator('.wf-library-card-title')).toHaveText(['Second', 'First'])
+        // The other two markers survive. Only restoration makes the
+        // archived one eligible. A new visit replaces the damaged packet.
+        await button(peer, 'Trash').click()
+        await button(peer, 'Restore Archived').click()
+        await expect.poll(() => activity(page)).toEqual({ views: 3, outgoing: 1 })
+        await openNotebook(page, 'First')
+        await expect.poll(() => activity(page)).toEqual({ views: 3, outgoing: 0 })
+    } finally { await peer.close() }
+})
+
+test('a hidden tab retries the same visit after two consecutive pairs of directory races', async ({ page, browser }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Notebook')
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        const commits: number[] = []
+        await page.route('**/api/encrypted/v3/commit', async route => {
+            if (!commits.length) await page.evaluate(() => {
+                Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+                document.dispatchEvent(new Event('visibilitychange'))
+            })
+            if (commits.length < 4) await createItem(peer, 'Race ' + commits.length, 'folder')
+            const response = await route.fetch()
+            commits.push(response.status())
+            await route.fulfill({ response })
+        })
+        await openNotebook(page, 'Notebook')
+        await expect.poll(() => commits, { timeout: 20_000 }).toEqual([412, 412, 412, 412, 200])
+        await expect.poll(() => activity(page)).toEqual({ views: 1, outgoing: 0 })
+        expect(await page.evaluate(() => document.hidden)).toBe(true)
+    } finally { await peer.close() }
+})
+
+for (const slow of ['active', 'sibling'])
+test(`a timed-out ${slow} inventory yields to a closed save after a fresh directory check`, async ({ page, context, browser }) => {
+    const code = await createLibrary(page)
+    const stalled = await createStream(page, 'Stalled')
+    const healthy = await createStream(page, 'Healthy')
+    await openNotebook(page, 'Stalled')
+    const synced = page.getByText('Synced with Weft.', { exact: true })
+    await expect(synced).toBeVisible()
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Healthy')
+    await expect(synced).toBeVisible()
+    await context.setOffline(true)
+    await offlineText(page, 'Survive the stall')
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Stalled')
+    // Shorten only the first pass. The next active inventory will hang
+    // for the full deadline unless the closed save gets a turn first.
+    await page.evaluate(() => {
+        const timeout = AbortSignal.timeout.bind(AbortSignal)
+        AbortSignal.timeout = ms => {
+            if (ms !== 20_000) return timeout(ms)
+            AbortSignal.timeout = timeout
+            return timeout(1000)
+        }
+    })
+    const directory = directoryId(page)
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let stalls = 0, refreshed = false
+    await page.route('**/' + stalled + '/inventory', async route => {
+        if (slow === 'sibling' && !stalls) return route.continue()
+        stalls++
+        await held
+        await route.continue().catch(() => {})
+    })
+    // A successful foreground request can still leave too little of the
+    // shared deadline for the first sibling transfer. Expire it there.
+    if (slow === 'sibling') await page.route('**/' + healthy + '/inventory', async route => {
+        stalls++
+        await held
+        await route.continue().catch(() => {})
+    }, { times: 1 })
+    const accepted: boolean[] = []
+    page.on('response', response => {
+        if (stalls && response.ok() && response.url().endsWith('/' + directory + '/inventory')) refreshed = true
+        if (response.ok() && notebookAppend(response.request(), directory)) accepted.push(refreshed)
+    })
+    const peer = await browser.newPage()
+    try {
+        await context.setOffline(false)
+        await expect.poll(() => stalls).toBeGreaterThan(0)
+        await expect.poll(() => accepted, { timeout: 8500 }).toEqual([true])
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Healthy')
+        await expect(peer.locator('.tl-shape[data-shape-type=text]')).toHaveText('Survive the stall')
+        await expect(synced).toBeHidden()
+    } finally { release(); await peer.close() }
+    await expect(synced).toBeVisible()
+    expect(accepted).toEqual([true])
+})

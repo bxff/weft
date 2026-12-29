@@ -328,6 +328,12 @@ const browserTrash = '776566742d7765622d74726173682d31' // weft-web-trash-1
 export type CoverSource = 'offered' | 'checkpoint' | 'preferred' | 'prior'
 type CoverHints = { needed: Set<string>; available: Set<string> }
 type Entry = Folder & { trashed_by?: string[]; excluded?: true; indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
+function sameRegistration(before: Entry | undefined, after: Entry) {
+    return before?.book && after.book && before.document === after.document &&
+        before.book.library === after.book.library && before.book.key === after.book.key &&
+        before.book.revision === after.book.revision
+}
+
 const guard = Symbol()
 const sharedTemplates = Symbol()
 
@@ -378,6 +384,7 @@ const discardVisit = (store: KeyValueStorage, marker: string, expected: Uint8Arr
 const activityKey = (key: NotebookKey) => 'activity/' + key.relay + '/' + key.library + '/'
 const scopeBatch = 8192
 type WindowAction = { request: string } | { open: string[]; openedAt: number }
+type ActiveEditor = { document: string; book: Notebook }
 const windowControl = Symbol()
 const verifyImport = Symbol()
 const usage = Symbol()
@@ -529,7 +536,9 @@ export class Library {
     #obsoleteCovers = new Set<string>()
     #check = 0
     #directoryChanged = false
+    #directoryPull: Promise<boolean> | undefined
     #heldWrites = new Set<string>()
+    #resumeAfter: string | undefined
 
     get heldEdits() {
         const paused: string[] = [], trash: string[] = []
@@ -632,7 +641,7 @@ export class Library {
     }
 
     async #checkWindow(action?: WindowAction, signal?: AbortSignal,
-        visit?: [string, Uint8Array], retries = 2): Promise<boolean> {
+        visit?: [string, Uint8Array], retries = 2, onRace?: () => Promise<void>): Promise<boolean> {
         const session = this.#current
         const { root, key, store, tip, entries } = session
         const path = windowKey(key.relay)
@@ -656,6 +665,13 @@ export class Library {
                 const item = entries.find(e => e.book?.library === action.request)
                 if (!item || !session.entries.some(e => e.document === item.document && e.book?.library === action.request)) throw error
                 this.#guard(item.document, true)
+            }
+            // A busy directory can outrun every policy read. Give the open
+            // page one read-only turn, after authenticating the new directory.
+            // Never forward the callback through another retry.
+            if (onRace) {
+                await onRace()
+                if (!active()) throw error
             }
             await this.#checkWindow(action, signal, undefined, retries - 1)
             return true
@@ -738,42 +754,69 @@ export class Library {
 
     // Publish just the opened field in the encrypted directory. This does
     // not revise a page, increment a notebook version or touch lastModified.
-    async #flushActivity(signal: AbortSignal) {
+    async #flushActivity(signal: AbortSignal, retry?: Map<string, Entry>): Promise<number> {
         const { key, store, entries, tip, trash, excluded } = this.#current
-        if (!(store instanceof IdbStorage)) return
+        if (!(store instanceof IdbStorage)) return 0
         const prefix = activityKey(key)
         const names = new Set(await store.keys(prefix))
-        const selected = entries.filter(({ book, document }) => book && names.has(prefix + book.library) &&
-            !trash.has(document) && !excluded.has(document) && !this.#unavailable[book.library])
-        if (!selected.length) return
+        const selected = entries.filter(entry => {
+            const { book, document } = entry
+            return book && names.has(prefix + book.library) && !trash.has(document) && !excluded.has(document) &&
+                !this.#unavailable[book.library] && (!retry || sameRegistration(retry.get(document), entry))
+        })
+        if (!selected.length) return 0
         const paths = selected.map(entry => prefix + entry.book!.library)
         const sent: (Uint8Array | null)[] = []
         const changes = new Map<Entry, string>()
+        let damaged = false
         const vault = vaultFor(key)
         try {
             await store.readBatch(paths, (packet, i) => {
                 sent.push(packet)
                 if (!packet) return
                 const entry = selected[i]!
-                const [scope, time] = decode(vault.open(Kind.Data, Vault.id(packet), packet))
-                if (scope !== entry.book!.library || !Number.isSafeInteger(time) || time < 1)
-                    throw Error('Invalid activity record')
-                const meta = JSON.parse(entry.metadata)
-                if (time > openedTime(meta.lastOpened))
-                    changes.set(entry, JSON.stringify({ ...meta, lastOpened: String(time) }))
+                try {
+                    const [scope, time] = decode(vault.open(Kind.Data, Vault.id(packet), packet))
+                    if (scope !== entry.book!.library || !Number.isSafeInteger(time) || time < 1)
+                        throw Error('Invalid activity record')
+                    const meta = JSON.parse(entry.metadata)
+                    if (time > openedTime(meta.lastOpened))
+                        changes.set(entry, JSON.stringify({ ...meta, lastOpened: String(time) }))
+                } catch {
+                    // Retain this exact packet for inspection or a newer visit.
+                    // It cannot authorize a write or block the other markers.
+                    sent[i] = null
+                    damaged = true
+                }
             })
         } finally { vault.free() }
         signal.throwIfAborted()
-        if (this.#current.tip !== tip) return
+        if (this.#current.tip !== tip) return 1
         if (changes.size) {
-            await this.#save(tip, entries.map(entry => changes.has(entry)
-                ? { ...entry, metadata: changes.get(entry)! } : entry), undefined, signal)
-            this.#directoryChanged = true
+            try {
+                await this.#save(tip, entries.map(entry => changes.has(entry)
+                    ? { ...entry, metadata: changes.get(entry)! } : entry), undefined, signal)
+                this.#directoryChanged = true
+            } catch (error) {
+                signal.throwIfAborted()
+                if ((error as { status?: number })?.status !== 412) throw error
+                // Only the monotone lastOpened field can be rebased. Recheck
+                // eligibility and re-read the current encrypted markers. A
+                // second race leaves one pending batch. A hidden tab has
+                // no read timer, so it needs the ordinary upload retry.
+                if (retry) return 1
+                await this.#pullDirectory(signal)
+                if (this.#current.tip === tip) throw error
+                await this.#checkWindow(undefined, signal)
+                return this.#flushActivity(signal, new Map(selected.map(entry => [entry.document, entry])))
+            }
         }
         // A second tab can finish the upload or open the same item again
         // while this one is waiting for the relay.
         await store.update(paths, latest => ({ result: undefined, writes: paths.flatMap((name, i) =>
             sent[i] && sameBytes(latest[i]!, sent[i]!) ? [[name, null] as const] : []) }))
+        if (damaged) throw Error('Invalid activity record')
+        return 0
     }
 
     async #renew(entry: NonNullable<Entry['book']>, book: Notebook, signal?: AbortSignal) {
@@ -790,7 +833,13 @@ export class Library {
         // A paused account can have an unsubmitted local edit. Its
         // selection includes that edit and cannot prove what was hosted.
         // Use the exact inventory whose receipts the last pull verified.
-        await this.#checkWindow({ open: [entry.library, book.main.log.canonical(entry.revision), book.main.tag], openedAt }, signal, [marker, viewed])
+        const anchor = book.main.log.canonical(entry.revision)
+        // A fast local open has no relay inventory yet. Its cached log tag
+        // is not proof of a live visit, even when the browser is online.
+        // The ordinary editor exchange will resume this marker.
+        if (book.editingScope !== entry.library || !book.main.matches(entry.key) ||
+            !book.main.confirmed(anchor) || !this.#availability?.paused && !book.main.confirmed(tip)) return
+        await this.#checkWindow({ open: [entry.library, anchor, book.main.tag], openedAt }, signal, [marker, viewed])
     }
 
     // Run only on quota pressure. Verification and background sync can
@@ -1016,13 +1065,58 @@ export class Library {
         return read(tip)
     }
 
-    async refresh(signal?: AbortSignal) {
-        return this.#refreshListing(signal)
+    async refresh(signal?: AbortSignal, editor?: ActiveEditor & { onRead(changed: boolean): Promise<void> }) {
+        return this.#refreshListing(signal, undefined, editor && this.foregroundRead(editor, signal))
     }
 
-    async #refreshListing(signal?: AbortSignal, pulled?: Notebook) {
-        const changed = await this.#pullDirectory(signal, pulled)
-        const availability = await this.#checkWindow(undefined, signal)
+    // Pin the original registration when scheduling the read. Both a
+    // directory race and a slow sibling can outlive a policy change.
+    foregroundRead(editor: ActiveEditor & { onRead(changed: boolean): Promise<void> }, signal?: AbortSignal) {
+        const session = this.#current
+        const { book, document } = editor
+        const original = session.entries.find(item => item.document === document)
+        // A concurrent last-opened update re-decodes every entry. Check
+        // the live registration and policy on both sides of the pull.
+        const eligible = () => {
+            const entry = session.entries.find(item => item.document === document)
+            const registration = entry?.book
+            if (!entry || !registration || !sameRegistration(original, entry)) return
+            if (session === this.#session && !signal?.aborted && !book.main.signal.aborted &&
+                !session.excluded.has(document) && !session.trash.has(document) &&
+                !this.#unavailable[registration.library] && book.editingScope === registration.library &&
+                book.main.scope === registration.library && book.main.store === session.store &&
+                book.main.relay === session.key.relay && book.main.matches(registration.key) &&
+                book.generation === session.root.generation) return entry
+        }
+        return async () => {
+            if (!eligible()) return
+            // Inventory, saves and objects each check current relay access and
+            // tablet holds. No outbox or visit may run before policy succeeds.
+            try { await book.pull(true, signal) }
+            catch (error) {
+                signal?.throwIfAborted()
+                // This extra read is optional. Leave transient or local
+                // failures to normal exchange.
+                const code = (error as { status?: number })?.status
+                if (code === 401 || code === 403 || code === 426) throw error
+                return
+            }
+            const entry = eligible()
+            if (entry?.book && book.coversProof(session.proof) &&
+                book.covers(entry.book.revision, entry.indexed ?? entry.book.revision)) {
+                await editor.onRead(!!book.editorUpdate())
+            }
+        }
+    }
+
+    async #refreshListing(signal?: AbortSignal, pulled?: Notebook, onRace?: () => Promise<void>) {
+        // Stop coalescing before the policy check or its foreground callback.
+        const pull = this.#pullDirectory(signal, pulled)
+        this.#directoryPull = pull
+        const changed = await pull.finally(() => {
+            if (this.#directoryPull === pull) this.#directoryPull = undefined
+        })
+        const availability = await this.#checkWindow(undefined, signal, undefined, 2, onRace)
         signal?.throwIfAborted()
         // A failed window read must not consume the directory change, even
         // when a second pull happened inside the window check itself.
@@ -1038,9 +1132,12 @@ export class Library {
         const snapshot = await Library.#read(root, key.library, tip, this.#current.proof)
         signal?.throwIfAborted()
         // A concurrent refresh may already have installed a newer snapshot.
-        if (this.#current.tip === tip || root.directoryHead(tip) === snapshot.tip) {
-            Object.assign(this.#current, snapshot)
+        const current = this.#current
+        if (current.tip !== snapshot.tip && (current.tip === tip || root.directoryHead(tip) === snapshot.tip)) {
+            Object.assign(current, snapshot)
             this.#directoryChanged = true
+            // A parent move or exclusion need not change the child's journal.
+            notifyBrowser(current.store, 'directory')
         }
         return true
     }
@@ -1228,9 +1325,17 @@ export class Library {
     }
 
     // Changes to an individual book need not advance the directory head.
-    watchBrowserChanges(refresh: (field: BrowserField) => void) {
+    watchBrowserChanges(refresh: (field: BrowserField, peer: boolean) => void) {
         const { store } = this.#current
         if (store instanceof BrowserStorage) return store.watch(this.id, refresh)
+    }
+
+    // A sibling can publish the same directory while our inventory response
+    // is in flight. Compare epochs after verification. A newer local change
+    // still wakes us, and a failed refresh still reaches the caller's retry.
+    async browserDirectoryChanged() {
+        if (this.#directoryPull) await this.#directoryPull
+        return this.#current.root.main.localChanged()
     }
 
     // Search needs the book's own local change token. A directory revision
@@ -1958,7 +2063,7 @@ export class Library {
 
     // The marker commits with the local edit. Another tab can finish the upload
     // even after the editor closes, without opening every notebook on the relay.
-    async resumeEdits(signal: AbortSignal, active?: { document: string, book: Notebook }, refreshed = false) {
+    async resumeEdits(signal: AbortSignal, active?: ActiveEditor, refreshed = false) {
         const { store, key } = this.#current
         const { main: pending, branches, damaged } = await LocalLog.outboxes(store)
         const visits = visitKey(key)
@@ -1967,79 +2072,148 @@ export class Library {
         const held = new Set<string>()
         if (!pending.size && !branches.size && !viewed.size) {
             this.#heldWrites = held
-            await this.#flushActivity(signal)
-            return damaged
+            return damaged + await this.#flushActivity(signal)
         }
         // Check the directory before uploading. Another device may have paused sync or moved the notebook to Trash.
         if (!refreshed) await this.refresh(signal)
         let waiting = damaged
         // Let independent notebooks finish before reporting a version mismatch.
         let upgrade: unknown
-        const { entries, trash, excluded } = this.#current
-        for (const { document, book } of entries) {
-            if (!book) continue
+        const { entries } = this.#current
+        // A slow or unavailable book can exhaust the entire poll deadline.
+        // Start after it next time without acknowledging or dropping its saves.
+        const first = this.#resumeAfter ? entries.findIndex(item => item.document === this.#resumeAfter) + 1 : 0
+        this.#resumeAfter = undefined
+        // Include the activity batch in that rotation. Otherwise even
+        // unrelated last-opened dates always wait behind the slowest book.
+        const slots = entries.length + 1
+        // Each notebook owns its journal. Window proofs and activity edits,
+        // however, advance the same directory and must run one at a time.
+        let tail = Promise.resolve()
+        const policy = <T>(work: () => Promise<T>) => {
+            const next = tail.then(() => {
+                signal.throwIfAborted()
+                return work()
+            })
+            tail = next.then(() => {}, () => {})
+            return next
+        }
+        let interrupted = slots
+        const visit = async (index: number) => {
+            if (index === entries.length) {
+                this.#heldWrites = held
+                const count = await policy(() => this.#flushActivity(signal))
+                waiting += count
+                return
+            }
+            const { document, book } = entries[index]!
+            if (!book) return
             const writing = pending.has(book.library), reading = viewed.get(book.library)
             const owner = branches.size ? Stream.outboxOwner(book) : undefined
             const drafts = owner ? branches.get(owner) : undefined
             if (drafts) branches.delete(owner!)
             const queued = writing || !!drafts?.size
-            if (!queued && !reading) continue
+            if (!queued && !reading) return
             signal.throwIfAborted()
-            if (trash.has(document) || excluded.has(document)) {
+            // A conditional activity retry may have installed a new directory.
+            // Never use the old outbox for a replacement registration.
+            const registered = () => entries === this.#current.entries || sameRegistration(
+                this.#current.entries.find(item => item.document === document), entries[index]!
+            )
+            if (!registered()) {
+                waiting++
+                return
+            }
+            const changeWindow = (work: () => Promise<void>) => policy(() => {
+                this.#guard(document)
+                if (!registered()) throw Object.assign(Error('Library changed'), { status: 412 })
+                return work()
+            })
+            if (this.#current.trash.has(document) || this.#current.excluded.has(document)) {
                 if (queued) held.add(document)
-                continue
+                return
             }
             try {
                 if (this.#unavailable[book.library]) {
                     if (queued) {
-                        if (this.#unavailable[book.library] === 'tablet') await this.requestSync(document, signal)
+                        if (this.#unavailable[book.library] === 'tablet')
+                            await changeWindow(() => this.requestSync(document, signal))
                         waiting++
                     } else if (reading) {
                         // A visit from before a hold is neither a request nor
                         // a new open. Preserve any later visit from another tab.
                         await discardVisit(store, visits + book.library, reading)
                     }
-                    continue
+                    return
                 }
                 // The canvas handles its own stream. A closed sibling can
                 // still owe Main or a different private branch of this book.
                 const foreground = active?.document === document ? active.book.editingScope : undefined
                 if (foreground) drafts?.delete(foreground)
-                if (!writing && !reading && !drafts?.size) continue
+                if (!writing && !reading && !drafts?.size) return
                 const needsSpace = queued && reading && this.#availability?.paused
                 if (active?.document === document && foreground === book.library && !drafts?.size) {
                     // A refused upload stops before the usual pull. Verify the
                     // current head without replacing the page under the pen.
                     if (needsSpace) await active.book.pull(true, signal)
-                    if (reading && (needsSpace || !active.book.editorUpdate())) await this.#renew(book, active.book, signal)
-                    continue
+                    if (reading && (needsSpace || !active.book.editorUpdate()))
+                        await changeWindow(() => this.#renew(book, active.book, signal))
+                    return
                 }
                 const opened = await this.open(document, 'online', signal)
                 try {
                     // The relay checks the live head and registration, and never
                     // accepts a local draft as proof. A stale visit must not block a save.
                     if (needsSpace)
-                        await this.#renew(book, opened.book, signal).catch(() => signal.throwIfAborted())
+                        await changeWindow(() => this.#renew(book, opened.book, signal)).catch(() => signal.throwIfAborted())
+                    if (!registered()) {
+                        waiting++
+                        return
+                    }
                     if (writing && foreground !== book.library) await opened.book.exchangeEditor(undefined, signal)
                     if (drafts?.size) {
                         // Recheck the encrypted catalogue on a separate
                         // notebook. Never switch or merge the visible canvas.
                         const { Branches } = await import('./branches')
                         const manager = new Branches(await opened.book.branchLog())
-                        waiting += await manager.resumePending(drafts, signal)
+                        const pending = await manager.resumePending(drafts, signal)
+                        waiting += pending
                     }
                     // A closed tab has no canvas to refresh. Its visit can
                     // finish once the verified live version is on disk.
-                    if (reading) await this.#renew(book, opened.book, signal)
+                    if (reading) await changeWindow(() => this.#renew(book, opened.book, signal))
                 } finally { opened.book.close() }
             } catch (cause) {
+                // Cancellation order is arbitrary. Rotate past the oldest
+                // unfinished book even when its sibling rejects first.
+                const position = (index + slots - first) % slots
+                if (signal.aborted && position < interrupted) {
+                    interrupted = position
+                    this.#resumeAfter = document
+                }
                 signal.throwIfAborted()
-                if ((cause as { status?: number })?.status === 426) upgrade = cause
-                if (queued) waiting++
+                const code = (cause as { status?: number })?.status
+                if (code === 426) upgrade = cause
+                // A stale proof or temporary outage can outlive the last
+                // edit. Keep the original visit on the normal retry timer.
+                if (queued || reading && (code === 409 || cause instanceof RelayUnavailable)) waiting++
             }
         }
-        this.#heldWrites = held
-        await this.#flushActivity(signal)
+        let cursor = 0
+        const drain = async () => {
+            while (cursor < slots) {
+                signal.throwIfAborted()
+                await visit((first + cursor++) % slots)
+            }
+        }
+        // One blocked inventory leaves a lane for other books. After a
+        // deadline, finish the healthy prefix before retrying the blocker.
+        // Join both lanes on cancellation so no upload outlives its pass.
+        if (first) await drain()
+        else {
+            const results = await Promise.allSettled([drain(), drain()])
+            for (const result of results) if (result.status === 'rejected') throw result.reason
+        }
         if (upgrade) throw upgrade
         return waiting + held.size + branches.size
     }
@@ -3058,9 +3232,14 @@ export class Notebook {
         if(JSON.parse(log.freeze(this.displayed)).tag!==live) return live
     }
     get editorRepair(){return this.active.repairCount}
-    async adoptEditor(parent:string,target:string,prepared:number){
+    adoptEditor(parent:string,target:string,prepared:number):Promise<string>
+    adoptEditor(parent:string,target:string,prepared:number,ready:()=>boolean):Promise<string|undefined>
+    async adoptEditor(parent:string,target:string,prepared:number,ready?:()=>boolean){
         return this.edit(async()=>{
             if(prepared!==this.editorRepair || parent!==this.editorTip() || target!==this.editorUpdate()) throw Error('Page changed')
+            // A user gesture can start while waiting for the writer or
+            // key lock. Let the canvas decline before moving its tip.
+            if(ready && !ready()) return
             this.displayed=target
             this.displayedRepair=prepared
             return target

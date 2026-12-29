@@ -33,6 +33,10 @@ When you first pair a notebook, Weft checks that the pages, ink and photos match
 
 A new notebook appears once its pages and the photos they use arrive. Other notebooks can sync while you wait. A file Weft can’t identify stays on the tablet and may pause paired sync.
 
+## Update a paired Paper Pro
+
+If both services are already paired, [update Weft over USB](/docs/tools#update-an-encrypted-tablet). The installer keeps the existing pairing, both libraries and your save delay.
+
 ## Return to Weft alone
 
 Before [changing your recovery key](/docs/self-hosting#change-your-recovery-key), run this in your checkout.

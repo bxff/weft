@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   package:
+    environment: pages-production
     if: github.ref == 'refs/heads/main' && github.repository == 'bxff/weft'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -27,7 +28,13 @@ jobs:
       - uses: ./.github/actions/postgres
       - run: sh device/revisions/build.sh
       - run: bun test --timeout 180000 apps/cli
-      - run: node apps/cli/test/package-smoke.mjs "$RUNNER_TEMP/weft-cli.tgz"
+      - name: Package and test the CLI with the distributed Mac editor
+        env:
+          WEFT_MAC_TLDRAW_LICENSE_KEY: ${{ secrets.PUBLIC_TLDRAW_LICENSE_KEY }}
+        run: |
+          set -euo pipefail
+          : "${WEFT_MAC_TLDRAW_LICENSE_KEY:?Configure PUBLIC_TLDRAW_LICENSE_KEY in pages-production}"
+          node apps/cli/test/package-smoke.mjs "$RUNNER_TEMP/weft-cli.tgz"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: weft-cli
@@ -77,10 +84,11 @@ jobs:
               esac
             done
           }
-          # Metadata and bytes propagate independently. If the version takes
-          # four minutes to appear, the archive still gets a full check.
+          # npm listed 0.1.20 and 0.1.21 about 310 seconds after accepting
+          # them. Allow seven minutes for metadata, then check the archive
+          # on its own clock. Both checks return as soon as the file appears.
           wait_for_npm() {
-            local deadline=$((SECONDS + 300)) status
+            local deadline=$((SECONDS + $3)) status
             while (( SECONDS < deadline )); do
               if status=$(fetch_npm "$1" "$2"); then
                 case "$status" in
@@ -97,7 +105,7 @@ jobs:
           status=$(fetch_npm "$registry" version.json)
           case "$status" in
             200) ;;
-            404) publish; wait_for_npm "$registry" version.json ;;
+            404) publish; wait_for_npm "$registry" version.json 420 ;;
             *) echo "Registry lookup returned HTTP $status." >&2; exit 1 ;;
           esac
           if ! jq -e --arg integrity "$integrity" --arg tarball "$tarball" \
@@ -105,6 +113,6 @@ jobs:
             echo "The registry metadata does not match the tested release." >&2
             exit 1
           fi
-          wait_for_npm "$tarball" published.tgz
+          wait_for_npm "$tarball" published.tgz 300
           cmp weft-cli.tgz published.tgz
           echo "Verified @bxff/weft@$version on npm."

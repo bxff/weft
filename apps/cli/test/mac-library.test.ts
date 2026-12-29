@@ -1,10 +1,15 @@
-import { expect, test } from 'bun:test'
-import { createHash } from 'node:crypto'
+import { beforeAll, expect, test } from 'bun:test'
 import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, truncate, unlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import init from '../../../device/target/revisions/weft_revisions.js'
 import { catalogue, libraries, readAsset, readPaper } from '../src/mac-library'
 import { index as writeIndex } from './mac-index'
+
+beforeAll(async () => {
+    const bytes = await readFile(new URL('../../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url))
+    await init({ module_or_path: bytes })
+})
 
 const id = (i: number) => '11111111-2222-4333-8444-' + String(i).padStart(12, '0')
 const doc = id(1), page = id(2), other = id(3), folder = id(4)
@@ -348,7 +353,7 @@ test('desktop framing supports variable preambles, folders and mixed file states
     for (const offset of [110, 149]) {
         const tree = desktopTree(flat, offset)
         await writeFile(join(root, '.tree'), tree)
-        expect(await readPaper(root, doc, page)).toEqual({ ...base, receipt: createHash('sha256').update(tree).digest('hex') })
+        expect(await readPaper(root, doc, page)).toEqual(base)
         expect((await readPaper(root, doc, other)).indexed).toBe(true)
         const damaged = Buffer.from(tree)
         damaged.writeUInt32BE(0xffffffff, damaged.indexOf(meta) - 4)
@@ -378,4 +383,158 @@ test('a differently cased duplicate page path cannot supply an unambiguous recei
     stale.write(path.toUpperCase(), stale.indexOf(path))
     await writeFile(join(root, '.tree'), stale)
     expect((await readPaper(root, doc, selected)).indexed).toBe(false)
+}))
+
+test('a moved PDF sheet keeps its resolved background, not a sibling’s template or page number', () => fixture(async root => {
+    await index(root)
+    const start = await readPaper(root, doc, page)
+    const moved = { ...book, pages: [other, page], redirectionPageMap: [-1, 0] }
+    await writeFile(join(root, content), JSON.stringify(moved))
+    await writeFile(join(root, data), 'Dots\nBlank\n')
+    const stale = await readPaper(root, doc, page)
+    expect(stale.native?.scope).toBe(start.native!.scope)
+    expect(stale.revision).not.toBe(start.revision)
+    expect(stale.context).not.toBe(start.context)
+    expect(stale.indexed).toBe(false)
+    await index(root)
+    const current = await readPaper(root, doc, page)
+    expect(current.indexed).toBe(true)
+    expect(current.template).toBe('Blank')
+    expect(current.native?.scope).toBe(start.native!.scope)
+    for (const changed of [
+        { ...moved, redirectionPageMap: [-1, 1] },
+        { ...moved, redirectionPageMap: undefined }, // implicit position is now 1
+        { ...moved, customZoomCenterX: 20 },
+        { ...moved, extraMetadata: { LastCustomIdentity: 'unknown' } },
+    ]) {
+        await writeFile(join(root, content), JSON.stringify(changed))
+        await index(root)
+        expect((await readPaper(root, doc, page)).native?.scope).not.toBe(start.native!.scope)
+    }
+}))
+
+test('v1 notebooks bind a moved page to the paper under its UUID', () => fixture(async root => {
+    await unlink(join(root, pdf))
+    const write = async (pages: string[], sidecar: string) => {
+        await writeFile(join(root, content), JSON.stringify({ formatVersion: 1, fileType: '', pages, pageCount: pages.length }))
+        await writeFile(join(root, data), sidecar)
+        await index(root, [meta, content, data, ink])
+        return readPaper(root, doc, page)
+    }
+    const start = await write([page, other], 'Blank\nDots\n')
+    const moved = await write([other, id(7), page], 'Dots\nGrid\nBlank\n')
+    expect(moved.indexed).toBe(true)
+    expect(moved.native?.scope).toBe(start.native!.scope)
+    expect((await write([other, page], 'Blank\nDots\n')).native?.scope).not.toBe(start.native!.scope)
+}))
+
+test('only the authors of the selected paper registers affect the binding', () => fixture(async root => {
+    const write = async (actor: string, slot: number, clock = 1) => {
+        const stamp = slot + ':' + clock
+        const uuids = [{ first: id(100 + slot), second: 4 }, { first: actor, second: slot }]
+        const pages = [
+            { id: page, idx: { value: 'aa', timestamp: stamp }, redir: { value: 0, timestamp: stamp } },
+            { id: other, idx: { value: 'bb', timestamp: '4:1' }, redir: { value: slot } },
+        ]
+        await writeFile(join(root, content), JSON.stringify({ formatVersion: 2, fileType: 'pdf', cPages: { uuids, pages } }))
+        await index(root)
+        const result = await readPaper(root, doc, page)
+        expect(result.indexed).toBe(true)
+        return result.native!.scope
+    }
+    const start = await write(id(6), 1)
+    expect(await write(id(6), 2)).toBe(start)
+    expect(await write(id(7), 1)).not.toBe(start)
+    expect(await write(id(6), 1, 2)).not.toBe(start)
+}))
+
+test('template rows follow the live order and require a resolved selection before handoff', () => fixture(async root => {
+    await unlink(join(root, pdf))
+    const live = { id: page, idx: { value: 'aa' } }
+    const pages = [{ id: other, idx: { value: 'aa' } }, { id: id(10), deleted: { value: 1 } }, live]
+    const write = async (sidecar: string | Buffer) => {
+        await writeFile(join(root, content), JSON.stringify({ fileType: 'notebook', formatVersion: 2, cPages: { pages } }))
+        await writeFile(join(root, data), sidecar)
+        await index(root, [meta, content, data, ink])
+        return readPaper(root, doc, page)
+    }
+    const start = await write('Lines\r\nBlank\r\n')
+    expect(start).toMatchObject({ template: 'Blank', indexed: true })
+    expect((await write('Dots\nBlank\n')).native?.scope).toBe(start.native!.scope)
+    expect((await write('Blank\nLines\n')).native?.scope).not.toBe(start.native!.scope)
+    for (const bad of ['Dots\n', 'Dots\nBlank\nLines\n', 'Dots\n\n', Buffer.from([0xff])]) {
+        const current = await write(bad)
+        expect(current).toMatchObject({ indexed: false, ambiguousTemplate: true })
+        expect(current.ink).toEqual(native)
+        expect(current.native?.scope).not.toBe(start.native!.scope)
+    }
+    Object.assign(live, { template: { value: 'Grid' } })
+    expect(await write('Dots\n')).toMatchObject({ indexed: true, template: 'Grid' })
+}))
+
+test('an unstamped Blank and no background can agree without ignoring a new register', () => fixture(async root => {
+    await unlink(join(root, pdf))
+    await unlink(join(root, data))
+    const scope = async (template?: unknown) => {
+        const pages = [{ id: page, idx: { value: 'aa' }, template }]
+        await writeFile(join(root, content), JSON.stringify({ fileType: 'notebook', formatVersion: 2, cPages: { pages } }))
+        await index(root, [meta, content, ink])
+        return (await readPaper(root, doc, page)).native!.scope
+    }
+    const plain = await scope()
+    expect(await scope({ value: 'Blank' })).toBe(plain)
+    expect(await scope({ value: 'Blank', timestamp: '0:123' })).not.toBe(plain)
+    expect(await scope({ value: 'Lines' })).not.toBe(plain)
+    expect(await scope({ value: null })).not.toBe(plain)
+    expect((await readPaper(root, doc, page)).indexed).toBe(false)
+}))
+
+test('ambiguous author tables and raw register stamps cannot alias a resolved page owner', () => fixture(async root => {
+    const actor = 'aaaaaaaa-1111-4222-8333-444444444444'
+    const owner = { first: actor, second: 1 }
+    const moved = { first: actor, second: 2 }
+    const scope = async (uuids: unknown, timestamp: string) => {
+        const pages = [
+            { id: page, idx: { value: 'aa' }, redir: { value: 0, timestamp } },
+            { id: other, idx: { value: 'bb' }, redir: { value: -1 } },
+        ]
+        await writeFile(join(root, content), JSON.stringify({ formatVersion: 2, fileType: 'pdf', cPages: { uuids, pages } }))
+        await index(root)
+        return (await readPaper(root, doc, page)).native!.scope
+    }
+    const valid = await scope([owner], '1:2')
+    expect(await scope([{ first: id(6), second: 1 }, moved], '2:2')).toBe(valid)
+    for (const [table, stamp] of [
+        [[owner, moved], '2:2'],
+        [[owner, { first: actor.toUpperCase(), second: 2 }], '1:2'],
+        [[owner, { first: id(6), second: 1 }], '1:2'],
+        [[{ first: [actor], second: 1 }], '1:2'],
+        [[{ ...owner, generation: 2 }], '1:2'],
+        [[owner], '01:2'],
+        [[owner], actor + ':2'],
+        [undefined, actor + ':2'],
+    ] as const) expect(await scope(table, stamp)).not.toBe(valid)
+    // An unresolved slot must keep the table, even when its owner was omitted.
+    expect(await scope([owner], '3:2')).not.toBe(await scope([moved], '3:2'))
+}))
+
+test('only a changed Weft shortcut marks a local session as out of date', () => fixture(async (_, home) => {
+    const { shortcutUpdated } = await import('../src/mac')
+    const archive = 'a'.repeat(64), next = 'b'.repeat(64)
+    const bin = join(home, '.local/bin')
+    const path = join(bin, 'try-weft')
+    const pin = (hash: string) => "#!/bin/sh\n# Weft Mac trial launcher\n    archive='" + hash + "'\n"
+    expect(await shortcutUpdated(home, archive)).toBeFalse()
+    await mkdir(bin, { recursive: true })
+    await writeFile(path, pin(archive))
+    expect(await shortcutUpdated(home, archive)).toBeFalse()
+    await writeFile(path, pin(next))
+    expect(await shortcutUpdated(home, archive)).toBeTrue()
+    expect(await shortcutUpdated(home, '')).toBeFalse()
+    await rename(path, path + '.real')
+    await symlink(path + '.real', path)
+    expect(await shortcutUpdated(home, archive)).toBeFalse()
+    await unlink(path)
+    await writeFile(path, "    archive='" + next + "'\n")
+    expect(await shortcutUpdated(home, archive)).toBeFalse()
 }))

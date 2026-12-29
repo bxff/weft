@@ -257,7 +257,7 @@ test('hidden layers need explicit consent and mixed or incomplete files leave un
         ['Paper.rmdoc', fixtureBook([fixturePage()], { pdf: true }), /PDF and EPUB/, false],
     ] as const) {
         await paste(page, name, bytes, mixed)
-        await expect(page.getByText(error)).toBeVisible()
+        await expect(page.getByTestId('editor-root').getByText(error)).toBeVisible()
         await expect(photos(page)).toHaveCount(0)
         expect((await state(page)).strokes).toBe(2)
     }
@@ -326,7 +326,7 @@ for (const w of [0.01, 0.001]) test(`a photo that loses precision at the destina
     photo.vertices = [0, 0, 0, 0, x, y, 1, 0, -80 + x, 60 + y, 1, 1, -80, 60, 0, 1]
     const book = fixtureBook([doc.serialize()], { photoPage: 0 })
     await paste(page, 'Narrow.rmdoc', book)
-    await expect(page.getByText(/photo .*this position/)).toBeVisible({ timeout: 10000 })
+    await expect(page.getByText(/^A photo .*this position/)).toBeVisible({ timeout: 10000 })
     await expect(photos(page)).toHaveCount(0)
     expect((await state(page)).strokes).toBe(0)
     await Promise.all([uploaded(page), paste(page, 'Valid.rm', fixturePage())])

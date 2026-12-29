@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
-import { expect, type Locator, type Page } from '@playwright/test'
+import { expect, type Locator, type Page, type Route } from '@playwright/test'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { applyOps } from '../packages/sync-engine/src/apply-ops'
 import { flowSeeds } from '../scripts/flow-seeds'
@@ -51,13 +51,27 @@ test('prioritize nearby typed pages, draw distant cards before scrolling, warm e
             document.head.append(style)
         })
     })
-    await page.goto('/library')
+    // Idle prefetch can finish between Playwright polls. Hold later batches
+    // so the first batch has to paint the nearest card on its own.
+    let continuePrefetch!: () => void, firstBatch: string[] | undefined
+    const waitingForPaint = new Promise<void>(resolve => { continuePrefetch = resolve })
+    await page.route('**/sizes', async route => {
+        if (route.request().headers().accept?.includes('covers')) {
+            if (firstBatch) await waitingForPaint
+            else firstBatch = route.request().postDataJSON()
+        }
+        await route.continue()
+    })
     const images = page.locator('.wf-library-cover img')
-    await expect(images).toHaveCount(4)
-    await expect.poll(async () => (await pixels(images.first()))?.marks ?? 0).toBeGreaterThan(20)
-    expect((await images.last().locator('..').boundingBox())!.y).toBeGreaterThan(1600)
-    expect(await images.last().getAttribute('src')).toBeNull()
-    expect(scopes.filter(scope => journals.some(path => path.includes('/' + scope + '/'))).length).toBeLessThan(4)
+    try {
+        await page.goto('/library')
+        await expect(images).toHaveCount(4)
+        await expect.poll(async () => (await pixels(images.first()))?.marks ?? 0).toBeGreaterThan(20)
+        expect(firstBatch?.length).toBeLessThan(4)
+        expect((await images.last().locator('..').boundingBox())!.y).toBeGreaterThan(1600)
+        expect(await images.last().getAttribute('src')).toBeNull()
+        expect(scopes.filter(scope => journals.some(path => path.includes('/' + scope + '/'))).length).toBeLessThan(4)
+    } finally { continuePrefetch() }
     const first = await images.first().getAttribute('src')
     // No intersection, pointer movement or scroll is needed for a small
     // cold notebook. Check the actual pixels, not just a network request.
@@ -1310,10 +1324,13 @@ test('a failed size check for one missing sheet does not stall the other book’
 test('a held warm inventory cannot block new books in the same grid', async ({ page, baseURL }) => {
     await createLibrary(page)
     const tablet = await tabletFixture(page, baseURL!)
-    await tablet('photo')
+    const photo = await tablet('photo')
     await page.goto('/library')
     const visible = page.locator('.wf-library-cover img[src^="blob:"]')
     await expect(visible).toHaveCount(1)
+    // A notebook is listed before its first text save. Leave the grid so
+    // live updates cannot cache a blank page and turn a cold card warm.
+    await page.goto('/settings')
     await tablet('covers')
     let release!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
@@ -1323,10 +1340,42 @@ test('a held warm inventory cannot block new books in the same grid', async ({ p
         await route.continue().catch(() => {})
     })
     try {
-        await page.reload()
-        await tagged
+        await page.goto('/library')
+        expect((await tagged).postDataJSON().map(([scope]: string[]) => scope)).toEqual([photo])
         await expect(visible).toHaveCount(5, { timeout: 8000 })
     } finally { release() }
+})
+
+test('a cached blank shows new ink when the held warm inventory resumes', async ({ page, browser }) => {
+    const code = await createLibrary(page)
+    const warm = page.waitForResponse(r => r.url().endsWith('/changes') &&
+        r.request().headers().accept?.includes('covers') === true && r.ok())
+    await createItem(page, 'Blank')
+    await warm
+    const visible = page.locator('.wf-library-cover img[src^="blob:"]')
+    await expect(visible).toHaveCount(0)
+    await page.goto('/settings')
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Blank')
+        const saved = peer.waitForResponse(r => r.url().endsWith('/append') && r.ok())
+        await addText(peer, 'First ink')
+        await saved
+    } finally { await peer.close() }
+    const held = Promise.withResolvers<Route>()
+    await page.route('**/api/encrypted/v3/changes', route => held.resolve(route), { times: 1 })
+    await page.goto('/library')
+    const route = await held.promise
+    expect(route.request().headers().accept).toContain('covers')
+    await expect(button(page, 'Blank')).toBeVisible()
+    await expect(visible).toHaveCount(0)
+    const response = await route.fetch()
+    expect((await response.json()).changed).toHaveLength(1)
+    await route.fulfill({ response })
+    await expect(visible).toHaveCount(1, { timeout: 8000 })
+    await expect.poll(async () => (await pixels(visible))?.marks ?? 0).toBeGreaterThan(0)
 })
 
 test('an evicted photo returns on reconnect even without another notebook edit', async ({ page, browser, baseURL }) => {

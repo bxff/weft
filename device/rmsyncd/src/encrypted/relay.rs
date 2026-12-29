@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{Notify, Semaphore};
+use tokio::time::Instant;
 pub(super) use weft_revisions::relay::{Connection, Relay, StorageLimit};
 
 // Bound simultaneous downloads on startup without blocking local saves.
@@ -62,6 +63,9 @@ pub(super) struct Signal {
     transferring: tokio::sync::Mutex<()>,
     ready: AtomicBool,
     confirmed: AtomicUsize,
+    // Only a failed first-publication check can arm this append boundary.
+    // The same local writer survives promotion and subsequent Free holds.
+    blocked_registration: AtomicUsize,
     sample_missed: AtomicBool,
     paused: AtomicBool,
     hidden: AtomicBool,
@@ -70,11 +74,23 @@ pub(super) struct Signal {
     pub(super) reader_update: AtomicBool,
     pub(super) held: AtomicBool,
     pub(super) refused: Mutex<Option<StorageLimit>>,
-    tips: Mutex<Vec<String>>,
+    recheck: Arc<Notify>,
+    report: Mutex<Report>,
+}
+
+struct Report {
+    tips: Vec<String>,
+    // The worker already knows about this mismatch. A new receipt or
+    // the next repair interval makes the book eligible for another hint.
+    retry: Option<Instant>,
 }
 
 impl Signal {
     pub fn new(log: &Journal) -> Arc<Self> {
+        Self::watch(log, Arc::default())
+    }
+
+    pub(super) fn watch(log: &Journal, recheck: Arc<Notify>) -> Arc<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         Arc::new(Self {
             registration: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -84,6 +100,7 @@ impl Signal {
             transferring: tokio::sync::Mutex::new(()),
             ready: AtomicBool::new(false),
             confirmed: AtomicUsize::new(0),
+            blocked_registration: AtomicUsize::new(0),
             sample_missed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
@@ -92,7 +109,11 @@ impl Signal {
             reader_update: AtomicBool::new(false),
             held: AtomicBool::new(false),
             refused: Mutex::default(),
-            tips: Mutex::new(log.frontier()),
+            recheck,
+            report: Mutex::new(Report {
+                tips: log.frontier(),
+                retry: None,
+            }),
         })
     }
 
@@ -110,6 +131,7 @@ impl Signal {
             self.wake.notify_waiters();
         } else {
             self.wake.notify_one();
+            self.recheck.notify_waiters();
         }
     }
 
@@ -131,8 +153,55 @@ impl Signal {
         self.paused.load(Ordering::Acquire) || self.hidden()
     }
 
+    pub(super) fn wait_for_capture(&self, blocked: Option<&Journal>) {
+        self.blocked_registration
+            .store(blocked.map_or(0, |log| log.ids().len()), Ordering::Release);
+    }
+
+    // A receipt changes progress too. Require a durable append and consume
+    // the wake once, unless a new check or promotion already superseded it.
+    pub(super) fn registration_changed(&self, log: &Journal, scope: &str) -> bool {
+        let end = self.blocked_registration.load(Ordering::Acquire);
+        end != 0
+            && !self.hidden()
+            && log.ids().len() > end
+            && log.live_head(scope).is_some()
+            && self
+                .blocked_registration
+                .compare_exchange(end, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
     pub(super) fn transferring(&self) -> bool {
         self.transferring.try_lock().is_err()
+    }
+
+    // As with an ordinary exchange, count time only after acquiring the
+    // shared transfer slot. Dropping the transfer clears the sample.
+    pub(super) async fn mark_transfer(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.transferring.lock().await
+    }
+
+    // A hint can arrive after our read was taken, even when the resulting
+    // receipt did not move. Let the next hint compare the finished receipt.
+    // Failed workers retain their own backoff.
+    pub(super) fn finish_transfer(&self, guard: tokio::sync::MutexGuard<'_, ()>, ok: bool) {
+        let mut report = self.report.lock().unwrap();
+        drop(guard);
+        if ok && report.retry.take().is_some() {
+            self.recheck.notify_waiters();
+        }
+    }
+
+    // A directory scan can finish without reading or publishing a head.
+    // A hint during that scan still needs a pull, even if the next local
+    // scan would start before the next poll. Keep it suppressed until then.
+    pub(super) fn finish_local_scan(&self, guard: tokio::sync::MutexGuard<'_, ()>) {
+        let report = self.report.lock().unwrap();
+        drop(guard);
+        if report.retry.is_some() {
+            self.wake.notify_one();
+        }
     }
 
     pub(super) fn resume(&self, relay: &Relay, log: &Journal) -> bool {
@@ -201,11 +270,14 @@ impl Signal {
 
     pub fn report(&self, log: &Journal) -> bool {
         let next = log.frontier();
-        let mut tips = self.tips.lock().unwrap();
-        if *tips == next {
+        let mut report = self.report.lock().unwrap();
+        if report.tips == next {
             return false;
         }
-        *tips = next;
+        report.tips = next;
+        if report.retry.take().is_some() {
+            self.recheck.notify_waiters();
+        }
         true
     }
 
@@ -259,46 +331,111 @@ impl Signal {
     }
 }
 
+const POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+// Resolve a reply against the same active writer and the same submitted
+// receipt. In particular, the tablet's own append can wake a wait before
+// its ordinary post-append inventory has finished.
+fn observe(
+    registry: &Registry,
+    sent: &[(String, usize)],
+    reports: &[(String, Vec<String>)],
+    changed: Option<&BTreeSet<String>>,
+    watching: bool,
+) -> bool {
+    let mut confirmed = false;
+    let current = registry.lock().unwrap();
+    for ((doc, registration), (id, tips)) in sent.iter().zip(reports) {
+        let Some((scope, signal)) = current.get(doc) else {
+            continue;
+        };
+        if scope != id || signal.registration != *registration || signal.paused() {
+            continue;
+        }
+        let mut report = signal.report.lock().unwrap();
+        if &report.tips != tips {
+            continue;
+        }
+        if changed.is_some_and(|ids| !ids.contains(id)) {
+            confirmed |= !report.tips.is_empty() && signal.recording.load(Ordering::Acquire);
+        } else {
+            // Ordinary polls have no rearm after the transfer. Preserve
+            // their queued wake for a change arriving after its read.
+            if !watching || !signal.transferring() {
+                signal.wake.notify_one();
+            }
+            if watching {
+                report.retry = Some(Instant::now() + POLL_INTERVAL);
+            }
+        }
+    }
+    confirmed
+}
+
 pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
+    let mut refresh = false;
     loop {
-        let clients = registry
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect::<BTreeMap<_, _>>();
-        let reports: Vec<_> = clients
-            .iter()
-            .filter(|(_, signal)| !signal.paused())
-            .map(|(id, signal)| (id.clone(), signal.tips.lock().unwrap().clone()))
-            .collect();
-        match connection.changed(&reports).await {
-            Ok(changed) => {
-                crate::timing::book_check(|| {
-                    let changed: BTreeSet<_> = changed.iter().collect();
-                    reports.iter().any(|(id, tips)| {
-                        !tips.is_empty()
-                            && !changed.contains(id)
-                            && clients[id].recording.load(Ordering::Acquire)
-                    })
-                });
-                for id in changed {
-                    clients[&id].wake.notify_one();
+        let revised = registry.recheck.notified();
+        let now = Instant::now();
+        let mut sent = Vec::new();
+        let mut reports = Vec::new();
+        for (doc, (id, signal)) in registry.lock().unwrap().iter() {
+            if signal.paused() {
+                continue;
+            }
+            let report = signal.report.lock().unwrap();
+            if report.retry.is_some_and(|t| t > now) {
+                continue;
+            }
+            sent.push((doc.clone(), signal.registration));
+            reports.push((id.clone(), report.tips.clone()));
+        }
+        if reports.is_empty() {
+            let _ = tokio::time::timeout(POLL_INTERVAL, revised).await;
+            continue;
+        }
+        // A new writer or the return of a temporarily excluded book can
+        // replace an advisory wait. Never cancel a transfer, or cancel two
+        // queries in succession while a large library is opening.
+        let result = if refresh {
+            connection.changed(&reports).await.map(|ids| (ids, false))
+        } else {
+            tokio::select! {
+                biased;
+                result = connection.watch_changes(&reports) => result,
+                _ = revised => {
+                    refresh = true;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            }
+        };
+        let mut delay = POLL_INTERVAL;
+        match result {
+            Ok((changed, watching)) => {
+                let changed = changed.into_iter().collect();
+                let checked = observe(
+                    &registry,
+                    &sent,
+                    &reports,
+                    Some(&changed),
+                    watching || refresh,
+                );
+                crate::timing::book_check(|| checked);
+                if watching || refresh {
+                    delay = Duration::from_secs(1);
                 }
             }
             Err(e) => {
                 use io::ErrorKind::{ConnectionAborted, PermissionDenied, WouldBlock};
                 eprintln!("Encrypted change check pending: {}", e.kind());
-                // Fall back to individual pulls on a bad batch, without
-                // waking every idle writer when the relay is offline.
                 if !matches!(e.kind(), ConnectionAborted | PermissionDenied | WouldBlock) {
-                    for signal in clients.values() {
-                        signal.wake.notify_one();
-                    }
+                    observe(&registry, &sent, &reports, None, false);
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        refresh = false;
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -320,12 +457,13 @@ pub(super) async fn run(
         let revised = root.as_ref().map(|s| s.received.notified());
         let before = signal.report_state();
         let progress;
+        let transfer;
         let result = {
             let _slot = TRANSFERS.acquire().await.unwrap();
             if signal.paused() {
                 continue;
             }
-            let _transfer = signal.transferring.lock().await;
+            transfer = signal.mark_transfer().await;
             let _timing = crate::timing::RELAY.start();
             let ready = {
                 let log = journal.lock().unwrap();
@@ -351,6 +489,9 @@ pub(super) async fn run(
             let log = journal.lock().unwrap();
             (signal.report(&log), progress != log.progress())
         };
+        // Keep an echo of this exchange from observing the previous
+        // receipt and an idle worker at the same time.
+        signal.finish_transfer(transfer, result.is_ok());
         // A failed transfer can still have installed verified receipts. An
         // unchanged poll or offline retry must not replay a blocked install.
         if changed || newly_ready || advanced {
@@ -389,4 +530,76 @@ pub(super) async fn run(
             retry = Duration::from_secs(5);
         }
     }
+}
+
+#[tokio::test]
+async fn change_hints_follow_the_submitted_writer_receipt_and_transfer() -> io::Result<()> {
+    use futures_util::FutureExt;
+
+    let dir = tempfile::tempdir()?;
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let scope = "01".repeat(16);
+    log.capture(&scope, [Ok(("metadata".into(), b"first".to_vec()))], || {
+        Ok(())
+    })?;
+    log.confirm(&log.inventory())?;
+    let registry = Registry::default();
+    let signal = Signal::watch(&log, registry.recheck.clone());
+    let sent = [("doc".to_owned(), signal.registration)];
+    let reports = [(scope.clone(), log.frontier())];
+    let changed = BTreeSet::from([scope.clone()]);
+    let unchanged = BTreeSet::new();
+    let insert = |s| {
+        registry
+            .lock()
+            .unwrap()
+            .insert("doc".into(), (scope.clone(), s));
+    };
+    insert(signal.clone());
+    let hint = |ids, watching| observe(&registry, &sent, &reports, Some(ids), watching);
+
+    // The active transfer might already include the change. Even if its
+    // receipt stays the same, compare again after it finishes.
+    let transfer = signal.mark_transfer().await;
+    let revised = registry.recheck.notified();
+    hint(&changed, true);
+    assert!(signal.wake.notified().now_or_never().is_none());
+    assert!(signal.report.lock().unwrap().retry.is_some());
+    assert!(!signal.report(&log));
+    signal.finish_transfer(transfer, true);
+    assert!(revised.now_or_never().is_some());
+    assert!(signal.report.lock().unwrap().retry.is_none());
+
+    // Without a negotiated wait there is no immediate recheck.
+    let transfer = signal.mark_transfer().await;
+    hint(&changed, false);
+    signal.finish_transfer(transfer, true);
+    assert!(signal.wake.notified().now_or_never().is_some());
+
+    let scan = signal.mark_transfer().await;
+    hint(&changed, true);
+    signal.finish_local_scan(scan);
+    assert!(signal.wake.notified().now_or_never().is_some());
+
+    // Ignore both sorts of stale response, including an unchanged tag
+    // belonging to a writer that was replaced during key rotation.
+    let replacement = Signal::watch(&log, registry.recheck.clone());
+    replacement.recording.store(true, Ordering::Release);
+    insert(replacement.clone());
+    assert!(!hint(&unchanged, true));
+    hint(&changed, true);
+    assert!(replacement.wake.notified().now_or_never().is_none());
+    assert!(replacement.report.lock().unwrap().retry.is_none());
+
+    insert(signal.clone());
+    log.capture(
+        &scope,
+        [Ok(("metadata".into(), b"second".to_vec()))],
+        || Ok(()),
+    )?;
+    log.confirm(&log.inventory())?;
+    assert!(signal.report(&log));
+    hint(&changed, true);
+    assert!(signal.wake.notified().now_or_never().is_none());
+    Ok(())
 }

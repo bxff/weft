@@ -103,6 +103,30 @@ async fn main() {
         arg("--xochitl-dir").unwrap_or_else(|| native_capture::LIVE_ROOT.to_string()),
     );
     let live_root = Path::new(native_capture::LIVE_ROOT);
+    // An in-place update must be possible offline. The enrollment check
+    // below can bootstrap and write history, so it is never a fallback.
+    if std::env::args_os().any(|arg| {
+        let flag = arg.as_encoded_bytes();
+        flag == b"--check-installed-pairing" || flag.starts_with(b"--check-installed-pairing=")
+    }) {
+        #[cfg(target_os = "linux")]
+        {
+            let args: Vec<_> = std::env::args_os().skip(1).collect();
+            if let [check, profile, cloud, config] = args.as_slice() {
+                if check == "--check-installed-pairing"
+                    && cloud == "--cloud-config"
+                    && stock_service_excluded()
+                    && paired::check_installed(Path::new(profile), Path::new(config), live_root)
+                        .is_ok()
+                {
+                    println!("weft-installed-pairing=v2");
+                    return;
+                }
+            }
+        }
+        eprintln!("Could not verify the installed paired companion locally.");
+        std::process::exit(78);
+    }
     #[cfg(target_os = "linux")]
     if flag("--check-paired-profile") {
         let check = async {

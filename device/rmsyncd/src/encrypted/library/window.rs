@@ -1,6 +1,7 @@
 //! Only the editor's directory feed negotiates availability. A held notebook
 //! keeps its ordinary local writer and its original place in the directory.
 use super::*;
+use std::borrow::Cow;
 use std::time::{Instant, SystemTime};
 use weft_revisions::relay::window::{
     Action, Check, Item, Proof, Query, Report, State, SCOPE_BATCH,
@@ -11,6 +12,9 @@ pub(super) struct Window {
     enabled: Option<bool>,
     checked: Option<Instant>,
     status: BTreeMap<String, Option<State>>,
+    // A disputed v2 reservation is not permission to upload, even if a
+    // later status-only request omits it. Retry the actual pin binding.
+    disputed: BTreeMap<String, (Instant, usize)>,
 }
 
 impl Window {
@@ -28,16 +32,113 @@ impl Window {
         }
     }
 
+    // A survey from before registration cannot authorize this new writer.
+    // Coalesce a batch into the next ordinary survey, retaining every hold.
+    pub(super) fn registered(&mut self, scope: &str) {
+        if self.enabled == Some(true) && !self.status.contains_key(scope) {
+            self.checked = None;
+        }
+    }
+
     pub fn tablet_only(&self, scope: &str) -> bool {
-        self.may_defer() && matches!(self.status.get(scope), Some(Some(State::Tablet)))
+        self.may_defer()
+            && !self.disputed.contains_key(scope)
+            && matches!(self.status.get(scope), Some(Some(State::Tablet)))
     }
 
     pub fn available(&self, scope: &str) -> bool {
-        !self.may_defer() || matches!(self.status.get(scope), Some(None))
+        !self.may_defer()
+            || !self.disputed.contains_key(scope) && matches!(self.status.get(scope), Some(None))
     }
 
     pub fn held(&self, scope: &str) -> bool {
-        self.may_defer() && !matches!(self.status.get(scope), Some(None | Some(State::Upload)))
+        self.may_defer()
+            && (self.disputed.contains_key(scope)
+                || !matches!(self.status.get(scope), Some(None | Some(State::Upload))))
+    }
+
+    // The failed transaction doesn't identify the pin. Queue its two halves
+    // in order for future surveys. A singleton refusal can wait a minute.
+    fn defer_pins(&mut self, pins: &[&str], mut at: Instant) {
+        if pins.len() == 1 {
+            at += Duration::from_secs(60);
+        }
+        for (i, scope) in pins.iter().enumerate() {
+            let half = usize::from(i >= pins.len().div_ceil(2));
+            self.disputed.insert((*scope).to_owned(), (at, half));
+        }
+    }
+
+    // Keep the oldest due group separate from the ordinary survey. An
+    // accepted return may still be waiting for a slot. Retrying it beside
+    // the refused pin would put it back on hold every other turn.
+    fn batches<'a, 'b>(&self, items: &'a [Item<'b>], now: Instant) -> [Cow<'a, [Item<'b>]>; 2] {
+        if self.disputed.is_empty() {
+            return [Cow::Borrowed(items), Cow::Borrowed(&[])];
+        }
+        // A busy journal can only offer Seen. The server deliberately
+        // skips pin validation for such probes, so wait for its real pin.
+        let group = items
+            .iter()
+            .filter(|item| item.legacy.is_some())
+            .filter_map(|item| self.disputed.get(item.scope))
+            .min()
+            .filter(|(at, _)| *at <= now);
+        let mut regular = Vec::new();
+        let mut retry = Vec::new();
+        for item in items {
+            match self.disputed.get(item.scope) {
+                None => regular.push(*item),
+                Some(g) if item.legacy.is_some() && Some(g) == group => retry.push(*item),
+                _ => (),
+            }
+        }
+        [Cow::Owned(regular), Cow::Owned(retry)]
+    }
+
+    async fn check_items(
+        &mut self,
+        relay: &relay::Relay,
+        head: &str,
+        items: &[Item<'_>],
+    ) -> io::Result<Vec<Check>> {
+        let mut checks = Vec::new();
+        for mut due in self.batches(items, Instant::now()) {
+            if due.is_empty() {
+                continue;
+            }
+            let mut report = match relay.window(head, Query::Survey(&due)).await {
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        && due.iter().any(|item| item.legacy.is_some()) =>
+                {
+                    // The relay rejects the entire transaction for either a stale
+                    // directory or an incompatible legacy pin. Validate the same
+                    // head again without those pins before isolating anything.
+                    let pins: Vec<_> = due
+                        .iter()
+                        .filter_map(|item| item.legacy.map(|_| item.scope))
+                        .collect();
+                    due.to_mut().retain(|item| item.legacy.is_none());
+                    let query = if due.is_empty() {
+                        Query::Status(&[])
+                    } else {
+                        Query::Survey(&due)
+                    };
+                    let report = relay.window(head, query).await?;
+                    self.defer_pins(&pins, Instant::now());
+                    eprintln!("Encrypted legacy reservation pending: pin binding refused");
+                    report
+                }
+                result => result?,
+            };
+            for item in due.iter() {
+                self.disputed.remove(item.scope);
+            }
+            checks.append(&mut report.checks);
+            self.record(due.iter().map(|item| item.scope), report);
+        }
+        Ok(checks)
     }
 
     // A partial survey can only clear a hold on a book in that batch.
@@ -57,6 +158,49 @@ impl Window {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[test]
+fn registration_expires_only_an_unknown_scope_without_granting_access() {
+    let mut window = Window::default();
+    let now = Instant::now();
+    window.connected(true);
+    window.checked = Some(now);
+    window.status.insert("held".into(), Some(State::Tablet));
+    window.status.insert("online".into(), None);
+    for scope in ["held", "online"] {
+        window.registered(scope);
+        assert_eq!(window.checked, Some(now));
+    }
+    window.registered("first");
+    window.registered("second");
+    assert_eq!(window.checked, None);
+    assert!(window.held("held") && window.held("first") && window.held("second"));
+    assert!(window.available("online"));
+    // A partial reply cannot release other writers or force a second
+    // survey for a known hold.
+    window.record(
+        ["first"],
+        Report {
+            free: true,
+            limit: 0,
+            paused: false,
+            capacity: false,
+            status: vec![],
+            checks: vec![],
+        },
+    );
+    window.checked = Some(now);
+    window.registered("first");
+    assert!(window.available("first") && window.held("second") && window.held("held"));
+    assert_eq!(window.checked, Some(now));
+    window.connected(false);
+    window.checked = Some(now);
+    window.registered("third");
+    assert_eq!(window.checked, Some(now));
 }
 
 pub(super) fn opened(meta: &serde_json::Value) -> u64 {
@@ -180,7 +324,10 @@ impl Directory {
                 waiting.insert(scope.clone());
                 continue;
             };
-            let Some((first, _)) = pending.initial(&log)? else {
+            // A failed local commit can invalidate a candidate after
+            // discovery. Keep its reservation until the journal reopens.
+            let Ok(Some((first, _))) = pending.initial(&log) else {
+                waiting.insert(scope.clone());
                 continue;
             };
             let changed = changed_since_capture(&log);
@@ -210,8 +357,7 @@ impl Directory {
                         },
                     })
                     .collect::<Vec<_>>();
-                let reply = self.relay.window(head, Query::Survey(&items)).await?;
-                self.window.record(items.iter().map(|i| i.scope), reply);
+                self.window.check_items(&self.relay, head, &items).await?;
             }
             for (scope, _, _, changed, _) in batch {
                 if !self.relay.window_enabled() || !self.window.held(scope) {
@@ -326,6 +472,11 @@ impl Directory {
                 continue;
             };
             if h.is_confirmed(&key.revision) && self.local.deferred.remove(&key.library).is_some() {
+                // Another returned copy can independently confirm the
+                // original save. Require a fresh survey for its new state.
+                if self.window.disputed.remove(&key.library).is_some() {
+                    self.window.status.remove(&key.library);
+                }
                 self.dirty = true;
             }
             let deferred = self.local.deferred.contains_key(&key.library);
@@ -447,10 +598,7 @@ impl Directory {
             books.retain(|_, entry| !pending.contains(&entry.document));
         }
         for items in survey.chunks(512) {
-            let mut reply = self.relay.window(head, Query::Survey(items)).await?;
-            let checks = std::mem::take(&mut reply.checks);
-            self.window
-                .record(items.iter().map(|item| item.scope), reply);
+            let checks = self.window.check_items(&self.relay, head, items).await?;
             for check in checks {
                 let scope = check.0.clone();
                 let Some(&entry) = books.get(scope.as_str()) else {

@@ -1467,3 +1467,43 @@ test('folder and page links stay local and Back saves the page', async ({ page }
     await expect(page.locator('[data-shape-type=text]')).toHaveText('A note')
     expect(requests.some(url => url.includes(doc!) || url.includes(id!))).toBe(false)
 })
+
+test('a last-opened refresh cannot overwrite a page link after Back', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Journal')
+    // Reconnect from the grid so the pending visit updates the directory
+    // while the page is closed. No second writer or remote edit is needed.
+    await context.setOffline(true)
+    await openNotebook(page, 'Journal')
+    const link = page.url()
+    await addText(page, 'A note')
+    await page.goBack()
+    await expect(button(page, 'Journal')).toBeVisible()
+
+    await page.evaluate(hash => {
+        // Wake after the last-opened receipt, then follow the page link as
+        // the directory refresh finishes its local availability check.
+        // Chromium changes the URL now but delivers hashchange later.
+        const get = IDBObjectStore.prototype.get
+        let published = false, availability: IDBTransaction | undefined
+        IDBObjectStore.prototype.get = function (key) {
+            const tx = this.transaction
+            if (typeof key === 'string') {
+                if (key.startsWith('activity/') && tx.mode === 'readwrite') {
+                    tx.addEventListener('complete', () => {
+                        published = true
+                        window.dispatchEvent(new Event('pageshow'))
+                    })
+                } else if (published && key.startsWith('availability/')) availability = tx
+                else if (availability === tx && key.endsWith('/changed')) {
+                    IDBObjectStore.prototype.get = get
+                    tx.addEventListener('complete', () => { location.hash = hash })
+                }
+            }
+            return get.call(this, key)
+        }
+    }, new URL(link).hash)
+    await context.setOffline(false)
+    await expect(page.locator('[data-shape-type=text]')).toHaveText('A note')
+    await expect(page).toHaveURL(link)
+})

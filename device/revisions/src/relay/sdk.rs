@@ -236,7 +236,10 @@ impl Notebook {
     /// Compare projections while idle. A disconnected notebook keeps
     /// the previous verdict and can still capture and exchange saves.
     pub async fn verify_peers(&mut self) -> io::Result<()> {
-        self.feed.agreement(Storage::Local(&mut self.log)).await
+        self.feed
+            .agreement(Storage::Local(&mut self.log))
+            .await
+            .map(|_| ())
     }
 
     pub fn disagreement(&self) -> bool {

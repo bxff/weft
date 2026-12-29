@@ -151,8 +151,8 @@ export function expandRootTextSequence<T extends CrdtSequenceItem<string | numbe
 }
 
 /** Native formatting ranges use consecutive clocks from the same author.
- * Tombstones resolve origins. Ignore unpaired or unresolved endpoints during
- * painting while retaining their original records for editing and merging. */
+ * An earlier clock can be absent. A future clock cannot activate a
+ * chronological command, even after that clock arrives. */
 export function rootTextFormatState(seq: CrdtSequence<string | number>, order: CrdtId[]) {
     const pending = new Set<CrdtSequenceItem<string | number>>()
     const valid = new Set<CrdtSequenceItem<string | number>>()
@@ -160,8 +160,10 @@ export function rootTextFormatState(seq: CrdtSequence<string | number>, order: C
         const item = seq.getItem(id)!
         const code = item.value
         if (typeof code !== 'number' || item.deletedLength) continue
-        const { leftId, rightId } = item.formatOrigins ?? item
-        if ((!isEndMarker(leftId) && !seq.has(leftId)) || (!isEndMarker(rightId) && !seq.has(rightId))) continue
+        // A clock inversion marks a stored snapshot. The saved positions
+        // already say where formatting applies, even if a link is missing.
+        if (!item.formatOrigins &&
+            (item.leftId.part2 >= id.part2 || item.rightId.part2 >= id.part2)) continue
         if (code === 1 || code === 3) {
             pending.add(item)
         } else if ((code === 2 || code === 4) && id.part2 > 0) {

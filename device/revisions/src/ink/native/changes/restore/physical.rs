@@ -4,6 +4,7 @@ use super::*;
 use std::cell::{LazyCell, OnceCell};
 
 mod index;
+mod rewrite;
 
 pub(crate) fn rebind_physical<'a>(
     before: &'a [u8],

@@ -3,6 +3,11 @@
 //! encrypted bytes. It cannot use the report as a content fingerprint.
 use super::*;
 
+// Bump when the same signed saves can legitimately produce a different
+// result. Version 3 preserves chronological formatting in the delivered
+// page. Save and checkpoint encodings are unchanged.
+const AGREEMENT_RULES: u8 = 3;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Agreement {
@@ -53,7 +58,7 @@ impl Log {
         exact.update(&self.vault.scope);
         for name in self.keys("")?.iter().filter(|k| k.ends_with("/ink")) {
             let digest: [u8; 32] = match self.view(name, None)? {
-                delta::Cached::Page(p) => Sha256::digest(p.page()).into(),
+                delta::Cached::Page(p) => Sha256::digest(p.delivery_bytes()).into(),
                 delta::Cached::Original(bytes, _) => Sha256::digest(bytes).into(),
                 delta::Cached::Opaque(file) => file.digest(),
                 _ => return Err(INVALID),
@@ -63,7 +68,7 @@ impl Log {
             exact.update(&digest);
         }
         Ok(ResultHashes {
-            rules: RULES,
+            rules: AGREEMENT_RULES,
             normalized,
             exact: exact.finalize().into_bytes().into(),
         })
@@ -109,7 +114,7 @@ impl Log {
             &format!("{binding}\n{}", Vault::id(&wire::encode(&data)?)),
             &signature,
         )?;
-        if data.rules != RULES {
+        if data.rules != AGREEMENT_RULES {
             return Ok(Comparison::DifferentVersion);
         }
         let local = self.result_hashes()?;

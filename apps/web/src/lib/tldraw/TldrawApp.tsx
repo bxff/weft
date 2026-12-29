@@ -388,7 +388,7 @@ function weftMainMenu(controller: StudioController, pageId: string, target?: HTM
         const editor = useEditor()
         const { addToast } = useToasts()
         useLayoutEffect(() => {
-            controller.pasteNotice = title => addToast({ title })
+            controller.pasteNotice = (title, severity) => addToast({ title, ...(severity && { severity, id: 'weft-paste-error' }) })
             return () => { controller.pasteNotice = undefined }
         }, [addToast])
         const [, setLayersOpen] = useNotebookPanel('layers')
@@ -711,7 +711,7 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
             const geo = controller.getPageGeometry()
             stopCamera = restorePageCamera(editor, notebook.camera, () => {
                 const limit = notebook.preview === 'fit' ? (editor.getViewportScreenBounds().h - 32) / geo.h : 0.6
-                return pageWidthCamera(editor, geo, limit)
+                return pageWidthCamera(editor, geo, limit, notebook.initialFocus)
             })
             controller.initialCameraReady.set(true)
             editor.clearHistory()

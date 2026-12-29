@@ -1,6 +1,6 @@
 # Test page edits and interrupted tablet installs
 
-Each seed generates a page history, reopens an interrupted installation, stops a real worker during a separate installation, changes files during a private sync handoff and restarts a paired library. The five cases use the same seed and different inputs. The tests use temporary notebooks, a loopback relay and a private D-Bus session. They never connect to your tablet. See [where a save can get stuck](sync-verification.md) for the browser, relay and tablet round trip.
+Each seed generates a page history and a native text column, reopens an interrupted installation, stops a real worker during a separate installation, changes files during a private sync handoff and restarts a paired library. The six cases use the same seed and different inputs. The tests use temporary notebooks, a loopback relay and a private D-Bus session. They never connect to your tablet. See [where a save can get stuck](sync-verification.md) for the browser, relay and tablet round trip.
 
 Run from the repository root on Linux or macOS with Python 3.10+, Cargo and `dbus-daemon` on your path. Run `cargo fetch --locked --manifest-path device/Cargo.toml` once. The batch runner builds both test executables offline. Add `--release` for longer runs.
 
@@ -25,9 +25,53 @@ python3 scripts/history-batches.py "$run"
 - `--count` limits histories in this invocation. `--seconds` limits elapsed time after the build. With both, the first limit wins. The timer can stop a batch partway through, so only previously confirmed batches count.
 - Each successful batch prints a JSON line with its range, edit count, cumulative history, install, process exit, handoff and paired restart counts, export digest and whether a comparator ran. The digest identifies the exact exported JSONL bytes.
 
-The runner locks the directory and atomically saves the pending range in `progress.json` before starting work. It advances `next` only after verifying the exported seeds in order, the edit count, the install, worker exit, handoff and paired restart results for the same range and any requested comparison. A missing `installs`, `exits`, `handoffs` or `pairedRestarts` counter starts at zero. Resuming an old run gives no credit for tests it didn't run. A failed check exits nonzero. An interrupted batch stays pending. Use the printed retry command to run just that batch again. Changing the batch size affects subsequent batches, and `--count` must cover the pending range.
+The runner locks the directory and atomically saves the pending range in `progress.json` before starting work. It advances `next` only after verifying the exported seeds in order, the edit and native record counts, the install, worker exit, handoff and paired restart results for the same range and any requested comparison. A missing `installs`, `exits`, `handoffs` or `pairedRestarts` counter starts at zero. Resuming an old run gives no credit for tests it didn't run. A failed check exits nonzero. An interrupted batch stays pending. Use the printed retry command to run just that batch again. Changing the batch size affects subsequent batches, and `--count` must cover the pending range.
 
 For a single seed in a new directory, use `--seed 340 --count 1`. On a Rust disagreement the generator also removes edits while preserving valid selections and the same failure. To replay its reduced example directly, use the printed `WEFT_HISTORY_REPLAY` value with `cargo test --offline --locked --manifest-path device/Cargo.toml -p weft-revisions --no-default-features --lib ordinary_edit_histories -- --nocapture`. The batch runner ignores inherited replay settings.
+
+## Native text and independent saves
+
+The [column generator](../device/revisions/src/ink/native/tests/histories/columns.rs) writes native records before any Weft editor has seen the page. It varies UTF-16 offsets, line breaks, combining characters, styles, column layout, anchors, strokes, photos and erasures. The first 96 seeds cover all 48 combinations of six clock boundaries, two directions and four kinds of origin. This is coverage of those three dimensions, not every combination of every field.
+
+Run the [incident](paired-sync-recovery.md) seed without a relay or tablet.
+
+```sh
+WEFT_HISTORY_SEED=2 cargo test --locked --manifest-path device/Cargo.toml \
+  -p weft-revisions --lib native_record_histories -- --nocapture
+```
+
+On failure the reducer prints a `WEFT_RECORD_REPLAY` value. Use it instead of the seed to run the smaller case. The ordinary edit reducer uses a separate variable. A batch that stops halfway through must reproduce the same record digest before it advances.
+
+The optional `--record-reader /path/to/adapter` is independent of `--compare`. Supply a trusted local program that accepts two paths, a JSONL input and a new output. Each request has a string `id` and one or two standard base64 v6 `pages`. Save a single page or merge and save two pages in the order given. Reply in order with the same `id` and a base64 `page`. The [checker](../scripts/record_oracle.py) expects one native save and, for two inputs, one merge. It rejects missing replies, changed inputs, lost independent strokes and mismatched native content.
+
+There are ten requests per seed. The first five save the original, the checkpoint projection, both orders of the concurrent pens and Weft’s joined page. The next two resave the original and the merged page. Weft then imports the three observations and sends the results back for a final comparison. The adapter and firmware are not bundled. Only runs with that adapter advance `referenceHistories`. Ordinary generation advances `recordHistories`. CI also checks a small [archive of native results](../fixtures/format-columns.jsonl.gz) without contacting a tablet.
+
+### A formatting mark with four possible boundaries
+
+The original generator could change either neighbour of the closing mark. It always placed the opening mark in a valid gap and left one side of the closer empty. Running more seeds could never put a later letter on the left of the opening mark.
+
+In [this captured synthetic page](../fixtures/format-origin-forward.rm), a single insertion writes `ABC` at positions 100–102. A bold opener at 300 points left to 410 and right to 101. The closer at 301 sits between 101 and 102. Position 410 is a real `D` appended after `C`. Following every arrow gives a loop. The tablet reads the opener before 410 exists and shows four plain letters. Checking only whether 410 is present in the finished file gives the wrong answer.
+
+The reader keeps the original column. For the interior case it has to identify the other end of the same formatting range, resolve the remaining neighbours inside the literal and prove that the visible order accounts for every other character, deletion and command. A paragraph, ink anchor or later edit that relies on the disputed mark prevents this recovery. A sparse patch cannot supply the evidence of a complete column.
+
+Run the second family from any decimal seed. Each case signs the original page, adds ink on two branches, exchanges the saves in both directions and resumes checkpoints. The comparison includes the raw text records.
+
+```sh
+WEFT_HISTORY_SEED=0 WEFT_HISTORY_CASES=256 cargo test --locked --manifest-path device/Cargo.toml \
+  -p weft-revisions --lib format_boundary_histories
+```
+
+Each seed tests a range inside a word and a range covering the whole word. Each block of 64 seeds varies the side of the opener or closer, writer, style and destination. Destinations include missing positions, visible letters, erased letters and equal counters on different writers. The surrounding text, photographs, anchored ink and layout vary across blocks. The existing external reader keeps its original seed mapping.
+
+### Why a pen stroke used to make a letter bold
+
+In [this one-letter example](../fixtures/format-origin-chronological.rm), the tablet reads the letter before it sees the bold commands. The opening command names a position that does not exist yet, so the letter stays plain. When Weft added an unrelated pen stroke, it could save the opening command before the letter. That order tells the reader the page is a snapshot with the letter already in bold.
+
+Weft keeps the order recorded by the writer when a new range depends on a future position. For existing histories it can restore the chronological order only when observing the result against the signed page reproduces the complete checkpoint, including past erasures and moves. A genuine stored snapshot retains its order. An old edit that only saved the two commands can lack the evidence to tell those cases apart.
+
+The [browser tests](../device/revisions/scene.test.ts) compare 272 synthetic columns against characters and font styles recorded from Paper Pro exports. They also add independent strokes, exchange signed edits both ways and reopen the checkpoint. The [upgrade tests](../device/revisions/src/journal/recovery/installed.rs) cover an interrupted installation, a stale index, and a later save containing an unknown record.
+
+To reproduce the ambiguous case, start with [just the letter](../fixtures/format-origin-letter.rm) and apply the [235-byte edit recorded by 0.3.21](../fixtures/format-origin-sparse-v21.postcard). The older writer produced identical edits for both orders. The [regression test](../device/revisions/src/ink/native/changes/reference.rs) checks the original checkpoint digest and leaves that file alone. New saves include the complete text column when they add this kind of command. A summary keeps the evidence for those pages so a restart can reach the same decision.
 
 ## Print one history
 
@@ -88,6 +132,8 @@ Seeds 0 through 1,279 cover notebooks with both marker states, two backup names,
 - Deliver no sibling, leave an old `.content.remote` during the unconfirmed scan, deliver it after restart before installation, deliver it after installation, or deliver it on both sides of installation. Starting at seed 1280, advance by 16 to step through those five timings with the same remaining choices.
 
 The ordinary daemon suite runs 16 notebook restarts and 40 PDF restarts. It checks that all eight layouts met all five timings, both file replacement methods and both pen schedules. It also checks coverage of the backup, marker, directory order, writer and stroke choices. Replay a failure with its printed seed. Seed 1344 receives the old page list both before and after installation.
+
+Each successive block of 3,840 schedules also changes the neighbouring book. The six cases are no neighbour, a missing image, an unknown extension, a one-sided format command, a two-sided command pointing to a later letter, and mismatched styles. For example, seeds 15,360 and 19,200 use the same ordinary notebook. The first neighbour must appear byte for byte. The second must leave no partial installation. The ordinary notebook must complete in both cases.
 
 For a delayed Mac list, use seed 1696, 1712 or 1728. The first tablet note is already installed. The original version 1 list arrives while a second note waits for confirmation, after restart before installation, or after installation, respectively. Seed 1792 delivers the intermediate version 2 list before the second install.
 

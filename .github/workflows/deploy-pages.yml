@@ -106,6 +106,7 @@ jobs:
           WEFT_LEGACY_IMPORT: ${{ vars.WEFT_LEGACY_IMPORT || '1' }}
           PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ vars.PUBLIC_CLERK_PUBLISHABLE_KEY }}
           PUBLIC_TLDRAW_LICENSE_KEY: ${{ secrets.PUBLIC_TLDRAW_LICENSE_KEY }}
+          WEFT_MAC_TLDRAW_LICENSE_KEY: ${{ secrets.PUBLIC_TLDRAW_LICENSE_KEY }}
         run: |
           set -euo pipefail
           : "${PUBLIC_CLOUD_URL:?Configure PUBLIC_CLOUD_URL in pages-production}"

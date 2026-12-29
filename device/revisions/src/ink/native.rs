@@ -18,6 +18,8 @@ pub(crate) use retained::{
     retained_replay, retired_edit, retired_erasures,
 };
 mod scene;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) use scene::added_pens;
 #[cfg(unix)]
 pub(crate) use scene::{appended_to, extended_parent};
 mod text;
@@ -1134,6 +1136,45 @@ pub(crate) fn placement_changes(
 }
 
 type Projection<'a> = (Pen<'a>, Portable, Option<[u8; 32]>);
+
+// Compare the actual display sequences. Native replay can preserve all
+// identities and samples while resolving a concurrent insertion behind a
+// surviving opaque photo. Author slots and physical frame order are local.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) struct DesktopOrder(IndexMap<Portable, Portable>);
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl DesktopOrder {
+    pub(super) fn read(ink: &[u8]) -> Option<Self> {
+        let mut names = authors(ink)?;
+        let mut page = Page::view(ink, &Slots::new(&names, &names)?, &names)?;
+        scene::projection_ranges(&mut page)?;
+        names.insert(0, [0; 16]);
+        let portable = |(slot, clock): Key| (names[&slot], clock);
+        let mut order = IndexMap::new();
+        for key in page.display_order(&names)? {
+            let item = &page.items[&key];
+            if item.links.deleted == 0 && item.value != Value::Empty {
+                order.insert(portable(key), portable(item.parent));
+            }
+        }
+        Some(Self(order))
+    }
+
+    pub(super) fn preserves(&self, before: &Self) -> Option<()> {
+        // Each parent has its own list, including group memberships.
+        // A tombstoned placement has no surviving position to compare.
+        let mut last = HashMap::new();
+        for (id, parent) in &before.0 {
+            if let Some((index, _, current)) = self.0.get_full(id) {
+                require(
+                    current == parent && last.insert(parent, index).is_none_or(|old| old < index),
+                )?;
+            }
+        }
+        Some(())
+    }
+}
 
 /// Compare native ownership by pen data and parent identity, independent of
 /// author slots. Hidden layers still own their ink, erased links do not.

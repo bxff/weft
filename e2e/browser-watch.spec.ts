@@ -1,4 +1,4 @@
-import { expect, type Browser, type Page } from '@playwright/test'
+import { expect, type Browser, type Page, type Route } from '@playwright/test'
 import { flowSeeds } from '../scripts/flow-seeds'
 import { directoryId, notebookAppend } from './v3'
 import { button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
@@ -89,6 +89,20 @@ async function quiet(page: Page) {
 // The previous response can still be held when the next hold is armed.
 async function held(page: Page) {
     await expect.poll(() => page.evaluate(() => window.weftWatch.held && !window.weftWatch.hold)).toBe(true)
+}
+
+async function holdUntilDeadline(page: Page) {
+    await page.evaluate(() => {
+        const timeout = AbortSignal.timeout.bind(AbortSignal)
+        AbortSignal.timeout = ms => {
+            if (ms !== 20_000) return timeout(ms)
+            AbortSignal.timeout = timeout
+            const pass = new AbortController()
+            window.weftWatch.expire = () => pass.abort(new DOMException('Expired', 'TimeoutError'))
+            return pass.signal
+        }
+        window.weftWatch.hold = 'directory'
+    })
 }
 
 async function show(page: Page, visible: boolean) {
@@ -254,7 +268,17 @@ test('offline siblings hand off verified edits on the open canvas without interr
     const shape = (tab: Page, text: string) => tab.locator('.tl-shape[data-shape-type=text]').filter({ hasText: text })
     await expect(shape(peer, 'Base')).toHaveText('Base')
     await expect(synced(peer)).toBeVisible()
-    await context.setOffline(true)
+    // Lose the connection during a notebook pull. Its late rejection
+    // must not leave the editor showing a network error while offline.
+    const directory = directoryId(page)
+    const inventory = (url: URL) => url.pathname.endsWith('/inventory') && !url.pathname.includes('/' + directory + '/')
+    const failed = page.waitForEvent('requestfailed', request => inventory(new URL(request.url())))
+    await page.route(inventory, async route => {
+        await context.setOffline(true)
+        await route.abort('internetdisconnected')
+    }, { times: 1 })
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await failed
     for (const tab of [page, peer]) {
         await feeds(tab, 0)
         await countOutboxWrites(tab)
@@ -485,17 +509,7 @@ test('a single change survives an expired directory check on a live connection',
         const before = await count(page, 'notebookChanges')
         // Expire the next real refresh exactly when its directory response
         // is held. Leave both event feeds running without a second hint.
-        await page.evaluate(() => {
-            const timeout = AbortSignal.timeout.bind(AbortSignal)
-            AbortSignal.timeout = ms => {
-                if (ms !== 20_000) return timeout(ms)
-                AbortSignal.timeout = timeout
-                const pass = new AbortController()
-                window.weftWatch.expire = () => pass.abort(new DOMException('Expired', 'TimeoutError'))
-                return pass.signal
-            }
-            window.weftWatch.hold = 'directory'
-        })
+        await holdUntilDeadline(page)
         await label(peer, 'One notification')
         await expect.poll(() => count(page, 'notebookChanges')).toBeGreaterThan(before)
         await held(page)
@@ -547,7 +561,9 @@ test('manual sync rechecks Trash before sending a queued edit', async ({ page, b
     } finally { await peer.close() }
 })
 
-for (const fail of [false, true]) test('a peer update waits for pointer release' + (fail ? ' after a failed read' : ''), async ({ page, browser }) => {
+for (const gesture of ['canvas', 'retry', 'header']) test('a peer update waits for pointer release' +
+    (gesture === 'retry' ? ' after a failed read' : gesture === 'header' ? ' outside Branches' : ''), async ({ page, browser }) => {
+    const fail = gesture === 'retry'
     await observe(page)
     const code = await createLibrary(page)
     await createItem(page, 'Gesture')
@@ -563,7 +579,8 @@ for (const fail of [false, true]) test('a peer update waits for pointer release'
         await quiet(page)
         const before = await count(page, 'notebookChanges')
         const box = (await canvas(page).boundingBox())!
-        await page.mouse.move(box.x + 150, box.y + 340)
+        if (gesture === 'header') await button(page, 'Branches').hover()
+        else await page.mouse.move(box.x + 150, box.y + 340)
         await page.mouse.down()
         const seen = await count(page, 'pulls')
         if (fail) await page.evaluate(() => { window.weftWatch.unavailable = 'notebook' })
@@ -579,7 +596,9 @@ for (const fail of [false, true]) test('a peer update waits for pointer release'
             await page.evaluate(() => { delete window.weftWatch.unavailable })
         }
         const beforeRelease = await count(page, 'pulls')
+        if (gesture === 'header') await page.mouse.move(box.x + 150, box.y + 340)
         await page.mouse.up()
+        if (gesture === 'header') await expect(page.getByRole('dialog')).toBeHidden()
         await expect.poll(() => count(page, 'pulls'), { timeout: 1800 }).toBeGreaterThan(beforeRelease)
         await expect(text).toHaveText('After release', { timeout: 4200 })
         await expect(synced).toBeVisible()
@@ -856,3 +875,172 @@ for (const seed of flowSeeds(2)) test(`tab handoff seed ${seed} keeps edits acro
         await survivor.reload()
         await check(survivor, labels.length)
     })
+
+test('a verified download does not wake hidden tabs for a redundant upload pass', async ({ page, browser, context }) => {
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, 'Incoming')
+    await openNotebook(page, 'Incoming')
+    await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    const hidden = await context.newPage()
+    await observe(hidden)
+    await hidden.goto('/library')
+    await expect(button(hidden, 'Incoming')).toBeVisible()
+    await show(hidden, false)
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Incoming')
+        await quiet(hidden)
+        const before = await count(hidden, 'pulls')
+        await label(peer, 'Already on the relay')
+        await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveText('Already on the relay')
+        // The scheduled 650 ms upload would have fired by this point.
+        await quiet(page)
+        expect(await count(hidden, 'pulls')).toBe(before)
+    } finally { await peer.close() }
+})
+
+test('a visible peer refreshes a verified download even when its live feed missed the change', async ({ page, context, browser }) => {
+    await observe(page, 'wire')
+    const code = await createLibrary(page)
+    await createItem(page, 'Unrelated')
+    await createItem(page, 'Shared')
+    await openNotebook(page, 'Shared')
+    await feeds(page, 2)
+    const synced = page.getByText('Synced with Weft.', { exact: true })
+    await expect(synced).toBeVisible()
+    // The sibling polls independently, without sharing either live feed.
+    const sibling = await context.newPage()
+    await sibling.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined }))
+    await sibling.goto('/library')
+    await openNotebook(sibling, 'Shared')
+    await expect(sibling.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    const unrelated = await context.newPage()
+    await observe(unrelated, 'wire')
+    await unrelated.goto('/library')
+    await openNotebook(unrelated, 'Unrelated')
+    await expect(unrelated.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        // The independent profile publishes lastOpened asynchronously.
+        // A first pull that sees that directory save must wake every editor.
+        const visit = peer.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit'))
+        await openNotebook(peer, 'Shared')
+        await visit
+        await Promise.all([quiet(page), quiet(unrelated)])
+
+        // Hold the actual notebook append so typing and projection cannot
+        // consume the follower's five-second fallback interval. Both tabs
+        // must finish reading the directory and child before publication.
+        const pending = Promise.withResolvers<Route>()
+        await peer.route('**/api/encrypted/v3/*/append', route => pending.resolve(route), { times: 1 })
+        const publish = async () => {
+            const append = await pending.promise
+            expect(notebookAppend(append.request(), directoryId(peer))).toBe(true)
+            await Promise.all([page, unrelated].map(async tab => {
+                const prior = await count(tab, 'pulls')
+                await tab.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+                await expect.poll(() => count(tab, 'pulls')).toBeGreaterThanOrEqual(prior + 2)
+                await expect(tab.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+            }))
+            const otherReads = await count(unrelated, 'pulls')
+            const before = await count(page, 'pulls')
+            await append.continue()
+            expect((await append.request().response())?.ok()).toBe(true)
+            return { otherReads, before }
+        }
+        const [{ otherReads, before }] = await Promise.all([publish(), label(peer, 'Received elsewhere')])
+        await sibling.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        const shape = '.tl-shape[data-shape-type=text]'
+        await expect(sibling.locator(shape)).toHaveText('Received elsewhere')
+        await expect(page.locator(shape)).toHaveText('Received elsewhere', { timeout: 3500 })
+        await expect(synced).toBeVisible()
+        expect(await count(unrelated, 'pulls')).toBe(otherReads)
+        await quiet(page)
+        // A single directory and child pull, no self-triggered upload loop.
+        expect(await count(page, 'pulls') - before).toBe(2)
+    } finally { await peer.close() }
+})
+
+test('a peer adopting a directory-only move wakes the visible editor after a missed feed', async ({ page, context, browser }) => {
+    await observe(page, 'wire')
+    const code = await createLibrary(page)
+    await createItem(page, 'Container', 'folder')
+    await button(page, 'Container').click()
+    await createItem(page, 'Moved')
+    await openNotebook(page, 'Moved')
+    await feeds(page, 2)
+    await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    const sibling = await context.newPage()
+    await observe(sibling, 'wire')
+    await sibling.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined }))
+    await sibling.goto('/library')
+    await expect(button(sibling, 'Container')).toBeVisible()
+    const hidden = await context.newPage()
+    await observe(hidden)
+    await hidden.goto('/library')
+    await expect(button(hidden, 'Container')).toBeVisible()
+    await show(hidden, false)
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await Promise.all([quiet(page), quiet(sibling), quiet(hidden)])
+        const hiddenReads = await count(hidden, 'pulls')
+        await button(peer, 'Actions for Container').click()
+        peer.once('dialog', dialog => dialog.accept())
+        const moved = peer.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit'))
+        await peer.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click()
+        await moved
+        const before = await count(page, 'pulls')
+        const own = await count(sibling, 'pulls')
+        await sibling.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        await expect(button(sibling, 'Container')).toBeHidden()
+        await expect(page.getByText('Moved to Trash. Unsynced edits stay in this browser.')).toBeVisible({ timeout: 3000 })
+        await Promise.all([quiet(page), quiet(sibling)])
+        // Only the directory changed. No stale child read or echoed checks.
+        expect(await count(page, 'pulls') - before).toBe(1)
+        expect(await count(sibling, 'pulls') - own).toBe(1)
+        expect(await count(hidden, 'pulls')).toBe(hiddenReads)
+    } finally { await peer.close() }
+})
+
+test('a directory broadcast repeats only an outdated or expired pull', async ({ page, context, browser }) => {
+    await observe(page, 'wire')
+    const code = await createLibrary(page)
+    await createItem(page, 'Inbox', 'folder')
+    await button(page, 'Inbox').click()
+    const sibling = await context.newPage()
+    await observe(sibling, 'wire')
+    await sibling.goto(page.url())
+    await expect(button(sibling, 'Back to Library')).toBeVisible()
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await button(peer, 'Inbox').click()
+        await Promise.all([quiet(page), quiet(sibling)])
+        for (const name of ['Same listing', 'Newer listing', 'Expired pull']) {
+            const before = await count(page, 'pulls')
+            if (name === 'Same listing') await createItem(peer, name, 'folder')
+            if (name === 'Expired pull') await holdUntilDeadline(page)
+            else await page.evaluate(() => { window.weftWatch.hold = 'directory' })
+            await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+            await held(page)
+            // The receiving tab has the relay reply but has not read it.
+            // Let a sibling install and broadcast its verified copy first.
+            if (name !== 'Same listing') await createItem(peer, name, 'folder')
+            await sibling.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+            await expect(button(sibling, name)).toBeVisible()
+            if (name === 'Expired pull') await page.evaluate(() => window.weftWatch.expire!())
+            else await page.evaluate(() => window.weftWatch.release!())
+            await expect(button(page, name)).toBeVisible({ timeout: 3500 })
+            await quiet(page)
+            expect(await count(page, 'pulls') - before).toBe(name === 'Same listing' ? 1 : 2)
+        }
+    } finally { await peer.close() }
+})

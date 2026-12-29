@@ -1,14 +1,14 @@
-import { expect, type Page } from '@playwright/test'
+import { expect, webkit, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { flowSeeds } from '../scripts/flow-seeds'
-import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
+import { Pen, PenColor, RmDocument, rootTextIdentity } from '../packages/rm-format/src/index'
 import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { itemRefKey } from '../packages/sync-engine/src/types'
-import { addText, button, canvas, createItem, createLibrary, openNotebook, test } from './notebook'
-import { tabletFixture, type LabelErase } from './v3'
+import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
+import { directoryId, notebookAppend, tabletFixture, type LabelErase } from './v3'
 
 test.use({ serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off' })
 
@@ -36,6 +36,94 @@ async function inkState(page: Page) {
         return { ids, tool: editor.getCurrentToolId(), undo: editor.getCanUndo(), selected: editor.getSelectedShapeIds() }
     })
 }
+
+test('an unresolved style reports a missing dependency and leaves the library usable', async ({ page }) => {
+    await createLibrary(page)
+    const original = await readFile('fixtures/format-origin.rm')
+    const buffer = Buffer.from(original)
+    // The closing italic command no longer matches the bold opener.
+    expect(buffer[0x191]).toBe(2)
+    buffer[0x191] = 4
+    const input = page.getByLabel('Import files')
+    const mimeType = 'application/octet-stream'
+    await input.setInputFiles({ name: 'Unresolved.rm', mimeType, buffer })
+    await expect(page.getByRole('alert')).toContainText('an earlier edit or a newer version of Weft')
+    await expect(button(page, 'Unresolved')).toHaveCount(0)
+    await input.setInputFiles({ name: 'Original.rm', mimeType, buffer: original })
+    await expect(button(page, 'Original')).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveCount(0)
+})
+
+// The first page has two format markers. Its closing origin names a clock
+// from another writer. The returned page keeps the opening marker as a
+// one-clock deletion. Both paint plain AB, but their histories differ.
+for (const name of ['format-origin', 'format-origin-reopened']) test(`editable label preserves ${name} across a browser return`, async ({ page, browser, baseURL }) => {
+    const key = await createLibrary(page)
+    const buffer = await readFile(`fixtures/${name}.rm`)
+    const column = (doc: RmDocument) => rootTextIdentity(doc.rootTextBlock, doc.authorTable())
+    const original = column(RmDocument.parse(buffer))
+    const label = (tab: Page) => tab.locator('.tl-shape[data-shape-type=text]')
+    async function inspect(tab: Page) {
+        const text = tab.locator('[data-shape-type=device-text] svg text')
+        await expect(text).toBeVisible()
+        await expect(text).toHaveText('AB')
+        await expect(text).toHaveCSS('font-weight', '400')
+        await expect(text).toHaveCSS('font-style', 'normal')
+        const doc = await nativePage(tab)
+        expect(column(doc)).toEqual(original)
+        const refs = new RefResolver(doc)
+        return [...doc.tree().walk()].flatMap(([id, mark]) => mark.kind === 'line' ? [{
+            id: itemRefKey(refs.toRef(id)!), points: mark.points, tool: mark.tool, color: mark.color,
+            thickness: mark.thicknessScale, start: mark.startingLength,
+        }] : [])
+    }
+    async function save(tab: Page, edit: () => Promise<void>) {
+        const directory = directoryId(tab)
+        await Promise.all([tab.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok()), edit()])
+        await expect(tab.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    }
+
+    await page.getByLabel('Import files').setInputFiles({ name: name + '.rm', mimeType: 'application/octet-stream', buffer })
+    await expect(button(page, name).or(page.getByRole('alert'))).toBeVisible()
+    expect(await page.getByRole('alert').allTextContents()).toEqual([])
+    await openNotebook(page, name)
+    expect(await inspect(page)).toEqual([])
+    await save(page, () => addText(page, 'Ink'))
+    const marks = await inspect(page)
+    expect(marks.length).toBeGreaterThan(0)
+    await button(page, 'Close').click()
+
+    // Use a second engine when available. Rounding the positions of the
+    // earlier letters differently used to erase and replace their native IDs.
+    const second = process.env.WEFT_LABEL_PEER === 'webkit' ? await webkit.launch({ channel: '' }) : browser
+    const peer = await second.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+    try {
+        await login(peer)
+        await unlock(peer, key)
+        await openNotebook(peer, name)
+        await expect(label(peer)).toHaveText('Ink')
+        expect(await inspect(peer)).toEqual(marks)
+        const box = (await label(peer).boundingBox())!
+        await peer.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2)
+        await expect(label(peer).locator('.ProseMirror')).toBeFocused()
+        await save(peer, async () => {
+            await peer.keyboard.press('ControlOrMeta+a')
+            await peer.keyboard.insertText('Inky')
+            await peer.keyboard.press('Escape')
+        })
+        await expect(label(peer)).toHaveText('Inky')
+        const revised = await inspect(peer)
+        expect(revised.length).toBeGreaterThan(marks.length)
+        expect(revised.slice(0, marks.length)).toEqual(marks)
+        await button(peer, 'Close').click()
+        await openNotebook(page, name)
+        await expect(label(page)).toHaveText('Inky')
+        expect(await inspect(page)).toEqual(revised)
+    } finally {
+        await peer.close()
+        if (second !== browser) await second.close()
+    }
+})
 
 test('shortcuts cannot edit a small page while its first font is loading', async ({ page }) => {
     await page.addInitScript(() => {
@@ -279,7 +367,7 @@ async function labelEditor(page: Page, origin: string, name: string, options: {
     pages?: Map<string, Buffer> | undefined
 } = {}) {
     const { pages, generated } = options
-    await createLibrary(page)
+    const recovery = await createLibrary(page)
     const tablet = await tabletFixture(page, origin, generated)
     await page.goto('/library')
     // A paired tablet can change the status text while this notebook is
@@ -301,8 +389,8 @@ async function labelEditor(page: Page, origin: string, name: string, options: {
     }
     const text = page.locator('.tl-shape[data-shape-type=text]:visible')
     const actions = page.getByTestId('detached-actions')
-    const snapshot = async () => {
-        const bytes = await downloadPage(page)
+    const snapshot = async (tab = page) => {
+        const bytes = await downloadPage(tab)
         const doc = RmDocument.parse(bytes), refs = new RefResolver(doc), tree = doc.tree()
         const layers = doc.layers().map(({ nodeId, label, visible }) => ({
             id: refs.toLayerRef(nodeId), label, visible,
@@ -330,7 +418,7 @@ async function labelEditor(page: Page, origin: string, name: string, options: {
         })))
         return { partial, erased: receipt.erased }
     }
-    return { open, close, text, actions, snapshot, erase, tablet }
+    return { open, close, text, actions, snapshot, erase, tablet, recovery }
 }
 
 test('the last recovered box connects to both arrows immediately, without reopening', async ({ page, baseURL }) => {
@@ -639,6 +727,15 @@ async function exportBinding(seed: number, frames: [string, ...string[]], pages:
     await writeFile(join(directory, `label-${seed}.jsonl`), JSON.stringify(row) + '\n', { flag: 'wx', mode: 0o600 })
 }
 
+// Mix adjacent seeds so the first choice also varies on short CI runs.
+function sampler(seed: number) {
+    let word = Math.imul(seed ^ (seed >>> 16), 0x9e3779b1) >>> 0
+    return (n: number) => {
+        word = (Math.imul(word, 1664525) + 1013904223) >>> 0
+        return Math.floor(word * n / 0x100000000)
+    }
+}
+
 // Each seed is an independent notebook. The tablet process only receives
 // a disposable profile. Re-run an individual case with WEFT_BINDING_SEED.
 const firstSeed = Number(process.env.WEFT_BINDING_SEED ?? 0)
@@ -649,12 +746,7 @@ if (!Number.isSafeInteger(firstSeed) || firstSeed < 0 || firstSeed > 0xffffffff
 }
 for (let seed = firstSeed; seed < firstSeed + cases; seed++) {
     test(`binding history seed ${seed}`, async ({ page, baseURL }) => {
-        // Mix adjacent seeds so the first choice also varies on short CI runs.
-        let word = Math.imul(seed ^ (seed >>> 16), 0x9e3779b1) >>> 0
-        const draw = (n: number) => {
-            word = (Math.imul(word, 1664525) + 1013904223) >>> 0
-            return Math.floor(word * n / 0x100000000)
-        }
+        const draw = sampler(seed)
         const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXZ'
         const original = Array.from({ length: 6 + draw(4) }, () => alphabet[draw(alphabet.length)]!).join('')
         const shortened = original.slice(0, -1 - draw(2))
@@ -822,4 +914,167 @@ for (const seed of flowSeeds(2)) test(`layered arrow stays bound after reopen, s
     expect(moved.boxes[target]!.points[0]!.x).toBeCloseTo(first.boxes[target]!.points[0]!.x + dx * scale, 0)
     await reopen()
     expect(await check(true)).toEqual(moved)
+})
+
+// A page starts with native pen marks. The SDK adds an editable diagram
+// and a separate line. Only the label's ink is touched by the tablet.
+for (const seed of flowSeeds(2)) test(`mixed drawing history seed ${seed}`, async ({ page, baseURL, browser }) => {
+    test.setTimeout(90_000)
+    const draw = sampler(seed)
+    // Twelve consecutive cases exercise both decisions on each outline.
+    const shapes = ['ellipse', 'hexagon', 'diamond', 'triangle', 'star', 'cloud'] as const
+    const restore = !((seed ^ Math.floor(seed / shapes.length)) & 1)
+    const plan = {
+        geo: shapes[seed % shapes.length]!,
+        label: ['INKS', 'NOTE', 'LOOP', 'MASK'][seed % 4]!,
+        x: -302 + draw(36), y: 115 + draw(51), w: 150 + draw(35),
+        fill: draw(2) ? 'pattern' : 'none',
+        spline: draw(2) ? 'line' : 'cubic',
+        separate: !!draw(2),
+        h: 112 + draw(25), dx: 35 + draw(42), dy: 48 + draw(67),
+        head: (['arrow', 'diamond', 'triangle', 'dot'] as const)[draw(4)]!,
+        wholeGlyph: !!draw(2),
+        reverse: !!((seed ^ (seed >>> 1)) & 1),
+        peak: 30 + draw(52), rotation: (draw(9) - 4) / 20,
+    } as const
+    const { open, close, actions, snapshot, erase, recovery } = await labelEditor(page, baseURL!, 'Mixed', { generated: true })
+    const authorUuid = 'a13cb7de-f618-4547-bc8a-f1031b7941b5'
+    const doc = RmDocument.empty(authorUuid)
+    for (let i = 0; i < 2; i++) doc.appendLine({
+        kind: 'line', tool: Pen.FINELINER_2, color: PenColor.MAGENTA,
+        timestamp: { part1: 0, part2: 0 }, moveId: null, thicknessScale: 1, startingLength: 0,
+        points: Array.from({ length: 7 + draw(13) }, (_, j) => ({
+            x: -300 + 32 * j, y: 325 + i * 60 + draw(15), speed: draw(20),
+            direction: draw(256), width: 25 + draw(27), pressure: 90 + draw(120),
+        })),
+    }, { authorUuid })
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Mixed.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await open()
+    const source = (await snapshot()).layers[0]!.lines
+    expect(source.map(line => line.points)).toEqual([...doc.tree().walk()].flatMap(([, mark]) =>
+        mark.kind === 'line' ? [mark.points] : []))
+    type Editor = Parameters<typeof import('../apps/web/src/lib/tldraw/ink-ownership').paperProPaint>[0]
+    type Id = ReturnType<Editor['getSelectedShapeIds']>[number]
+    const save = async (edit: () => Promise<void>) => {
+        const directory = directoryId(page)
+        await Promise.all([page.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok()), edit()])
+        await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    }
+    await inkState(page)
+    await save(() => page.evaluate(p => {
+        const editor = (window as unknown as { editor: Editor }).editor
+        const box = 'shape:box' as Id, note = 'shape:note' as Id, arrow = 'shape:edge' as Id
+        const richText = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: p.label }] }] }
+        const points = Object.fromEntries(([[0, 0], [128, p.peak], [280, -20]] as const).map(([x, y], i) => {
+            const id = ('a' + (1 + i)) as ReturnType<Editor['getCurrentPageShapes']>[number]['index']
+            return [id, { id, index: id, x, y }]
+        }))
+        editor.run(() => {
+            editor.createShapes([
+                { id: box, type: 'geo', x: p.x, y: p.y, props: { geo: p.geo, w: p.w, h: p.h,
+                    fill: p.fill, dash: 'solid', size: 's', font: 'sans', color: 'green', richText } },
+                { id: note, type: 'note', x: 82, y: 95, props: { color: 'yellow' } },
+                { type: 'line', x: -134, y: 480, rotation: p.rotation,
+                    props: { color: 'blue', dash: 'solid', spline: p.spline, points } },
+                { id: arrow, type: 'arrow', props: { color: 'red', dash: 'solid', arrowheadEnd: p.head } },
+            ])
+            for (const toId of [box, note]) editor.createBinding({
+                fromId: arrow, toId, type: 'arrow', props: {
+                    terminal: (toId === box) !== p.reverse ? 'start' : 'end',
+                    normalizedAnchor: { x: toId === box ? 0.75 : 0.25, y: 0.5 }, isExact: true, isPrecise: true, snap: 'none',
+                },
+            })
+        })
+    }, plan))
+    // Stars and clouds need not fill their nominal frame. Locate the
+    // requested anchor on the original SDK shape before any tablet edit.
+    const anchor = await page.evaluate(() => {
+        const editor = (window as unknown as { editor: Editor }).editor
+        const { x, y, w, h } = editor.getShapePageBounds('shape:box' as Id)!
+        return { x: x + 0.75 * w, y: y + h / 2 }
+    })
+    const check = async (moved: boolean, shifted = moved) => {
+        const saved = await snapshot()
+        const lines = saved.layers[0]!.lines
+        expect(new Set(lines.map(l => l.key)).size).toBe(lines.length)
+        expect(lines.filter(l => l.color === PenColor.MAGENTA)).toEqual(source)
+        const paths = lines.filter(l => l.color === PenColor.BLUE)
+        expect(paths).toHaveLength(1)
+        // Apply the authored rotation and translations directly, without
+        // using Weft's projection or binding code to predict the export.
+        const point = (x: number, y: number) => expect.objectContaining({
+            x: expect.closeTo(x / RM_SCALE, 1), y: expect.closeTo(y / RM_SCALE, 1),
+        })
+        const c = Math.cos(plan.rotation), s = Math.sin(plan.rotation)
+        const base = -134 + (shifted ? plan.dx : 0)
+        const rotated = (x: number, y: number) => point(base + c * x - s * y, 480 + s * x + c * y)
+        expect(paths[0]!.points[0]).toEqual(rotated(0, 0))
+        expect(paths[0]!.points).toContainEqual(rotated(128, plan.peak))
+        expect(paths[0]!.points.at(-1)).toEqual(rotated(280, -20))
+        const ends = [point(anchor.x, anchor.y), point(132, 195 + (moved ? plan.dy : 0))]
+        const arrow = lines.filter(l => l.color === PenColor.RED)
+        expect(arrow).toHaveLength(2)
+        expect(arrow[0]!.points).toEqual(plan.reverse ? ends.reverse() : ends)
+        expect(arrow[1]!.points).toHaveLength({ arrow: 3, triangle: 4, diamond: 5, dot: 15 }[plan.head])
+        return saved
+    }
+    // Move the line in a separate save before the erase, or in the same
+    // edit as the surviving endpoint while the other end is detached.
+    const move = (note: boolean) => save(() => page.evaluate(({ p, note }) => {
+        const editor = (window as unknown as { editor: Editor }).editor
+        editor.run(() => {
+            if (!note || !p.separate) {
+                const line = editor.getCurrentPageShapes().find(s => s.type === 'line')!
+                editor.updateShape({ id: line.id, type: 'line', x: line.x + p.dx })
+            }
+            if (note) editor.updateShape({ id: 'shape:note' as Id, type: 'note', y: 95 + p.dy })
+        })
+    }, { p: plan, note }))
+    let first = await check(false)
+    if (plan.separate) {
+        await move(false)
+        first = await check(false, true)
+    }
+    const { partial } = plan.wholeGlyph ? await erase(first, 'erase-glyphs', 1) : await erase(first, 'pierce-label')
+    await expect(actions.locator('strong')).toHaveText(plan.label)
+    await inkState(page)
+    await move(true)
+    const shifted = await check(true)
+    const drawing = (s: typeof first) => s.layers[0]!.lines.filter(l => l.color === PenColor.GREEN || l.color === PenColor.BLACK)
+    expect(drawing(partial).length).toBeGreaterThan(0)
+    expect(drawing(partial).length).toBeLessThan(drawing(first).length)
+    expect(drawing(shifted)).toEqual(drawing(partial))
+    if (restore) {
+        await button(page, 'Re-attach').click()
+        await button(page, 'Apply replacement').click()
+    } else await button(page, 'Keep as ink').click()
+    await expect(actions).toHaveCount(0)
+    const resolved = await check(true)
+    if (restore) expect(drawing(resolved).map(l => l.points)).toEqual(drawing(first).map(l => l.points))
+    else expect(resolved).toEqual(shifted)
+    await close()
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, recovery)
+        await openNotebook(peer, 'Mixed')
+        await expect(peer.getByTestId('detached-actions')).toHaveCount(0)
+        await expect(peer.locator('.tl-shape[data-shape-type=geo]:visible')).toHaveCount(restore ? 1 : 0)
+        expect(await snapshot(peer)).toEqual(resolved)
+        await inkState(peer)
+        const { links, spline } = await peer.evaluate(() => {
+            const editor = (window as unknown as { editor: Editor }).editor
+            const line = editor.getCurrentPageShapes().find(s => s.type === 'line')
+            return {
+                links: editor.getBindingsFromShape('shape:edge' as Id, 'arrow').map(b => [b.props.terminal, b.toId]).sort(),
+                spline: line?.props.spline,
+            }
+        })
+        expect(spline).toBe(plan.spline)
+        const expected = [[plan.reverse ? 'start' : 'end', 'shape:note']]
+        if (restore) expected.push([plan.reverse ? 'end' : 'start', 'shape:box'])
+        expect(links).toEqual(expected.sort())
+    } finally { await peer.close() }
 })

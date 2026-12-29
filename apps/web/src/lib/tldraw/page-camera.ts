@@ -32,7 +32,8 @@ export function paperProViewRaster(editor: Editor, pixelRatio: number, width: nu
     }
 }
 
-export function pageWidthCamera(editor: Editor, paper: { x: number; y: number; w: number }, maxZoom = Infinity): Camera {
+export function pageWidthCamera(editor: Editor, paper: { x: number; y: number; w: number }, maxZoom = Infinity,
+    focus?: { x: number; y: number }): Camera {
     const viewport = editor.getViewportScreenBounds()
     const gutter = 16
     const z = Math.min(maxZoom, Math.max(1, viewport.w - gutter * 2) / paper.w)
@@ -44,11 +45,19 @@ export function pageWidthCamera(editor: Editor, paper: { x: number; y: number; w
         const rect = control.getBoundingClientRect()
         if (rect.left < right && rect.right > left) top = Math.max(top, rect.bottom - viewport.y + 8)
     }
-    return {
+    const view = {
         x: viewport.w / 2 / z - (paper.x + paper.w / 2),
         y: top / z - paper.y,
         z,
     }
+    // Keep the usual page width. Pan only if the draft would open
+    // outside the usable canvas or behind the floating tools.
+    if (focus && Number.isFinite(focus.x) && Number.isFinite(focus.y)) {
+        const x = (view.x + focus.x) * z, y = (view.y + focus.y) * z
+        if (x < gutter || x > viewport.w - gutter) view.x = viewport.w / 2 / z - focus.x
+        if (y < top || y > viewport.h - Math.min(128, viewport.h / 3)) view.y = viewport.h / 2 / z - focus.y
+    }
+    return view
 }
 
 export interface PageCamera {

@@ -324,7 +324,23 @@ impl<'a> Context<'a> {
     }
 }
 
-pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<(Records, MoveEvidence)> {
+pub(super) fn join(
+    sources: &[Source],
+    usage: RangeUse,
+) -> Option<(Records, MoveEvidence, Vec<u8>, bool)> {
+    compose(sources, usage, false)
+}
+
+#[cfg(unix)]
+pub(super) fn prior_page(sources: &[Source]) -> Option<Vec<u8>> {
+    Some(compose(sources, RangeUse::Display, true)?.0.bytes)
+}
+
+fn compose(
+    sources: &[Source],
+    mut usage: RangeUse,
+    prior_format: bool,
+) -> Option<(Records, MoveEvidence, Vec<u8>, bool)> {
     let winner = sources
         .iter()
         .map(|s| s.migration)
@@ -343,7 +359,9 @@ pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<(Records, 
     let mut context = Context::default();
     let mut items = items::ItemsById::default();
     let mut text = Vec::new();
-    let mut witnessed_text = false;
+    let mut witnessed_text = true;
+    let mut witnessed_marks = BTreeSet::new();
+    let mut projection = text::Projection::default();
     let mut registries = Vec::new();
     for source in sources {
         let mode = winner.combine(source.migration);
@@ -433,8 +451,9 @@ pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<(Records, 
             }
             require(observed == source.records.evidence.text)?;
         }
+        require(source.omitted.is_empty() || page.text.is_some())?;
         if let Some(mut t) = page.text {
-            witnessed_text = source.initial
+            let complete = source.initial
                 && mode == Include::All
                 && page
                     .order
@@ -442,6 +461,27 @@ pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<(Records, 
                     .filter(|r| matches!(r, Record::Text))
                     .count()
                     == 1;
+            witnessed_text &= complete;
+            if !source.checkpoint || source.chronological {
+                t.witnessed_marks(&table, complete, &mut witnessed_marks);
+            }
+            if !source.omitted.is_empty() {
+                let id = t.reinstate(source.omitted, &slots)?;
+                require(slots.1.get() <= source.records.evidence.clock)?;
+                if !prior_format {
+                    projection.ignored.insert(id);
+                }
+            } else if complete && sources.len() > 1 {
+                if let Some(close) =
+                    source
+                        .records
+                        .evidence
+                        .text
+                        .ignored_close(&t, &table, &page.layers)
+                {
+                    projection.ignored.insert(close);
+                }
+            }
             evidence
                 .text
                 .include(&mut t, &source.records.evidence.text, &table)?;
@@ -452,12 +492,15 @@ pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<(Records, 
     if let Some(info) = &mut result.info {
         info.bind_size()?;
     }
-    let intact = witnessed_text && usage == RangeUse::Display && text.len() == 1;
+    // A retry can supply the same complete root again alongside
+    // different pen edits. Never infer its order from a sparse delta.
+    projection.intact = witnessed_text && text.windows(2).all(|t| t[0] == t[1]);
     result.text = Text::join(
         text,
         &table,
         &mut evidence.text,
-        intact.then_some(&result.layers),
+        (usage == RangeUse::Display).then_some(&result.layers),
+        &mut projection,
     )?;
     result.images = Registry::join(registries, &table)?;
     let hidden;
@@ -469,6 +512,17 @@ pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<(Records, 
             .is_some_and(|i| i.value != Value::Empty)
     });
     result.verify_placements()?;
+    let chronological = !witnessed_marks.is_empty()
+        && evidence.text == text::TextOrder::default()
+        && result.text.as_ref().is_some_and(|t| {
+            t.future_marks().next().is_some()
+                && t.future_marks().all(|id| witnessed_marks.contains(&id))
+        });
     let bytes = context.emit(result, &table, usage)?;
-    Some((Records { bytes, evidence }, hidden))
+    Some((
+        Records { bytes, evidence },
+        hidden,
+        projection.omitted,
+        chronological,
+    ))
 }

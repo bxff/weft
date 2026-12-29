@@ -210,6 +210,7 @@ export interface NotebookPage {
         saved?: Pick<TLInstance, 'stylesForNextShape' | 'opacityForNextShape' | 'isToolLocked'> & { tool: string }
     } | undefined
     camera?: import('./page-camera').PageCamera | undefined
+    initialFocus?: { x: number; y: number } | undefined
     templates?: {
         current: string
         readOnly?: boolean
@@ -228,6 +229,8 @@ export interface NotebookPage {
     asset(name: string, signal?: AbortSignal): Promise<Uint8Array | undefined>
     assetFingerprint?(name: string): string | undefined
     photos?: { missing: boolean }
+    /** Mac handoff can carry existing photos only at their exact original placements. */
+    lockNativePhotos?: boolean
     /** A merge preview must show the complete page before it can be approved. */
     requireFullPreview?: boolean
     status(message: 'saving' | 'saved' | { error: string }): void
@@ -361,22 +364,20 @@ export class StudioController {
         }
         editor.registerExternalAssetHandler('url', null)
         editor.registerExternalAssetHandler('file', null)
+        // A Mac draft can itself be the review surface for a merged
+        // drawing. Check admission before either editor becomes usable.
+        if (notebook.requireFullPreview) {
+            if (this.session.document.rootTextBlock && !this.session.visibleText) throw Error('Incomplete text preview')
+            this.previewPhotos = []
+        }
         if (notebook.preview) {
             editor.registerExternalContentHandler('tldraw', null)
             editor.registerExternalContentHandler('files', null)
             editor.registerExternalContentHandler('text', null)
-            if (notebook.requireFullPreview) {
-                if (this.session.document.rootTextBlock && !this.session.visibleText) throw Error('Incomplete text preview')
-                this.previewPhotos = []
-            }
             this.renderInitial()
             void this.settleDeviceFonts()
             editor.updateInstanceState({ isReadonly: true })
-            if (this.previewPhotos) {
-                const photos = this.previewPhotos
-                this.previewPhotos = undefined
-                await Promise.all(photos.map(load => load()))
-            }
+            if (this.previewPhotos) await this.loadPreviewPhotos()
             return !this.disposed && notebook.current()
         }
         editor.registerExternalContentHandler('tldraw', input => this.paste(input))
@@ -408,6 +409,13 @@ export class StudioController {
             ? await this.stageInitialInk() : undefined
         if (this.disposed || !notebook.current()) return false
         this.renderInitial(prepared)
+        if (this.previewPhotos) {
+            await this.loadPreviewPhotos()
+            if (this.disposed || !notebook.current()) return false
+            // ImageLoads reports failures through a callback. Resolving its
+            // promise alone does not prove every placement is readable.
+            if (this.failedImages.get().size) throw Error('Incomplete photo preview')
+        }
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
         void this.settleDeviceFonts()
@@ -948,6 +956,7 @@ export class StudioController {
     /** Create the ink + overlay shapes for the current session state. Caller
      *  owns the remote() wrapper (so it composes inside onPatch). */
     private renderSceneShapes(unreadable = this.unreadableShapes(), loose?: Set<string>, prepared?: InitialInk): void {
+        if (this.previewPhotos && unreadable.size) throw Error('Incomplete shape preview')
         const _t = performance.now()
         const _lap = (l: string) =>
             console.debug(`weft:render ${l} +${(performance.now() - _t).toFixed(0)}ms`)
@@ -1434,7 +1443,7 @@ export class StudioController {
                 if (item.kind === 'image' && live.type === 'image') {
                     const frame = imageFrame(item)
                     if (!frame) continue
-                    const readOnly = !!frame.mesh || !!this.paintColors?.opaqueImages.has(crdtIdKey(itemId))
+                    const readOnly = !!this.opts.notebook.lockNativePhotos || !!frame.mesh || !!this.paintColors?.opaqueImages.has(crdtIdKey(itemId))
                     const lockChanged = readOnly !== (live.meta.weftReadOnlyNative === true)
                     const geometry = this.nativeImageGeometry(frame, off, live)
                     const asset = live.props.assetId ? this.editor.getAsset(live.props.assetId) : undefined
@@ -1499,7 +1508,7 @@ export class StudioController {
                 record.y += off.dy * RM_SCALE
                 record.meta = { ...record.meta, rmArgb, weftAnchorX: off.dx, weftAnchorY: off.dy }
             }
-            if (record.type === 'image' && this.paintColors?.opaqueImages.has(crdtIdKey(itemId))) {
+            if (record.type === 'image' && (this.opts.notebook.lockNativePhotos || this.paintColors?.opaqueImages.has(crdtIdKey(itemId)))) {
                 record.isLocked = true
                 record.meta = { ...record.meta, weftReadOnlyNative: true }
             }
@@ -1536,6 +1545,7 @@ export class StudioController {
         if (records.length) {
             const shapes = records.map(({ shape }) => shape)
             const room = this.editor.options.maxShapesPerPage - this.editor.getCurrentPageShapeIds().size
+            if (this.previewPhotos && shapes.length > room) throw Error('Incomplete ink preview')
             if (localPhoto) this.editor.markHistoryStoppingPoint('insert photo')
             this.editor.createShapes(shapes)
             if (room > 0 && shapes.length > room) {
@@ -1659,6 +1669,12 @@ export class StudioController {
             },
         ])
         return assetId
+    }
+
+    private async loadPreviewPhotos() {
+        const photos = this.previewPhotos!
+        this.previewPhotos = undefined
+        await Promise.all(photos.map(load => load()))
     }
 
     private previewPhotos: (() => Promise<void> | undefined)[] | undefined
@@ -2851,10 +2867,17 @@ export class StudioController {
     unsupportedPaste() {
         const { notebook } = this.opts
         if (this.disposed || !notebook.current() || this.editor.getIsReadonly()) return
-        notebook.status({ error: 'Couldn’t paste this tldraw selection. Copy supported shapes and uncropped, embedded PNG or JPEG images up to 20 MiB.' })
+        this.pasteFailed('Couldn’t paste this tldraw selection. Copy supported shapes and uncropped, embedded PNG or JPEG images up to 20 MiB.')
     }
 
-    pasteNotice: ((title: string) => void) | undefined
+    pasteNotice: ((title: string, severity?: 'error') => void) | undefined
+
+    // Saving the previous edit can finish after this paste has failed.
+    // The journal status must not dismiss the independent command error.
+    private pasteFailed(message: string) {
+        if (this.pasteNotice) this.pasteNotice(message, 'error')
+        else this.opts.notebook.status({ error: message })
+    }
 
     readonly pageChoice = atom<PageChoice | null>('Paste page', null)
     private readingPage?: AbortController
@@ -2888,7 +2911,7 @@ export class StudioController {
         const ready = () => {
             if (!current()) return false
             if (this.activeLayer === layer && (layer ? hasLayer(this.session.document, layer) : defaultKey() === destination)) return true
-            notebook.status({ error: 'The destination layer changed. Select a layer and paste again.' })
+            this.pasteFailed('The destination layer changed. Select a layer and paste again.')
             return false
         }
         const point = input.point ?? (input.type === 'tldraw' ? undefined : editor.getViewportPageBounds().center)
@@ -2943,7 +2966,7 @@ export class StudioController {
                 }
                 if (!ready()) return
                 if (editor.getCurrentPageShapeIds().size + content.shapes.length > editor.options.maxShapesPerPage) {
-                    notebook.status({ error: 'This page has too many shapes. Try pasting on a new page.' })
+                    this.pasteFailed('This page has too many shapes. Try pasting on a new page.')
                     return
                 }
                 if (lines && !this.listLayers().some(l => l.active && l.visible))
@@ -2996,14 +3019,14 @@ export class StudioController {
             if (pasteMark) editor.bailToMark(pasteMark)
             // The SDK creates assets outside history. Rollback only undoes the shapes.
             if (images.length) editor.deleteAssets(images.map(image => image.asset.id))
-            if (error instanceof CanvasPasteError) notebook.status({ error: error.message })
-            else if (signal) notebook.status({ error: 'Couldn’t paste this page. Check the file and try again, or use Import in the library.' })
+            if (error instanceof CanvasPasteError) this.pasteFailed(error.message)
+            else if (signal) this.pasteFailed('Couldn’t paste this page. Check the file and try again, or use Import in the library.')
             else if (input.type === 'tldraw') this.unsupportedPaste()
-            else notebook.status({ error: input.type === 'files'
+            else this.pasteFailed(input.type === 'files'
                 ? 'Couldn’t paste these files. Use PNG or JPEG up to 20 MiB, a static SVG, or a small text file.'
                 : input.type === 'excalidraw'
                 ? 'Couldn’t paste this Excalidraw selection. Try copying simpler shapes or copy as PNG.'
-                : 'Couldn’t paste this content. Try pasting as plain text.' })
+                : 'Couldn’t paste this content. Try pasting as plain text.')
         }
     }
 

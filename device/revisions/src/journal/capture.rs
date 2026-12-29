@@ -247,6 +247,9 @@ impl Journal {
         let mut batch = Batch::default();
         let mut seen = BTreeSet::new();
         let mut actual = BTreeMap::new();
+        let was_correcting = copy.is_some_and(|c| recovery::correcting(writer, &c.view));
+        let mut correcting = false;
+        let mut verified_pins = 0;
         let mut bad_source = false;
         let retired = self.stale_keys(writer);
         let mut held = copy.map(|c| c.stale.clone()).unwrap_or_default();
@@ -265,7 +268,7 @@ impl Journal {
                 bad_source |= !self.verify_entry(&base, &key, &after)?;
                 continue;
             }
-            let before = if base.is_empty() {
+            let mut before = if base.is_empty() {
                 None
             } else {
                 self.read(&base, &key)?
@@ -309,6 +312,43 @@ impl Journal {
             // both sides of the observation, never the physical receipt.
             let physical = after;
             let receipt = copy.and_then(|c| c.view.files.get(&key));
+            if let (Some(copy), Some(projected)) = (copy, before.as_deref()) {
+                let pin = match receipt {
+                    None => Some(&copy.view.basis.tag),
+                    Some(Value::At(id)) => Some(id),
+                    Some(Value::Pinned(s)) => Some(&s.tag),
+                    _ => None,
+                };
+                if let Some(old) = pin.filter(|_| native_ink(&key)).and_then(|pin| {
+                    self.prior_ink(pin, &key, projected, &physical, Some(projected))
+                }) {
+                    if old == physical {
+                        // Record a physical parent for guarded installation,
+                        // without publishing a copy of the omitted command.
+                        actual.insert(key, physical);
+                        if matches!(receipt, Some(Value::Pinned(s)) if s.tag != copy.view.basis.tag)
+                        {
+                            verified_pins += 1;
+                        } else {
+                            correcting = true;
+                        }
+                        continue;
+                    }
+                    // The pen extends the spelling that was really installed.
+                    before = Some(old);
+                } else if was_correcting {
+                    // The native editor can finish the correction itself.
+                    // Do not sign a deletion for its omitted formatting row.
+                    if let Some(page) = self.prior_entry(&copy.view, &key)? {
+                        let delivered = page.delivery_bytes();
+                        if crate::ink::native_changes(Some(&delivered), &physical)
+                            .is_some_and(|edit| edit.is_empty())
+                        {
+                            before = Some(delivered.into_owned());
+                        }
+                    }
+                }
+            }
             let (before, after) = if let Some(Value::Legacy(_, ids)) = receipt {
                 let mut encoded = Vec::new();
                 self.visit_chunks(&format!("revivals/{key}"), ids, |part| {
@@ -459,8 +499,21 @@ impl Journal {
                 });
             }
         } else if self.state.copies.contains_key(writer) {
+            let view = &self.state.copies[writer].view;
+            // Verify the previous selection and lifetime before replacing
+            // any old pin with its exact installed spelling. Never infer
+            // this authority from a matching file at the newer selection.
+            let prior_held = !authored
+                && verified_pins > 0
+                && verified_pins == actual.len()
+                && view.basis.tag == id
+                && self.held_pages(writer, view);
             let mut changed = BTreeMap::new();
             for (key, bytes) in &actual {
+                if prior_held {
+                    changed.insert(key.clone(), Value::Exact(self.physical_chunks(key, bytes)?));
+                    continue;
+                }
                 if let Some(Value::Legacy(_, ids)) = self.state.copies[writer].view.files.get(key) {
                     changed.insert(
                         key.clone(),
@@ -477,10 +530,25 @@ impl Journal {
                 }
                 changed.insert(key.clone(), value);
             }
+            if was_correcting && !correcting && !authored {
+                let view = &self.state.copies[writer].view;
+                for key in view.files.keys() {
+                    if !changed.contains_key(key) && self.prior_entry(view, key)?.is_some() {
+                        correcting = true;
+                        break;
+                    }
+                }
+            }
             let local = self.state.copies.get_mut(writer).unwrap();
             local.view.files.extend(changed);
             local.stale = held;
-            local.view.id = observation(writer, &id);
+            local.view.id = if prior_held {
+                recovery::prior_held(writer, &local.view)
+            } else if correcting && !authored && local.view.basis.tag == id {
+                recovery::prior_observation(writer, &id)
+            } else {
+                observation(writer, &id)
+            };
             if authored {
                 local.latest = Some(id);
             }
