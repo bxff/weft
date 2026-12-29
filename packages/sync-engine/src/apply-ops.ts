@@ -239,6 +239,10 @@ export function applyOps(
     opts: ApplyOptions,
 ): ApplyResult {
     doc.assertWritable()
+    for (const op of ops) {
+        if (op.type === 'upsert-shape' && op.parts.length > 1 &&
+            new Set(op.parts.map(p => p.partKey)).size !== op.parts.length) throw Error('Duplicate projected part key')
+    }
     const usesDefault = ops.some(op => (op.type === 'upsert-shape' || op.type === 'paste-ink' ||
         op.type === 'insert-image') && !op.layer && !('onNewLayer' in op && op.onNewLayer))
     const parent = usesDefault ? doc.defaultLayerId() : null
@@ -353,6 +357,41 @@ class EditItems {
             }
         }
     }
+}
+
+// A replacement can only retain a prefix. If two writers retire
+// different parts of the same source, both projections could lose ink
+// when those erases meet. An insertion that keeps *every* previous
+// mark adds no erases. Check the actual saved bytes, not just hashes.
+function insertionOnly(
+    doc: RmDocument, layer: CrdtId, existing: OverlayShape, resolver: RefResolver, items: EditItems,
+    incoming: ReadonlyMap<string, ProjectedPart>, pen?: Pen,
+) {
+    const order: CrdtId[] = []
+    for (const part of existing.rendered) {
+        const next = incoming.get(part.partKey)!
+        for (const [i, ref] of part.items.entries()) {
+            const id = resolver.toId(ref)
+            if (!id) return false
+            const records = items.get(id)
+            const block = records[0]
+            if (records.length !== 1 || block?.type !== 'sceneLineItem' || !block.line ||
+                !knownLineEncoding(block) || !matchesProjectedStroke(block.line, next.strokes[i]!, pen, block.extraValueData)) return false
+            order.push(id)
+        }
+    }
+    // PaintEdit inserts before fixed neighbors. Check that they denote
+    // the same slot in the file and the scene, with no loose pen inside.
+    const live = doc.tree().get(layer)?.children.entries()
+    if (!live?.length) return false
+    let index = 0, matched = 0
+    for (const block of doc.blocks) {
+        if (!('itemId' in block) || block.deletedLength || !crdtIdEquals(block.parentId, layer)) continue
+        if (index >= live.length || !crdtIdEquals(live[index++]![0], block.itemId)) return false
+        if (matched < order.length && crdtIdEquals(block.itemId, order[matched]!)) matched++
+        else if (matched && matched < order.length) return false
+    }
+    return index === live.length && matched === order.length
 }
 
 // Give each placement its own gap next to its tombstone.
@@ -642,18 +681,24 @@ function applyLocalOps(
                         }
                         if (allLive && sameLayer) reused.set(part.partKey, part)
                     }
-                    // PAINT ORDER (device = doc block order): fresh strokes
-                    // append at the frontier, so a re-minted part would paint
-                    // ABOVE any reused part that follows it in op.parts order
-                    // (fill over contour, contour over label). Reuse therefore
-                    // only a PREFIX of the paint-ordered parts: from the first
-                    // changed part onward, everything re-mints, restoring the
-                    // relative order. Typing (append at the end) keeps the
-                    // full win; style edits on early parts fall back safely.
-                    let prefixIntact = true
-                    for (const part of op.parts) {
-                        if (!reused.has(part.partKey)) prefixIntact = false
-                        else if (!prefixIntact) reused.delete(part.partKey)
+                    // A later removal must preserve a prefix of the OLD
+                    // order too. Skipping a deleted part here could let two
+                    // concurrent writers retire each other's retained ink.
+                    let prefix = 0
+                    while (prefix < op.parts.length && op.parts[prefix]!.partKey === existing.rendered[prefix]?.partKey &&
+                        reused.has(op.parts[prefix]!.partKey)) prefix++
+                    // Keep mixed batches on the original allocation path.
+                    // A retry can refer to provisional IDs from an earlier
+                    // paste or move, even when it also erases a held mark.
+                    const inserted = ops.length === 1 && !op.paint && !op.onNewLayer && targetParent &&
+                        prefix < reused.size && reused.size === existing.rendered.length && op.parts.length > reused.size &&
+                        existing.kind === op.shape.kind && existing.kind !== 'group' &&
+                        existing.parentId === op.shape.parentId &&
+                        (op.shape.browserIndex === undefined || op.shape.browserIndex === existing.browserIndex) &&
+                        op.parts.filter(p => reused.has(p.partKey)).every((p, j) => p.partKey === existing.rendered[j]!.partKey) &&
+                        insertionOnly(doc, targetParent, existing, resolver, items, incoming, opts.pen)
+                    if (!inserted) {
+                        for (let j = prefix; j < op.parts.length; j++) reused.delete(op.parts[j]!.partKey)
                     }
                 }
                 // Batch-mint the strokes of CHANGED/NEW parts in one append (one

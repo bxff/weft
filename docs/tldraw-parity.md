@@ -83,6 +83,8 @@ The fuzzer exercises a single unbound, unlabelled shape per case. It has no brow
 
 An earlier development sweep ran 2,400 eight-action and 7,600 twelve-action seeds. Seed 147 exposed the coincident-handle mutation and reduced to one edit. The checked-in replay covers it. After the fix, 9,999 sequences finished. Seed 4740 with 12 actions reached the 131,072-block history limit on Undo after rotating a dense pattern. The last saved page stayed intact. The tool reports capacity refusals once with their full input, counts them as failures and skips reduction.
 
+With the compact paths and guarded insertions, seed 4740 still stops on the same rotation, this time on Redo. The edit changes all 5,211 live marks. The page already has 130,107 blocks. Including nested records, this would need 135,324. In an isolated relay experiment, combining 512 retired lines into a single range reduced the draft but replay expanded the range back into 512 records. The writer keeps the history guard. Seeds 11,024–11,279 completed all 256 twelve-action runs with 2,176 history checks, 647 reopens and 368 refreshes.
+
 ### Clipped patterns in small arrowheads
 
 The edited arrow in row 143 of the pairwise test lost every pattern stroke. Its closed heads straddle separate dashes of the 8-unit tile. Each dash touched a head without leaving room for a full pen. When a small head has paper and the normal pass yields nothing, [the fill converter](../apps/web/src/lib/tldraw/shape-fill.ts) tries a finer nib inside the clipped capsule. It skips passes that cannot reach beyond the outline. The test no longer allows the missing pattern. Older accepted projections, including labeled shafts, still verify against their original hashes.
@@ -232,7 +234,7 @@ Ordinary text, sticky notes, geometric shapes and arrows keep their rich text in
 | Headings 1–6, code and mixed marks | Preserve the SDK's heading scale and bold face when measuring and displaying. Code selects the matching Mono variant. Links, underlines, strikethroughs and highlights contribute visible ink. | Browser extensions can accept styles without exposing a toolbar button. Ink has no link target. A rectangular highlighter pass approximates the rounded inline background. |
 | Alignment and direction | Use a fixed text width or the SDK's fitted label within the padded box. Center rounded arrow widths on the label handle. Spaces, hard breaks and multiple empty paragraphs also cut the shaft where the SDK leaves a label gap. Apply note font adjustment and growth, shape scale, rotation and ancestor transforms. Keep explicit LTR and RTL changes distinct from automatic direction. | Native strokes cannot reflow. For missing outlines Weft samples a locally shaped fallback run into editable pen paths. Font availability, colored emoji, ligatures and contextual shaping can change the result. |
 | Bulleted and numbered lists | Place numbers outside the first line, including for empty items. Use the browser's tabular numeral variant when available. Project nested discs, rings and squares directly. | Bullet spacing and silhouettes approximate browser primitives. Small squares have rounded pen corners. The tested `type="i"` ordered list computed to decimal in the editor. |
-| Task items | Read the SDK's mask geometry at the measured box, including its six alternating Draw outlines. Keep ticks separate, even on otherwise blank lines. | Checking an item can reissue later ticks. In the six-item Draw test the first toggle preserved 364 of 367 existing native IDs, including every letter and box. The three later ticks received new IDs. Ending a text edit with an empty task removes that shape in the SDK. A separate native erase of its sole letter left the original box and tick as loose ink, with no task control to reattach. |
+| Task items | Read the SDK's mask geometry at the measured box, including its six alternating Draw outlines. Keep ticks separate, even on otherwise blank lines. | The first check in the six-item Draw test now preserves all 142 existing marks on the page. Unchecking can reissue the three later ticks. Letters and boxes keep their identities. Ending a text edit with an empty task removes that shape in the SDK. A separate native erase of its sole letter left the original box and tick as loose ink, with no task control to reattach. |
 | Geometry label overflow | Cut the ink to the rectangular HTML container, including inside a rotated group. Clip a highlight's rectangle before converting it to a stroke. | The stock format has no general clip path. Round caps can extend by a nib radius. A geo's outline can differ from its rectangular clipping box. |
 | Plain CLI edits | Accept normalized TipTap defaults. Refuse edits that would discard direction, list structure, task state, inline formatting or clipped letters. Use the browser for tabs, carriage returns, invisible controls and fallback fonts. | Plain CLI layout uses font advances. A prior label revision can be read-only in the CLI. Empty shapes keep their previous revision. Opening a notebook does not rewrite it. |
 
@@ -428,6 +430,32 @@ The editor starts saving completed work before a new pointer gesture. If a write
 bun --no-env-file test apps/web/src/lib/tldraw/{projection-edges,native-fill}.test.ts
 bun run --cwd apps/web build
 node node_modules/@playwright/test/cli.js test e2e/gesture-ink.spec.ts --browser=all --workers=1
+```
+
+### Adding ink between existing parts
+
+An isolated insertion can add a background below a dotted border, or check a task before later ticks. Weft keeps the old IDs only when every old part still matches in order, layer, encoding, sample values and color. File order must agree with the native scene and no loose mark can split the shape. The [placement tests](../packages/sync-engine/test/paint-order.test.ts) try all 63 nonempty subsets of six insertion positions, including a two-stroke part. Mixed batches keep the previous allocation policy so retrying a paste cannot redirect a move to the wrong mark.
+
+A replacement or a removal keeps only the common prefix of the old and new projections. Two offline writers can otherwise each erase a mark required by the other's edit. One rejected optimization reduced a letter replacement from 23 records to one, but two simultaneous edits then lost a letter and detached the label. The [signed replay](../device/revisions/scene.test.ts) checks both delivery orders and a checkpoint reload for a competing insertion, replacement and deletion. It requires a complete editable winner. It does not combine the authors' text.
+
+The [browser control](../e2e/shape-typography.spec.ts) uses a dotted rectangle and two lines of Mono text. Counts include retired line records. The initial fill adds one record. Undo now retires the fill and replaces the 201 later marks. The cost of a complete add and remove cycle is unchanged.
+
+| Download | Prior records | New records |
+| --- | ---: | ---: |
+| Original border and label | 201 | 201 |
+| Add solid fill | 403 | 202 |
+| Undo | 403 | 403 |
+| Redo | 605 | 404 |
+| Remove the fill in another profile | 605 | 605 |
+| Add pattern | 2,207 | 2,006 |
+| Change the first letter after sync | 2,230 | 2,029 |
+
+The checklist and rectangle passed in Chromium, Firefox and WebKit. The offline 3.29.1-1831 stock reader and writer retained 21,036 ordered native lines and color tags across the 48 downloads, including repeated stages. On the integrated Chromium build, 16 matched before-and-after downloads preserved all 7,012 live lines and 78,115 samples in order, comparing native paint without ID or timestamp differences. This comparison does not measure the physical display.
+
+```sh
+bun --no-env-file test packages/sync-engine/test/paint-order.test.ts device/revisions/scene.test.ts
+bun run --cwd apps/web build
+node node_modules/@playwright/test/cli.js test e2e/shape-typography.spec.ts -g 'a new fill|list markers include' --browser=all --workers=1
 ```
 
 ### Page limits and recovery
