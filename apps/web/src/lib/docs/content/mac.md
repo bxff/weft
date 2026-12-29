@@ -19,7 +19,7 @@ The editor runs on your Mac. It never uploads your notebooks, PDFs or drafts to 
 curl -fsSL https://weft.page/mac.sh | sh
 ```
 
-Your browser opens the library at `127.0.0.1`, a local address on your Mac. Leave Terminal open while you work. To stop Weft, wait for your draft to save and press **Control+C** in Terminal. Next time, open a new Terminal tab and type `try-weft`.
+Your browser opens the library at `127.0.0.1`, a local address on your Mac. Leave Terminal open while you work. To stop Weft, wait for your draft to save and press **Control+C** in Terminal. Next time, open a new Terminal tab and type `try-weft`. It opens the installed version without checking the network.
 
 The command downloads Weft and a private copy of Node.js for Apple silicon or Intel. It checks both downloads and starts two temporary local servers, one for your library and one for the editor. Only this Mac can reach them. It installs `~/.local/bin/try-weft` for your user account. If that directory isn’t on your path, it adds a shortcut to your Zsh or Bash profile. It doesn’t create a Mac app or run in the background.
 
@@ -89,6 +89,8 @@ If the library is empty, open the notebook in the reMarkable desktop app and wai
 
 If you closed Terminal or restarted your Mac, run `try-weft`. Each launch creates a new private link. Use the new tab even if the address bar looks the same.
 
-To update `try-weft`, run the install command again. If Terminal reports an existing command or can’t add the shortcut, the install command still opens Weft in your browser.
+To update while online, run `try-weft --update`. If your current shortcut doesn’t recognize `--update`, run the install command above once. Both commands verify the download, refresh the Weft shortcut and open the new version. Your saved drafts stay on this Mac. An existing session keeps running its original version until you close it.
+
+If the update fails to download or verify, run `try-weft` to open the previous version. If another command takes precedence, use `~/.local/bin/try-weft` when the installer prints that path. Weft leaves unrelated commands in place.
 
 To uninstall `try-weft`, stop Weft and move `~/Library/Application Support/page.weft.mac` and `~/Library/Caches/page.weft.mac` to the Trash. Remove `~/.local/bin/try-weft` only if Weft installed it. If the installer added a shortcut, remove the line containing `alias try-weft=` from the profile it named. Your drafts stay in `~/Library/Application Support/Weft/Mac/`. Developers can also [build from source or run in read-only mode](/docs/tools#build-try-weft).
