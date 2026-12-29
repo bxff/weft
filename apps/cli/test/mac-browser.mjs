@@ -458,6 +458,22 @@ async function recoverPhotoDraft(page, _url, restart) {
     await expect(page.getByText('Updating in reMarkable', { exact: true })).toBeVisible()
     await expect(button(page, 'Send page')).toHaveCount(0)
     await expect(page.getByText('Two copies')).toHaveCount(0)
+
+    // Let the first index check hit a real desktop lock. The draft must
+    // stay visible and the next check must pick up the unlocked page.
+    await expect(button(page, 'Refresh page')).toBeEnabled()
+    await checkPatternFills(page)
+    const lock = join(library, photo + '.lock')
+    const busy = page.waitForResponse(response => response.url().endsWith('/api/page') && response.status() === 409)
+    await writeFile(lock, '', { flag: 'wx' })
+    try {
+        const response = await busy
+        assert.match((await response.json()).error, /busy/)
+        await expect(page.getByText('Updating in reMarkable', { exact: true })).toBeVisible()
+        await expect(label(page)).toHaveText('Hello')
+        await expect(editor(page).getByTestId('tools.draw')).toHaveCount(0)
+        await expect(button(page, 'Send page')).toHaveCount(0)
+    } finally { await unlink(lock) }
     await index(library, files)
     await expect(page.getByText('Seen by reMarkable', { exact: true })).toBeVisible()
     await expect(label(page)).toHaveText('Hello')
@@ -1114,7 +1130,7 @@ try {
     assert.deepEqual(await snapshot(home), saved, 'Read-only navigation must not change drafts or desktop files')
     await browser.close()
     browser = await launch()
-    await visit(browser, false, recoverPhotoDraft)
+    await visit(browser, false, recoverPhotoDraft, [[409, '/api/page']])
     // The two scenarios share a read-only source but start with different
     // edits. Leave the entire recovery folder intact outside the next run.
     await rename(recoveredPage, join(home, 'recovered'))
