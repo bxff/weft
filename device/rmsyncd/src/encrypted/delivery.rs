@@ -1245,11 +1245,17 @@ impl Notebook {
                 }
                 continue;
             }
-            let mut previous = log.read(&delivery.parent, key)?;
-            let mut prior = previous.as_deref().map(sha256_hex);
-            if !matches!(key, "metadata" | "content") {
-                previous = None;
-            }
+            let mut previous = None;
+            let mut prior = if key.ends_with("/ink") {
+                log.prior_ink_digest(&delivery.parent, key)?
+            } else {
+                let before = log.read(&delivery.parent, key)?;
+                let digest = before.as_deref().map(sha256_hex);
+                if matches!(key, "metadata" | "content") {
+                    previous = before;
+                }
+                digest
+            };
             let Some(bytes) = log.read(&delivery.source, key)? else {
                 if prior.is_none() {
                     continue;

@@ -150,6 +150,7 @@ pub struct Journal {
     keys: BTreeSet<String>,
     removed: BTreeSet<String>,
     checked_pages: std::cell::RefCell<BTreeMap<String, bool>>,
+    checked_ink: std::cell::RefCell<std::collections::VecDeque<delivery::CheckedInk>>,
     uncertain: bool,
     disagreement: bool,
     // Until re-open, old physical observations without their authenticated
@@ -267,6 +268,7 @@ impl Journal {
             keys,
             removed,
             checked_pages: Default::default(),
+            checked_ink: Default::default(),
             uncertain: false,
             disagreement,
             unverified_v2: BTreeMap::new(),
@@ -362,6 +364,7 @@ impl Journal {
             self.log = log;
             self.pending_keys.take();
             self.checked_pages.get_mut().clear();
+            self.checked_ink.get_mut().clear();
         }
         if self.disagreement == conflict {
             return Ok(());
@@ -411,6 +414,7 @@ impl Journal {
             self.proposed = Some(vault.clone());
             vault.keys.truncate(verified_key as usize + 1);
             self.log = Log::new(vault);
+            self.checked_ink.get_mut().clear();
         }
         self.state.key = verified_key;
         self.state.fresh_import = true;
