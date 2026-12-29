@@ -1,4 +1,5 @@
 import { inventory } from '../../apps/cloud/src/pack-store'
+import { SyncPass, syncPass } from './transfer'
 import { testDatabase } from '../../apps/cloud/test/postgres'
 import { beforeAll, expect, spyOn, test } from 'bun:test'
 import { fileURLToPath } from 'node:url'
@@ -1618,6 +1619,127 @@ test('a warm notebook needs one read, authenticates inline saves and falls back 
     } finally {
         a.close()
         b.close()
+        await relay.stop()
+    }
+})
+
+test('sync progress belongs to a single pass and cannot extend cancellation or the hard limit', async () => {
+    const parent = new AbortController()
+    const moving = new SyncPass(parent.signal, 1000, 150)
+    const unrelated = new SyncPass(parent.signal, 45)
+    const cancelled = new SyncPass(parent.signal, 1000)
+    try {
+        expect(syncPass(parent.signal)).toBeUndefined()
+        expect(syncPass(moving.signal)).toBe(moving)
+        const reading = moving.read(async progress => {
+            expect(moving.receiving).toBe(false)
+            progress()
+            expect(moving.receiving).toBe(true)
+            for (let i = 0; i < 40 && !moving.signal.aborted; i++) {
+                await Bun.sleep(15)
+                progress()
+            }
+            return 'late'
+        })
+        await expect(reading).rejects.toMatchObject({ name: 'TimeoutError' })
+        expect(unrelated.expired).toBe(true)
+        expect(moving.expired).toBe(true)
+        expect(moving.receiving).toBe(false)
+        const pending = cancelled.read(async progress => {
+            progress()
+            parent.abort()
+            return 'cancelled'
+        })
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+        expect(cancelled.expired).toBe(false)
+    } finally {
+        moving.close()
+        cancelled.close()
+        unrelated.close()
+    }
+    expect(syncPass(moving.signal)).toBeUndefined()
+})
+
+test('closing a failed pass also stops its pending readers without cancelling the parent', async () => {
+    const parent = new AbortController()
+    const pass = new SyncPass(parent.signal, 1000)
+    const pending = pass.read(async progress => {
+        progress()
+        await new Promise<void>(resolve => pass.signal.addEventListener('abort', () => resolve(), { once: true }))
+        return 'late'
+    })
+    expect(pass.receiving).toBe(true)
+    pass.close()
+    expect(pass.signal.aborted).toBe(true)
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(pass.expired).toBe(false)
+    expect(parent.signal.aborted).toBe(false)
+    expect(syncPass(pass.signal)).toBeUndefined()
+})
+
+test('a timed-out range resumes one signed save at a time and reopens with the complete history', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const key = newNotebookKey('http://127.0.0.1:' + relay.port)
+    const token = (await relay.store.mintApiKey('u', 'paper')).key
+    const storage = new MemoryStorage()
+    const writer = await Notebook.open(key, async () => token, new MemoryStorage())
+    const reader = await Notebook.open(key, async () => token, storage, undefined, 'local')
+    const id = crypto.randomUUID(), stream = key.library
+    const sizes: number[] = []
+    let closed = false
+    try {
+        let revision = await writer.stage(stream, 'new', blankNotebook(crypto.randomUUID(), 'Book', '', id))
+        await writer.publish(revision)
+        for (let i = 1; i <= 6; i++) revision = await writer.saveText(revision, id, 'edit ' + i)
+        await writer.syncEditor()
+        const original = fetch
+        const intercept = async (input: RequestInfo | URL, init?: RequestInit) => {
+            if (!String(input).endsWith('/' + stream + '/read')) return original(input, init)
+            const { want } = JSON.parse(String(init?.body))
+            let size = 0
+            for (const { ranges } of want) for (const [a, b] of ranges) size += b - a + 1
+            sizes.push(size)
+            const response = await original(input, init)
+            if (sizes.length !== 1) return response
+            const body = new Uint8Array(await response.arrayBuffer())
+            return new Response(new ReadableStream({
+                start(controller) {
+                    controller.enqueue(body.slice(0, 12))
+                    const stop = init!.signal!
+                    const fail = () => controller.error(stop.reason)
+                    if (stop.aborted) fail()
+                    else stop.addEventListener('abort', fail, { once: true })
+                },
+            }))
+        }
+        const spy = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(intercept, { preconnect: original.preconnect }))
+        try {
+            const first = new SyncPass(new AbortController().signal, 500)
+            try {
+                await expect(reader.pull(true, first.signal)).rejects.toMatchObject({ name: 'TimeoutError' })
+                expect(first.expired).toBe(true)
+            } finally { first.close() }
+            expect(sizes).toEqual([7])
+            const retry = new SyncPass(new AbortController().signal, 5000)
+            try { await reader.pull(true, retry.signal) } finally { retry.close() }
+            expect(sizes).toEqual([7, 1, 2, 4])
+        } finally { spy.mockRestore() }
+        const tip = writer.head(stream)!
+        expect(reader.head(stream)).toBe(tip)
+        expect(reader.main.log.versions()).toEqual(writer.main.log.versions())
+        expect(await reader.text(tip, id)).toBe('edit 6')
+        reader.close()
+        closed = true
+        const reopened = await Notebook.open(key, async () => token, storage, undefined, 'local')
+        try {
+            expect(reopened.head(stream)).toBe(tip)
+            expect(reopened.main.log.versions()).toEqual(writer.main.log.versions())
+            expect(await reopened.text(tip, id)).toBe('edit 6')
+        } finally { reopened.close() }
+    } finally {
+        writer.close()
+        if (!closed) reader.close()
         await relay.stop()
     }
 })
