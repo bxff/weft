@@ -9,7 +9,7 @@ import init, { desktop_edit, desktop_merge, merge_scene } from '../../../device/
 import { RmDocument, Pen, PenColor, END_MARKER } from '../../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../../packages/rm-ink/src/points'
 import { applyOps } from '../../../packages/sync-engine/src/apply-ops'
-import { detachedDraft, openSheet, resolveDraft, saveSheet, sendSheet, type Sheet } from '../src/mac-drafts'
+import { detachedDraft, openSheet, resolveDraft, saveSheet, sendFromMac, sendSheet, type Sheet } from '../src/mac-drafts'
 import { readPaper, type MacPaper } from '../src/mac-library'
 import { index } from './mac-index'
 import { otherPng, png, redrawnLabel, scene, stroke } from './mac-scene'
@@ -1595,4 +1595,100 @@ test('a stale desktop index keeps the draft editable and never supplies merge in
     expect(lines(await readFile(ink))).toEqual(new Map([...lines(later), ...lines(incoming)]))
     await sync()
     expect((await openSheet(sheet)).state).toBe('received')
+}))
+
+test('guided send removes the previous label and strokes, keeps the photo and waits for a real index', () =>
+    desktop(async ({ sheet, ink }) => {
+        const { next, overlay, local, sync, asset } = await photos(sheet, ink, scene(12, 37))
+        await sendSheet(sheet, (await save(sheet, next, overlay)).version, exchange)
+        await sync()
+        expect((await openSheet(sheet)).state).toBe('received')
+
+        const shapes = JSON.parse(Buffer.from(overlay, 'base64').toString())
+        applyOps(local, shapes, [{ type: 'remove-shape', shapeId: 'shape:label', version: { ts: 2, actor: 'a' } }],
+            { authorUuid: randomUUID() })
+        for (const b of local.blocks.filter(b => b.type === 'sceneLineItem').slice(12, 48))
+            if (b.type === 'sceneLineItem') expect(local.tombstone(b.itemId)).toBeTrue()
+        const edited = Buffer.from(local.serialize())
+        const removed = Buffer.from(JSON.stringify(shapes)).toString('base64')
+        const { version } = await save(sheet, edited, removed)
+        const { base } = await openSheet(sheet)
+        const steps: string[] = []
+        const app = {
+            async quit() { steps.push('quit'); return true },
+            async open() { steps.push('open') },
+        }
+        const install: typeof exchange = async (...args) => { steps.push('swap'); await exchange(...args) }
+        await expect(sendFromMac(sheet, version, 'wrong', app, install)).rejects.toThrow()
+        expect(steps).toEqual([])
+        expect(await sendFromMac(sheet, version, base, app, install)).toEqual({ opened: true })
+        expect(steps).toEqual(['quit', 'swap', 'open'])
+        expect(await readFile(ink)).toEqual(edited)
+        const { archive } = JSON.parse(await readFile(join(store(sheet), 'handoff.json'), 'utf8'))
+        expect(await readFile(join(store(sheet), archive, 'exchange.rm'))).toEqual(next)
+        expect((await openSheet(sheet)).state).toBe('waiting')
+        await sync()
+        expect(await openSheet(sheet)).toMatchObject({ state: 'received', ink: edited.toString('base64'), overlay: removed })
+        expect(await readFile(asset)).toEqual(png)
+        await expect(sendFromMac(sheet, version, base, app, install)).rejects.toThrow()
+        expect(steps).toHaveLength(3)
+    }))
+
+test('guided send survives a cancelled quit, a late save and a failed launch', async () => {
+    for (const scenario of ['cancel', 'edit', 'launch', 'race', 'manual']) await desktop(async ({ sheet, ink, sync }) => {
+        const draft = draw(original), other = draw(draft)
+        const { version } = await save(sheet, draft)
+        const { base } = await openSheet(sheet)
+        const steps: string[] = []
+        const app = {
+            async quit() {
+                steps.push('quit')
+                if (scenario === 'cancel') throw Error('cancelled')
+                if (scenario === 'edit') await save(sheet, other)
+                return scenario !== 'launch'
+            },
+            async open() {
+                steps.push('open')
+                if (scenario === 'launch') throw Error('unavailable')
+            },
+        }
+        const install: typeof exchange = async (...args) => {
+            steps.push('swap')
+            if (scenario === 'race') await writeFile(ink, other)
+            await exchange(...args)
+        }
+        const attempt = sendFromMac(sheet, version, base, scenario === 'manual' ? undefined : app, install)
+        if (scenario === 'cancel' || scenario === 'edit') {
+            await expect(attempt).rejects.toThrow()
+            expect(steps).toEqual(scenario === 'cancel' ? ['quit'] : ['quit', 'open'])
+            expect(await readFile(ink)).toEqual(original)
+            expect((await openSheet(sheet)).ink).toBe((scenario === 'edit' ? other : draft).toString('base64'))
+        } else if (scenario === 'race') {
+            await expect(attempt).rejects.toThrow('Keep reMarkable closed')
+            expect(steps).toEqual(['quit', 'swap'])
+            expect((await openSheet(sheet)).state).toBe('review')
+        } else {
+            expect(await attempt).toEqual({ opened: false })
+            expect(steps).toEqual(scenario === 'manual' ? ['swap'] : ['quit', 'swap', 'open'])
+            expect((await openSheet(sheet)).state).toBe('waiting')
+            await sync()
+            expect((await openSheet(sheet)).ink).toBe(draft.toString('base64'))
+        }
+    })
+})
+
+test('two tabs cannot restart the desktop during the same send', () => desktop(async ({ sheet }) => {
+    const { version } = await save(sheet)
+    const { base } = await openSheet(sheet)
+    let attempts = 0
+    const app = {
+        async quit() {
+            attempts++
+            if (attempts === 1) await expect(sendFromMac(sheet, version, base, app, exchange)).rejects.toThrow('already sending')
+            return true
+        },
+        async open() {},
+    }
+    await sendFromMac(sheet, version, base, app, exchange)
+    expect(attempts).toBe(1)
 }))

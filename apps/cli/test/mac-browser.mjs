@@ -299,7 +299,13 @@ async function edit(page) {
     await expect(button(page, 'Send page')).toBeEnabled()
     await button(page, 'Refresh page').click({ trial: true })
     await button(page, 'Send page').click()
-    await expect(page.getByRole('dialog')).toContainText('Check sync')
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toContainText('Check sync')
+    const manage = dialog.getByRole('checkbox', { name: /Quit reMarkable/ })
+    await expect(manage).toBeChecked()
+    await manage.uncheck()
+    await expect(dialog).toContainText('⌘Q')
+    await expect(dialog.getByRole('button', { name: 'Send page' })).toBeVisible()
     await checkPatternFills(page)
     await button(page, 'Cancel').click()
     await button(page, 'Back to library').click()
@@ -441,16 +447,39 @@ async function recoverPhotoDraft(page, _url, restart) {
 
     const desktop = Buffer.from(scene.base, 'base64')
     const revived = Buffer.from(scene.revised.next, 'base64')
-    // Model the files left by a successful Send page, without allowing a
-    // browser test to call the real desktop. Darwin tests cover the swap.
+    // Confirm through the browser. Model only the OS exchange in this
+    // scratch library. A page test must never control the real desktop.
     const archive = randomUUID(), name = join(photo, sheet + '.rm')
-    await mkdir(join(dir, archive))
-    await rename(join(library, name), join(dir, archive, 'exchange.rm'))
-    await writeFile(join(library, name), revived)
-    const hash = data => createHash('sha256').update(data).digest('hex')
-    await writeFile(join(dir, 'handoff.json'), JSON.stringify({
-        version: hash(await readFile(path)), previous: hash(desktop), outcome: 'installed', archive,
-    }))
+    await page.route('**/api/send', async route => {
+        const request = route.request().postDataJSON()
+        const hash = data => createHash('sha256').update(data).digest('hex')
+        assert.equal(request.confirm, 'send-and-open')
+        assert.equal(request.doc, photo)
+        assert.equal(request.page, sheet)
+        assert.equal(request.version, hash(await readFile(path)))
+        await mkdir(join(dir, archive))
+        await rename(join(library, name), join(dir, archive, 'exchange.rm'))
+        await writeFile(join(library, name), revived)
+        await writeFile(join(dir, 'handoff.json'), JSON.stringify({
+            version: request.version, previous: hash(desktop), outcome: 'installed', archive,
+        }))
+        await route.fulfill({ json: { opened: true } })
+    }, { times: 1 })
+    await button(page, 'Send page').click()
+    await button(page.getByRole('dialog'), 'Send and open reMarkable').click()
+    await expect(page.getByText('Waiting for reMarkable', { exact: true })).toBeVisible()
+    await expect(page.getByText(/Page sent to the desktop library/)).toBeVisible()
+    await expect(button(page, 'Refresh page')).toBeEnabled()
+    await checkPatternFills(page)
+    await editor(page).getByTestId('tools.draw').click()
+    const frame = await page.locator('iframe[title="Weft page editor"]').elementHandle()
+    await index(library, files)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(page.getByText('Seen by reMarkable', { exact: true })).toBeVisible()
+    assert(await frame.evaluate(el => el.isConnected), 'Receiving a receipt must not remount an editable canvas')
+    await expect(label(page)).toHaveText('Hello')
+
+    // A page that reMarkable is still writing must stay read-only.
     const tree = await index(library, files)
     tree.writeUInt32BE(2, tree.indexOf(name) + name.length + 44)
     await writeFile(join(library, '.tree'), tree)

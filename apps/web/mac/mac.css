@@ -49,6 +49,8 @@
 .mac-panel::backdrop { background: #12201735; }
 .mac-panel h2, .mac-start h2 { font: 600 20px/1.35 system-ui, sans-serif; }
 .mac-panel p, .mac-panel li, .mac-start p { font: 400 15px/1.55 system-ui, sans-serif; color: #4d554e; margin-top: 13px; overflow-wrap: anywhere; }
+.mac-quit { display: flex; align-items: baseline; gap: 9px; margin-top: 16px; font-size: 15px; line-height: 1.45; cursor: pointer; }
+.mac-quit input { accent-color: #1954de; flex: none; }
 .mac-panel ol { list-style: decimal; padding-left: 20px; }
 .mac-panel b, .mac-start b { font-weight: 600; }
 .mac-actions { margin-top: 24px; justify-content: flex-end; gap: 10px; }

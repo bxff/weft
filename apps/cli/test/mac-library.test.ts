@@ -517,3 +517,24 @@ test('ambiguous author tables and raw register stamps cannot alias a resolved pa
     // An unresolved slot must keep the table, even when its owner was omitted.
     expect(await scope([owner], '3:2')).not.toBe(await scope([moved], '3:2'))
 }))
+
+test('only a changed Weft shortcut marks a local session as out of date', () => fixture(async (_, home) => {
+    const { shortcutUpdated } = await import('../src/mac')
+    const archive = 'a'.repeat(64), next = 'b'.repeat(64)
+    const bin = join(home, '.local/bin')
+    const path = join(bin, 'try-weft')
+    const pin = (hash: string) => "#!/bin/sh\n# Weft Mac trial launcher\n    archive='" + hash + "'\n"
+    expect(await shortcutUpdated(home, archive)).toBeFalse()
+    await mkdir(bin, { recursive: true })
+    await writeFile(path, pin(archive))
+    expect(await shortcutUpdated(home, archive)).toBeFalse()
+    await writeFile(path, pin(next))
+    expect(await shortcutUpdated(home, archive)).toBeTrue()
+    expect(await shortcutUpdated(home, '')).toBeFalse()
+    await rename(path, path + '.real')
+    await symlink(path + '.real', path)
+    expect(await shortcutUpdated(home, archive)).toBeFalse()
+    await unlink(path)
+    await writeFile(path, "    archive='" + next + "'\n")
+    expect(await shortcutUpdated(home, archive)).toBeFalse()
+}))

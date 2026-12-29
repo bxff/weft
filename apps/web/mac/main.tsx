@@ -19,8 +19,8 @@ function Help() {
             <ol>
                 <li>In reMarkable, close the notebook and choose <b>Settings → Cloud → Check sync</b>.</li>
                 <li>In Weft, click <b>Refresh</b>. Open a note to read it or start a local draft.</li>
-                <li>To send a draft, quit reMarkable with <b>⌘Q</b>, then choose <b>Send page</b> in Weft.</li>
-                <li>Reopen reMarkable and run <b>Check sync</b> again. Check the page on the tablet to confirm delivery.</li>
+                <li>In Weft, choose <b>Send page</b> and confirm. Weft can quit and reopen reMarkable for you.</li>
+                <li>In reMarkable, run <b>Check sync</b> again. Check the page on the tablet to confirm delivery.</li>
             </ol>
             <p>Cloud eligibility and delivery depend on reMarkable. Weft can check only the copy on this Mac.</p>
             <div className="mac-actions"><button className="mac-primary" onClick={() => dialog.current?.close()}>Done</button></div>
@@ -29,6 +29,7 @@ function Help() {
 }
 
 function Library() {
+    const [update, setUpdate] = useState(false)
     const [profiles, setProfiles] = useState<string[]>([])
     const [profile, setProfile] = useState('')
     const [readOnly, setReadOnly] = useState(false)
@@ -70,6 +71,13 @@ function Library() {
     }
     useEffect(() => { void refresh() }, [])
     useEffect(() => {
+        // A shortcut update leaves existing tabs and unsaved drawings alone.
+        const check = () => { void call<boolean>('updated').then(setUpdate, () => {}) }
+        check()
+        window.addEventListener('focus', check)
+        return () => window.removeEventListener('focus', check)
+    }, [])
+    useEffect(() => {
         // Coming back from Check sync should surface a move or download.
         // Keep the list in place and leave any open editor alone.
         if (doc || busy) return
@@ -82,7 +90,7 @@ function Library() {
     useEffect(() => {
         if (!doc) window.scrollTo(0, scroll.current)
     }, [doc])
-    if (doc) return <Reader profile={profile} doc={doc} readOnly={readOnly} close={() => setDoc(undefined)} />
+    if (doc) return <Reader profile={profile} doc={doc} readOnly={readOnly} update={update} close={() => setDoc(undefined)} />
 
     const current = items.find(row => row.id === folder)
     const needle = query.trim().toLocaleLowerCase()
@@ -103,6 +111,7 @@ function Library() {
             <Help />
             <button className="mac-light" disabled={busy} onClick={() => refresh()}><RefreshCw size={16} />Refresh</button>
         </header>
+        {update && <p className="mac-notice">This tab is running an older version. Open your notebook in the new Try Weft tab.</p>}
         <section className="mac-heading">
             {current && <button aria-label="Back to parent folder" onClick={() => go(current.parent)}><ArrowLeft /></button>}
             <h1>{current?.name || 'Library'}</h1>
