@@ -17,7 +17,7 @@ pub(super) fn bounded(links: &[Detached]) -> bool {
         && links.iter().map(|d| d.covered.len()).sum::<usize>() <= MAX_RECORDS
 }
 
-fn origin(item: &Item) -> Option<Key> {
+pub(super) fn origin(item: &Item) -> Option<Key> {
     match item.value {
         Value::Image(p) => p.origin(),
         Value::Line(_, _, moved) => moved,

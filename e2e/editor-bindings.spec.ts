@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { flowSeeds } from '../scripts/flow-seeds'
-import { Pen, PenColor, RmDocument, rootTextIdentity } from '../packages/rm-format/src/index'
+import { Pen, PenColor, RmDocument, rootTextIdentity, uuidToBytesLE } from '../packages/rm-format/src/index'
 import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { itemRefKey } from '../packages/sync-engine/src/types'
@@ -562,9 +562,7 @@ for (const restore of [true, false]) test('review pasted diagrams from a physica
     expect(await records()).toEqual({ ...connected, tall: 2 })
 })
 
-for (const receipt of ['erase-page', 'erase-page-native-only'] as const) test('a compact tablet erase clears ' +
-    'a web label and pen strokes while History keeps both, ' + receipt, async ({ page, baseURL, browser }) => {
-    const { open, close, text, tablet, snapshot, recovery } = await labelEditor(page, baseURL!, 'Erase')
+async function importErasePage(page: Page) {
     const authorUuid = crypto.randomUUID()
     const doc = RmDocument.empty(authorUuid)
     const old = doc.appendLine({
@@ -576,6 +574,71 @@ for (const receipt of ['erase-page', 'erase-page-native-only'] as const) test('a
     await page.getByLabel('Import files').setInputFiles({
         name: 'Erase.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
     })
+}
+
+test('a stale browser label inside a compact tablet erase survives reconnect and cold replay',
+    async ({ page, browser, baseURL }) => {
+        const { open, tablet, recovery, snapshot } = await labelEditor(page, baseURL!, 'Erase')
+        await importErasePage(page)
+        await open()
+        async function peer() {
+            const tab = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+            await login(tab)
+            await unlock(tab, recovery)
+            await openNotebook(tab, 'Erase')
+            return tab
+        }
+        const other = await peer()
+        try {
+            // Both writers append to the same erased predecessor. Publish
+            // the later-sorting sibling first so the other will replay
+            // inside the compact erase, regardless of random writer UUIDs.
+            async function write(tab: Page, title: string) {
+                await tab.bringToFront()
+                await tab.context().setOffline(true)
+                await addText(tab, title)
+                await expect(tab.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+                const { layers } = await snapshot(tab)
+                const ink = layers[0]!.lines
+                expect(ink.length).toBeGreaterThan(1)
+                const [uuid, clock] = ink[0]!.key.split(':')
+                return { tab, title, layers, clock, author: uuidToBytesLE(uuid!) }
+            }
+            const a = await write(page, 'Hello 24')
+            const b = await write(other, 'Hello 42')
+            expect(a.clock).toBe(b.clock)
+            const order = Buffer.compare(a.author, b.author)
+            expect(order).not.toBe(0)
+            const [first, late] = order > 0 ? [a, b] : [b, a]
+            async function publish(tab: Page) {
+                await tab.bringToFront()
+                const directory = directoryId(tab)
+                const posted = tab.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok())
+                await tab.context().setOffline(false)
+                await posted
+                await expect(tab.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+            }
+            await publish(first.tab)
+            await tablet('erase-page')
+            await expect(first.tab.locator('.tl-shape[data-shape-type=text]:visible')).toHaveCount(0)
+            expect((await snapshot(first.tab)).layers[0]!.lines).toEqual([])
+            await publish(late.tab)
+            async function verify(tab: Page) {
+                await expect(tab.locator('.tl-shape[data-shape-type=text]:visible')).toHaveText(late.title)
+                await expect(tab.getByTestId('detached-actions')).toHaveCount(0)
+                expect((await snapshot(tab)).layers).toEqual(late.layers)
+            }
+            await verify(late.tab)
+            await verify(first.tab)
+            const fresh = await peer()
+            try { await verify(fresh) } finally { await fresh.close() }
+        } finally { await other.close() }
+    })
+
+for (const receipt of ['erase-page', 'erase-page-native-only'] as const) test('a compact tablet erase clears ' +
+    'a web label and pen strokes while History keeps both, ' + receipt, async ({ page, baseURL, browser }) => {
+    const { open, close, text, tablet, snapshot, recovery } = await labelEditor(page, baseURL!, 'Erase')
+    await importErasePage(page)
     await open()
     await addText(page, 'Hello')
     await expect(text).toHaveText('Hello')

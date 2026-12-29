@@ -792,6 +792,100 @@ fn compact_erase_after_web_ink_keeps_the_new_native_tombstone() {
 }
 
 #[test]
+fn a_stale_browser_label_inside_an_erase_interval_is_not_a_cycle() {
+    let (before, after) = compact_erase();
+    let mut pen = [1; 16];
+    pen[15] = 2; // Sibling sorts before the original range's author.
+    let mut older = blank(&[[1; 16], pen]);
+    stroke(&mut older, (1, 14), END, 0, true);
+    let mut label = older;
+    let original = label.data.clone();
+    let mut left = (1, 14);
+    for clock in 15..37 {
+        stroke(&mut label, (2, clock), left, 3, false);
+        left = (2, clock);
+    }
+    let old = initial(&original);
+    let draw = native_changes(Some(&original), &label.data).unwrap();
+    let pen = native_changes(Some(&original), &before.data).unwrap();
+    let erase = native_changes(Some(&before.data), &after.data).unwrap();
+    let installed = native_apply(None, &[old.clone(), pen.clone(), erase.clone()]).unwrap();
+    let combined = native_apply(Some(&installed), &[draw.clone()]).expect("concurrent label");
+    let expected = live_lines(&label.data).unwrap();
+    assert_eq!(expected.len(), 22);
+    assert_eq!(live_lines(combined.page()).unwrap(), expected);
+    assert_eq!(checkpoint(combined.page()).page(), combined.page());
+    assert_eq!(
+        native_merge(&installed, &checkpoint(&label.data)),
+        Some(combined.clone())
+    );
+    for changes in [
+        [erase.clone(), draw.clone(), old.clone(), pen.clone()],
+        [draw.clone(), pen.clone(), erase.clone(), old.clone()],
+        [old, pen, draw.clone(), erase.clone()],
+    ] {
+        assert_eq!(native_apply(None, &changes), Some(combined.clone()));
+    }
+    let reopened = round_trip(&combined);
+    assert_eq!(
+        native_apply(Some(&reopened), &[draw, erase]),
+        Some(combined)
+    );
+}
+
+#[test]
+fn references_outside_the_parent_list_protect_the_live_pen_branch() {
+    let (_, mut source) = compact_erase();
+    // Use a distinct, smaller writer than the compact erase.
+    let mut sibling = [1; 16];
+    sibling[15] = 2;
+    add_authors(&mut source.data, vec![(3, sibling)]).unwrap();
+    stroke(&mut source, (3, 15), (1, 14), 3, false);
+    stroke(&mut source, (3, 16), (3, 15), 4, false);
+    let names = authors(&source.data).unwrap();
+    let permitted = |data: &[u8]| read(data).display_order(&names).is_some();
+    assert!(permitted(&source.data));
+    // A raw SceneTextItem is not sorted in the parent list. Its scene
+    // envelope remains authoritative even when we cannot read its value.
+    for (left, right) in [(END, END), ((3, 16), END), (END, (3, 16))] {
+        let mut pending = Writer {
+            data: source.data.clone(),
+            ..Writer::default()
+        };
+        Item {
+            header: [0, 0, 1, 6],
+            parent: (0, 11),
+            links: Links {
+                id: (1, 40),
+                left,
+                right,
+                deleted: 1,
+            },
+            value: Value::Opaque(&[], None),
+        }
+        .write(&mut pending);
+        assert_eq!(permitted(&pending.data), left == END && right == END);
+    }
+    let mut page = read(&source.data);
+    let mut placement = page.items[&(3, 16)];
+    placement.links.id = (1, 50);
+    placement.links.left = (1, 17); // After the reversal, outside the erase interval.
+    let Value::Line(pen, _, _) = placement.value else {
+        unreachable!()
+    };
+    placement.value = Value::Line(pen, placement.links.id, Some((3, 16)));
+    page.items.insert(placement.links.id, placement);
+    assert!(page.display_order(&names).is_none());
+    placement.value = Value::Line(pen, placement.links.id, None);
+    page.items.insert(placement.links.id, placement);
+    assert!(page.display_order(&names).is_some());
+    placement.parent = ROOT;
+    placement.links.left = (3, 16);
+    page.items.insert(placement.links.id, placement);
+    assert!(page.display_order(&names).is_none());
+}
+
+#[test]
 fn compact_erase_does_not_hide_cycles_through_live_or_untyped_rows() {
     let (_, after) = compact_erase();
     let names = authors(&after.data).unwrap();

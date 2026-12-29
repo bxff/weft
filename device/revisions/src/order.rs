@@ -30,6 +30,16 @@ pub struct Item {
     pub len: u64,
 }
 
+// Only the native page reader can distinguish an actual pen from a
+// photo, an opaque extension, a move, or a generated retirement.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SceneRow {
+    ErasedPen,
+    PlainPen,
+    Other,
+}
+
 const END: usize = usize::MAX;
 
 struct Node {
@@ -266,17 +276,51 @@ impl List {
         self.link(after, i)
     }
 
-    // A native pen erase can leave a new singleton after the final clock
-    // of a compact erase, with its right origin pointing BACK to an older
-    // erased pen. The forward scan cannot reach it. Preserve both links
-    // for later siblings. Both origins and everything between them must
-    // be erased pens. A concurrent live sibling *after* the left origin
-    // is outside this interval and must remain in the result.
-    fn pen_bounds(&mut self, order: &[usize], erased: &dyn Fn(usize) -> bool) {
+    // A late browser label can sort inside an old erase even though no
+    // erase depends on it. Find terminal trees of plain pen appends. None
+    // has a right origin. If any other record uses either end of a tree,
+    // protect its entire path back to the root. Each pen is marked at most
+    // once. All records and all live constraints still go through validate.
+    fn terminal_pens(&self, rows: &[SceneRow]) -> Vec<bool> {
+        let mut terminal: Vec<_> = self
+            .nodes
+            .iter()
+            .zip(rows)
+            .map(|(n, kind)| {
+                *kind == SceneRow::PlainPen
+                    && n.item.right.is_none()
+                    && n.item.len == 1
+                    && self.origin(n) != END
+            })
+            .collect();
+        for (i, node) in self.nodes.iter().enumerate() {
+            if terminal[i] {
+                continue;
+            }
+            for mut at in [self.origin(node), self.find(node.item.right)] {
+                while at != END && terminal[at] {
+                    terminal[at] = false;
+                    at = self.origin(&self.nodes[at]);
+                }
+            }
+        }
+        terminal
+    }
+
+    // An erased singleton can follow the tail of a compact erase with a
+    // right origin pointing BACK to an older erased pen. The forward scan
+    // cannot reach it. Both anchors must be erased pens, with only erased
+    // pens or independent terminal appends between them. Keep both links.
+    fn pen_bounds(&mut self, order: &[usize], row: &dyn Fn(usize) -> SceneRow) {
+        let rows: Vec<_> = (0..self.nodes.len()).map(row).collect();
+        let terminal = self.terminal_pens(&rows);
         let mut start = 0;
         let mut erased_from = vec![END; self.nodes.len()];
         for (position, &i) in order.iter().enumerate() {
-            if !erased(i) {
+            if terminal[i] {
+                continue;
+            }
+            if rows[i] != SceneRow::ErasedPen {
                 start = position + 1;
                 continue;
             }
@@ -390,7 +434,7 @@ fn replay(
     expanded: Option<&BTreeMap<Id, usize>>,
     strict: bool,
     native_text: bool,
-    erased_pen: Option<&dyn Fn(usize) -> bool>,
+    scene: Option<&dyn Fn(usize) -> SceneRow>,
 ) -> Result<Vec<usize>, &'static str> {
     let count = items.len();
     let mut list = integrate(items, order, &[], native_text, None)?;
@@ -417,10 +461,8 @@ fn replay(
     if strict {
         if let Err(error) = list.validate(|_| false) {
             // A split introduces nodes without their own typed source.
-            let erased = erased_pen
-                .filter(|_| list.nodes.len() == count)
-                .ok_or(error)?;
-            list.pen_bounds(&out, erased);
+            let classify = scene.filter(|_| list.nodes.len() == count).ok_or(error)?;
+            list.pen_bounds(&out, classify);
             list.validate(|_| false)?;
         }
     }
@@ -456,16 +498,16 @@ pub fn sequence(source: &[Item], reject_cycles: bool) -> Result<Vec<usize>, &'st
 )]
 pub(crate) fn native_scene_order(
     source: &[Item],
-    erased_pen: impl Fn(usize) -> bool,
+    scene: impl Fn(usize) -> SceneRow,
 ) -> Result<Vec<usize>, &'static str> {
-    sequence_with_bounds(source, true, false, Some(&erased_pen))
+    sequence_with_bounds(source, true, false, Some(&scene))
 }
 
 fn sequence_with_bounds(
     source: &[Item],
     reject_cycles: bool,
     native_text: bool,
-    erased_pen: Option<&dyn Fn(usize) -> bool>,
+    scene: Option<&dyn Fn(usize) -> SceneRow>,
 ) -> Result<Vec<usize>, &'static str> {
     let mut items = source.to_vec();
     let mut chronological: Vec<_> = (0..items.len()).collect();
@@ -504,7 +546,7 @@ fn sequence_with_bounds(
         None,
         reject_cycles,
         native_text,
-        erased_pen,
+        scene,
     )
 }
 
@@ -924,6 +966,77 @@ mod tests {
             right,
             len: 1,
         }
+    }
+
+    #[test]
+    fn terminal_pen_branches_do_not_excuse_live_erase_dependencies() {
+        use SceneRow::{ErasedPen, Other, PlainPen};
+        let old = item(id(1, 14), None, None);
+        let mut anchor = item(id(3, 15), Some(old.id), None);
+        anchor.len = 2;
+        let back = item(id(1, 17), Some(id(3, 16)), Some(old.id));
+        let mut rows = vec![old, anchor, back];
+        let mut left = old.id;
+        for clock in 15..37 {
+            let next = item(id(2, clock), Some(left), None);
+            rows.push(next);
+            left = next.id;
+        }
+        let classify = |it: &Item| match it.id.0[0] {
+            2 => PlainPen,
+            4 => Other,
+            _ => ErasedPen,
+        };
+        let order = |rows: &[Item]| native_scene_order(rows, |i| classify(&rows[i]));
+        let expected = [old.id]
+            .into_iter()
+            .chain(rows[3..].iter().map(|it| it.id))
+            .chain([anchor.id, back.id])
+            .collect::<Vec<_>>();
+        for shift in 0..rows.len() {
+            let mut rotated = rows.clone();
+            rotated.rotate_left(shift);
+            if shift % 2 == 1 {
+                rotated.reverse();
+            }
+            assert!(sequence(&rotated, true).is_err());
+            let actual = order(&rotated)
+                .unwrap()
+                .into_iter()
+                .map(|i| rotated[i].id)
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
+
+        // A photo, generated placement, extension or unknown item cannot
+        // provide the evidence that this is a terminal pen branch.
+        for opaque in 0..rows.len() {
+            assert!(native_scene_order(&rows, |i| {
+                if i == opaque {
+                    Other
+                } else {
+                    classify(&rows[i])
+                }
+            })
+            .is_err());
+        }
+        // Even a dependency outside the interval protects the entire path.
+        for attached in [
+            item(id(4, 37), Some(left), None),
+            item(id(4, 37), Some(back.id), Some(left)),
+        ] {
+            let mut linked = rows.clone();
+            linked.push(attached);
+            assert!(order(&linked).is_err());
+        }
+        let mut through_ink = rows.clone();
+        through_ink[1].left = Some(rows[3].id);
+        through_ink[1].id.1 = 37;
+        through_ink[2] = item(id(1, 39), Some(id(3, 38)), Some(old.id));
+        assert!(order(&through_ink).is_err());
+        let mut missing = rows.clone();
+        missing[3].left = Some(id(1, 13));
+        assert!(order(&missing).is_err());
     }
 
     #[test]

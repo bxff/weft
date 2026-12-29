@@ -594,10 +594,18 @@ timed('large paste and four real moves reach the native editor with every stroke
             if (i) {
                 await page.keyboard.press('v')
                 await page.keyboard.press('ControlOrMeta+a')
-                const box = (await ink.nth(375).boundingBox())!
-                await page.mouse.move(box.x + 1, box.y + 1)
+                // DOM order is unrelated to paint order. An arbitrary stroke
+                // at the edge can be under the selection's resize handle.
+                const { x, y } = await ink.evaluateAll(nodes => {
+                    const boxes = nodes.map(node => node.getBoundingClientRect())
+                    const cx = (Math.min(...boxes.map(b => b.left)) + Math.max(...boxes.map(b => b.right))) / 2
+                    const cy = (Math.min(...boxes.map(b => b.top)) + Math.max(...boxes.map(b => b.bottom))) / 2
+                    return boxes.map(b => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 }))
+                        .reduce((a, b) => Math.hypot(a.x - cx, a.y - cy) < Math.hypot(b.x - cx, b.y - cy) ? a : b)
+                })
+                await page.mouse.move(x, y)
                 await page.mouse.down()
-                await page.mouse.move(box.x + 19, box.y + 7, { steps: 4 })
+                await page.mouse.move(x + 18, y + 6, { steps: 4 })
             }
             const at = performance.now()
             if (i) await page.mouse.up()
