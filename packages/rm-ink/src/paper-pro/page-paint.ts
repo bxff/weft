@@ -10,11 +10,11 @@ export function sameSnapshot(a: NativeStroke, b: NativeStroke) {
         x?.right === y?.right && x?.bottom === y?.bottom
 }
 
-function include(box: NativeRasterRegion, part: NativeRasterRegion) {
-    box.left = Math.min(box.left, part.left)
-    box.top = Math.min(box.top, part.top)
-    box.right = Math.max(box.right, part.right)
-    box.bottom = Math.max(box.bottom, part.bottom)
+function include(box: NativeRasterRegion, part: NativeRasterRegion, dx = 0, dy = 0) {
+    box.left = Math.min(box.left, part.left + dx)
+    box.top = Math.min(box.top, part.top + dy)
+    box.right = Math.max(box.right, part.right + dx)
+    box.bottom = Math.max(box.bottom, part.bottom + dy)
 }
 
 // A saved eraser restores the surface from entry to its group. Nested groups
@@ -23,7 +23,9 @@ function include(box: NativeRasterRegion, part: NativeRasterRegion) {
 // individual stroke. Record that union after applying live and text offsets.
 export function walkPagePaint(root: Group, paint: (
     group: Group, id: CrdtId, item: Exclude<SceneItem, Group>, snapshot?: Snapshot,
-) => Line | NativeRasterRegion | undefined, enter?: (child: Group) => boolean) {
+) => Line | NativeRasterRegion | undefined, enter?: (child: Group) => boolean,
+    hiddenOffset?: (group: Group, id: CrdtId) => { dx: number; dy: number } | undefined,
+) {
     const seen = new Set<Group>()
     let snapshot: Snapshot | undefined
     let pending = false
@@ -49,7 +51,17 @@ export function walkPagePaint(root: Group, paint: (
                 continue
             }
             if (boundsOnly) {
-                if (bounds && item.kind === 'line' && item.points.length) include(bounds, paperProTileBounds(item))
+                // A hidden item has no live shape. Resolve its saved placement without
+                // asking the paint callback to emit it or open a new snapshot.
+                if (!bounds) continue
+                const offset = hiddenOffset?.(group, id)
+                if (item.kind === 'line' && item.points.length) {
+                    include(bounds, paperProTileBounds(item), offset?.dx, offset?.dy)
+                } else if (item.kind === 'glyphRange') {
+                    for (const { x, y, w, h } of item.rectangles) {
+                        include(bounds, { left: x, top: y, right: x + w, bottom: y + h }, offset?.dx, offset?.dy)
+                    }
+                }
                 continue
             }
             const mark = paint(group, id, item, snapshot)

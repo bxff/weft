@@ -18,6 +18,6 @@ export function strokesFor(doc: RmDocument) {
     const line = offset ? placeNativeLine(item, offset.dx, offset.dy) : item;
     strokes.push({ line, argb: colours.get(crdtIdKey(id)), ...snapshot });
     return line;
-  });
+  }, undefined, group => offsets.get(crdtIdKey(group.nodeId)));
   return strokes;
 }

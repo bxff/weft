@@ -1478,7 +1478,7 @@ export class StudioController {
                 byKey.delete(key)
                 strokes.push(Object.assign(stroke, snapshot))
                 return stroke.line
-            })
+            }, undefined, (_, id) => offsets.get(crdtIdKey(id)))
             if (unsupported || glyphs?.size) return
             // An in-flight write may already have a shape and a provisional ID.
             for (const stroke of byKey.values()) strokes.push(stroke)

@@ -124,7 +124,7 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
                 for (const { x, y, w, h } of item.rectangles) { add(x, y); add(x + w, y + h) }
             }
             return box
-        })
+        }, undefined, group => anchors.get(crdtIdKey(group.nodeId)))
         if (fits && !await fits(items.flatMap(({ item }) =>
             item.kind === 'image' && item.filename && imageFrame(item) ? [item.filename] : []))) return
         const paper = source?.fileIndex != null
