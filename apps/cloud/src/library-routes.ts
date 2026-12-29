@@ -1,6 +1,6 @@
 import type { SQL } from "bun";
 import { importPage } from "./legacy-read";
-import { handlePacks, inventoryTag, inventoryTags, isStream, type PackContext } from "./packs";
+import { handlePacks, inventoryTag, inventoryTags, isStream, type PackContext, subscribeChanges } from "./packs";
 import { readBytes, readJson } from "./request";
 import type { SyncWindow } from "./sync-window";
 import { checkStream, type Usage } from "./usage";
@@ -36,9 +36,10 @@ async function changes(req: Request, ctx: PackContext) {
   const have = await readJson(req, 128 << 10);
   if (!Array.isArray(have) || have.length > 512 || !have.length || have.some(row =>
     !Array.isArray(row) || row.length !== 2 || !isStream(row[0]) || row[1] !== null && !hash(row[1]))) throw invalid();
-  const streams = have.map(row => row[0]);
-  if (new Set(streams).size !== streams.length) throw invalid();
-  return ctx.transaction(false, async tx => {
+  const streams: string[] = have.map(row => row[0]);
+  const unique = new Set(streams);
+  if (unique.size !== streams.length) throw invalid();
+  const current = () => ctx.transaction(false, async tx => {
     const held = await tx<{library:string}[]>`SELECT library FROM sync_window WHERE user_id=${ctx.user}
       AND library IN (SELECT jsonb_array_elements_text(${streams}::jsonb)) AND state!='online'
       AND (state!='returning' OR device IS DISTINCT FROM ${ctx.device ?? ""})`;
@@ -46,7 +47,7 @@ async function changes(req: Request, ctx: PackContext) {
     const tags = await inventoryTags(tx, ctx.user, streams);
     const changed = streams.filter((stream,i) => !blocked.has(stream) && tags[i] !== have[i][1]);
     const version = previewVersion(req);
-    if (!ctx.owner || version === undefined) return Response.json(changed);
+    if (!ctx.owner || version === undefined) return changed;
     // Only an owner with the current revision can offer a missing preview.
     const same = new Map(streams.flatMap((stream, i) =>
       !blocked.has(stream) && tags[i] === have[i][1] ? [[stream, tags[i]] as const] : []));
@@ -60,8 +61,41 @@ async function changes(req: Request, ctx: PackContext) {
           AND s.stream IN (SELECT jsonb_array_elements_text(${[...same.keys()]}::jsonb))`;
       for (const row of candidates) (row.tip === same.get(row.stream) ? available : needed).push(row.stream);
     }
-    return Response.json({ changed, needed, available });
+    return { changed, needed, available };
   });
+  const seconds = 9;
+  const preference = `wait=${seconds}`;
+  if (ctx.via !== "device" || !ctx.device || req.headers.get("prefer") !== preference)
+    return Response.json(await current());
+
+  // Subscribe before reading. A commit racing a query must wake the next
+  // iteration even when the query has not yet released its connection.
+  let notice = Promise.withResolvers<void>();
+  const wake = () => notice.resolve();
+  const unsubscribe = subscribeChanges(ctx.user, { streams: unique, wake });
+  if (!unsubscribe) return Response.json(await current());
+  const headers = { "Preference-Applied": preference };
+  let done = req.signal.aborted;
+  const stop = () => { done = true; unsubscribe(); wake(); };
+  const deadline = setTimeout(stop, seconds * 1000);
+  req.signal.addEventListener("abort", stop, { once: true });
+  try {
+    while (!done) {
+      // A hint carries no authority. Check the device, sync window and
+      // tags together, then release the transaction before waiting.
+      const answer = await current();
+      if (!Array.isArray(answer) || answer.length) return Response.json(answer, { headers });
+      await notice.promise;
+      notice = Promise.withResolvers<void>();
+    }
+    // Idle clients do one read per poll. The next poll also covers
+    // commits made by a different relay process without a local hint.
+    return Response.json([], { headers });
+  } finally {
+    clearTimeout(deadline);
+    req.signal.removeEventListener("abort", stop);
+    unsubscribe();
+  }
 }
 
 async function reports(req: Request, ctx: PackContext, root: string) {

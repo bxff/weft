@@ -131,38 +131,52 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
   fail(405, "Method not allowed");
 }
 
-type Listener = { stream: string; wake: () => void };
+type Listener = { streams: ReadonlySet<string>; wake: () => void };
 const listeners = new Map<string, Set<Listener>>();
 let total = 0;
+
+// A single device poll can cover a whole batch. Charge one connection
+// against the same account and process limits as an event stream.
+export function subscribeChanges(user: string, listener: Listener) {
+  const group = listeners.get(user) ?? new Set<Listener>();
+  if (total >= 1024 || group.size >= 16) return;
+  group.add(listener);
+  listeners.set(user, group);
+  total++;
+  return () => {
+    if (!group.delete(listener)) return;
+    total--;
+    if (!group.size) listeners.delete(user);
+  };
+}
 
 // Notify only after the enclosing transaction commits. A wake-up is local
 // and carries no data. Each connection must recheck its own authority before
 // reporting a change. The database revision covers other processes too.
 export function notifyChanges(user: string, stream?: string) {
   for (const listener of listeners.get(user) ?? []) {
-    if (!stream || stream === listener.stream) listener.wake();
+    if (!stream || listener.streams.has(stream)) listener.wake();
   }
 }
 
 async function events(signal: AbortSignal, user: string, stream: string, current: () => Promise<number>) {
   let revision = await current();
   if (signal.aborted) return new Response(null, { status: 204 });
-  const group = listeners.get(user) ?? new Set<Listener>();
-  if (total >= 1024 || group.size >= 16) fail(429, "Too many event subscriptions");
   let stop: () => void, cancelled = false;
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       let timer: ReturnType<typeof setTimeout>;
       let done = false, busy = false, dirty = false;
       let last = performance.now();
-      const listener = {
-        stream,
+      const unsubscribe = subscribeChanges(user, {
+        streams: new Set([stream]),
         wake() {
           if (done || dirty) return;
           dirty = true;
           if (!busy) schedule(25);
         },
-      };
+      });
+      if (!unsubscribe) fail(429, "Too many event subscriptions");
       function schedule(ms: number) {
         clearTimeout(timer);
         timer = setTimeout(checkRevision, ms);
@@ -201,14 +215,9 @@ async function events(signal: AbortSignal, user: string, stream: string, current
         done = true;
         clearTimeout(timer);
         signal.removeEventListener("abort", stop);
-        group.delete(listener);
-        total--;
-        if (!group.size) listeners.delete(user);
+        unsubscribe();
         if (!cancelled) controller.close();
       };
-      group.add(listener);
-      listeners.set(user, group);
-      total++;
       signal.addEventListener("abort", stop, { once: true });
       controller.enqueue(Buffer.from(": connected\n\n"));
       schedule(1000);
