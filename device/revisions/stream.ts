@@ -258,6 +258,7 @@ export class Stream {
     readonly stop = new AbortController()
     private state: ClientLog
     private last?: Inventory
+    private inlineReads = false
     private epoch: Uint8Array | null | undefined
     // A failed IDB transaction leaves the verified save in memory. Remember
     // only its position so a retry can fetch it again, without pinning a PDF.
@@ -375,9 +376,26 @@ export class Stream {
         throw Object.assign(Error(message), { status, capacity })
     }
 
-    async inventory(signal?: AbortSignal) {
-        const response = await this.request(this.path + 'inventory', { signal: signal ?? null })
-        const view = await json<Inventory>(response)
+    private prefix() {
+        if (!this.inlineReads || !this.last || this.connection.budget || this.connection.guest ||
+            this.needsRefill || this.mismatch || this.unsaved.size || this.log.held()) return
+        const have = this.have
+        if (!have.length || have.length > 32 || have.some(h => h.ranges.length !== 1 || h.ranges[0]![0] !== 1)) return
+        const hint = string(have.map(row => [row.writer, row.ranges[0]![1]]))
+        if (hint.length <= 2048) return hint
+    }
+
+    async inventory(signal?: AbortSignal, prefix?: string) {
+        // A relay rollback can reject this header at CORS preflight.
+        // Re-negotiate on the next plain request if no response arrives.
+        if (prefix) this.inlineReads = false
+        const response = await this.request(this.path + 'inventory', {
+            signal: signal ?? null, ...(prefix && { headers: { 'x-weft-have': prefix } }),
+        })
+        this.inlineReads = response.headers.get('x-weft-inline') === '1'
+        const view = await json<Inventory & { page?: { saves: Save[] } }>(response,
+            prefix ? this.connection.replayProgress?.transferred : undefined)
+        if (!prefix) delete view.page
         if (Number.isSafeInteger(view.version) && view.version > 3) throw new UpdateRequired()
         if (view.version !== 3 || !Number.isSafeInteger(view.generation) || view.generation < 0 ||
             !hex.test(view.tag) || !Array.isArray(view.checkpoints) || view.checkpoints.some(id => !hex.test(id)))
@@ -760,7 +778,7 @@ export class Stream {
         } finally { trial.free() }
     }
 
-    private async fetchPages(view: Inventory, signal?: AbortSignal, repair?: Uint8Array, submitted?: Save) {
+    private async fetchPages(view: Inventory, signal?: AbortSignal, repair?: Uint8Array, submitted?: Save, inline?: Save[]) {
         for (;;) {
             let durable = this.have
             for (const { writer, seq } of this.unsaved.values()) {
@@ -770,7 +788,8 @@ export class Stream {
             if (!want.length) break
             const saves = submitted && includes(want, submitted) && this.matchesCommit(view, submitted)
                 ? [submitted]
-                : (await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)), this.connection.replayProgress?.transferred)).saves
+                : inline ?? (await json<{ saves: Save[] }>(await this.request(this.path + 'read', post({ want }, signal)), this.connection.replayProgress?.transferred)).saves
+            inline = undefined
             submitted = undefined
             if (!saves.length || saves.length > 500) throw Error('Incomplete save batch')
             const seen = new Set<string>()
@@ -814,7 +833,14 @@ export class Stream {
     }
 
     private async refresh(signal?: AbortSignal, submitted?: Save) {
-        const view = await this.inventory(signal)
+        // A warm response can carry the first encrypted page. Keep the
+        // ordinary range, signature, object and fingerprint checks below.
+        const prefix = submitted ? undefined : this.prefix()
+        const view = await this.inventory(signal, prefix)
+        const saves = view.page?.saves
+        const inline = prefix && Array.isArray(saves) && saves.length > 0 && saves.length <= 16 &&
+            prefix === this.prefix() ? saves : undefined
+        delete view.page
         if (this.needsRefill) {
             const [held, repaired] = await this.store.getPair(this.cache.holdKey, this.cache.repairKey)
             const token = held ?? await this.cache.hold(null, repaired)
@@ -843,7 +869,7 @@ export class Stream {
         // The advertised checkpoint may have rotated out. A grid card
         // must never replay the whole book as a substitute.
         if (!this.log.count() && this.connection.budget?.checkpointOnly) throw Error('Preview checkpoint unavailable')
-        await this.fetchPages(view, signal, undefined, submitted)
+        await this.fetchPages(view, signal, undefined, submitted, inline)
         if (this.log.held()) throw Error('Waiting for missing saves')
         return view
     }

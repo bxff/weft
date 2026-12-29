@@ -226,6 +226,36 @@ struct Feed {
 const CHANGE_BATCH: usize = 512;
 const CHANGE_WAIT: &str = "wait=9";
 
+#[derive(Deserialize)]
+struct Page<T> {
+    saves: Vec<T>,
+    more: bool,
+}
+
+#[derive(Deserialize)]
+struct Snapshot {
+    #[serde(flatten)]
+    inventory: Inventory,
+    page: Option<Page<Save>>,
+}
+
+// Advertise only small complete prefixes. The hint changes neither our
+// receipt nor the set of saves we will accept from the relay.
+fn prefix(have: &[Have]) -> Option<String> {
+    if have.is_empty() || have.len() > 32 {
+        return None;
+    }
+    let rows = have
+        .iter()
+        .map(|row| match row.ranges.as_slice() {
+            [(1, end)] => Some((&row.writer, *end)),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let hint = serde_json::to_string(&rows).ok()?;
+    (hint.len() <= 2048).then_some(hint)
+}
+
 struct ResponseFlags {
     wait: bool,
     window: bool,
@@ -466,9 +496,21 @@ impl Feed {
     }
 
     async fn inventory(&self) -> io::Result<(Inventory, ResponseFlags)> {
-        let request = self.client.get(format!("{}/inventory", self.url));
-        let (raw, flags) = self.response(request, 4 << 20).await?;
-        let inv: Inventory = serde_json::from_slice(&raw)?;
+        let (snapshot, flags) = self.snapshot(None).await?;
+        Ok((snapshot.inventory, flags))
+    }
+
+    async fn snapshot(&self, hint: Option<String>) -> io::Result<(Snapshot, ResponseFlags)> {
+        let mut request = self.client.get(format!("{}/inventory", self.url));
+        let limit = if let Some(hint) = hint {
+            request = request.header("x-weft-have", hint);
+            (4 + 8) << 20
+        } else {
+            4 << 20
+        };
+        let (raw, flags) = self.response(request, limit).await?;
+        let snapshot: Snapshot = serde_json::from_slice(&raw)?;
+        let inv = &snapshot.inventory;
         if inv.version != 3 {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -484,7 +526,7 @@ impl Feed {
         }
         log::missing(&inv.have, &[]).map_err(io::Error::other)?;
         self.generation.fetch_max(inv.generation, Ordering::Release);
-        Ok((inv, flags))
+        Ok((snapshot, flags))
     }
 
     async fn page<T: serde::de::DeserializeOwned>(
@@ -492,11 +534,6 @@ impl Feed {
         mut want: Vec<Have>,
         headers: bool,
     ) -> io::Result<(Vec<Have>, Vec<T>, bool)> {
-        #[derive(Deserialize)]
-        struct Page<T> {
-            saves: Vec<T>,
-            more: bool,
-        }
         want.truncate(1024);
         let mut remaining = 4096;
         for row in &mut want {
@@ -571,6 +608,21 @@ impl Feed {
         disk: &mut Storage<'_>,
     ) -> io::Result<Vec<Have>> {
         let (want, saves, more) = self.page::<Save>(want, false).await?;
+        self.receive(want, generation, disk, Page { saves, more })
+            .await
+    }
+
+    async fn receive(
+        &self,
+        want: Vec<Have>,
+        generation: u32,
+        disk: &mut Storage<'_>,
+        page: Page<Save>,
+    ) -> io::Result<Vec<Have>> {
+        let Page { saves, more } = page;
+        if saves.is_empty() || saves.len() > 500 {
+            return Err(invalid());
+        }
         if saves
             .windows(2)
             .any(|p| (&p[0].writer, p[0].seq) >= (&p[1].writer, p[1].seq))
@@ -615,7 +667,14 @@ impl Feed {
     }
 
     async fn pull(&self, disk: &mut Storage<'_>) -> io::Result<(Inventory, ResponseFlags)> {
-        let (inventory, flags) = self.inventory().await?;
+        let hint = disk.with(|j| {
+            if j.log().scope() != self.live {
+                return Err(invalid());
+            }
+            Ok(prefix(&j.log().have()))
+        })?;
+        let mut inline = hint.is_some();
+        let (Snapshot { inventory, page }, flags) = self.snapshot(hint).await?;
         let mut want = disk.with(|j| {
             if j.log().scope() != self.live {
                 return Err(invalid());
@@ -624,10 +683,27 @@ impl Feed {
             // bytes under the same signed commitment. The tablet's proof of
             // custody must hash the actual active representation.
             if j.refresh_packages(inventory.generation) {
+                inline = false;
                 return Ok(inventory.have.clone());
             }
             log::missing(&inventory.have, &j.log().have()).map_err(io::Error::other)
         })?;
+        // A concurrent local capture or generation change can invalidate
+        // the hint. In that case issue the exact current read as usual.
+        if let Some(page) = page.filter(|page| {
+            inline
+                && !want.is_empty()
+                && page.saves.len() <= 16
+                && page
+                    .saves
+                    .iter()
+                    .all(|s| log::includes(&want, &s.writer, s.seq))
+        }) {
+            let arrived = self
+                .receive(want.clone(), inventory.generation, disk, page)
+                .await?;
+            want = log::missing(&want, &arrived).map_err(io::Error::other)?;
+        }
         while !want.is_empty() {
             let arrived = self.fetch(want.clone(), inventory.generation, disk).await?;
             want = log::missing(&want, &arrived).map_err(io::Error::other)?;
@@ -1241,6 +1317,81 @@ impl Relay {
 mod retirement {
     use super::*;
     use reqwest::header::HeaderMap;
+
+    #[test]
+    fn only_small_contiguous_receipts_fit_a_read_hint() {
+        let mut row = Have {
+            writer: "a".repeat(64),
+            ranges: vec![(1, 7)],
+        };
+        assert_eq!(
+            prefix(&[row.clone()]),
+            Some(json!([[row.writer, 7]]).to_string())
+        );
+        assert!(prefix(&[]).is_none());
+        assert!(prefix(&vec![row.clone(); 32]).is_none());
+        row.ranges.push((9, 10));
+        assert!(prefix(&[row]).is_none());
+    }
+
+    #[test]
+    fn inline_page_requires_the_same_proof_and_survives_reopen() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let copy = tempfile::tempdir()?;
+        let vault = Vault::new(&[61; 16], &[62; 32]).unwrap();
+        let mut source = Journal::open(home.path(), vault.clone())?;
+        let mut receiver = Journal::open(copy.path(), vault.clone())?;
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../previous-format.fixture.json"))?;
+        let [first, last]: [Save; 2] = serde_json::from_value(fixture["saves"].clone())?;
+        for entry in [&first, &last] {
+            source.receive(entry, &log::Objects::new())?;
+        }
+        receiver.receive(&first, &log::Objects::new())?;
+        let inventory = source.inventory();
+        let mut wire = serde_json::to_value(&inventory)?;
+        wire["page"] = json!({"saves": [last], "more": false});
+        let before = receiver.inventory().tag;
+        let want =
+            log::missing(&inventory.have, &receiver.inventory().have).map_err(io::Error::other)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let feed = Feed::api(
+                "http://127.0.0.1:1",
+                &source.log().scope(),
+                &format!("chs_{}", "0".repeat(64)),
+            )?;
+            let mut changed = wire.clone();
+            changed["page"]["saves"][0]["signature"] = json!("0".repeat(128));
+            for (data, valid) in [(changed, false), (wire, true)] {
+                let snapshot: Snapshot = serde_json::from_value(data)?;
+                let result = feed
+                    .receive(
+                        want.clone(),
+                        snapshot.inventory.generation,
+                        &mut Storage::Local(&mut receiver),
+                        snapshot.page.unwrap(),
+                    )
+                    .await;
+                if valid {
+                    assert_eq!(result?, want);
+                    receiver.confirm(&snapshot.inventory)?;
+                } else {
+                    assert!(result.is_err());
+                    assert_eq!(receiver.inventory().tag, before);
+                }
+            }
+            Ok::<_, io::Error>(())
+        })?;
+        drop(receiver);
+        let restored = Journal::open(copy.path(), vault)?;
+        assert!(restored.fully_confirmed());
+        assert_eq!(restored.inventory().tag, inventory.tag);
+        assert_eq!(restored.log().state_hash(), source.log().state_hash());
+        Ok(())
+    }
 
     #[test]
     fn split_at_receipt_boundaries_without_splitting_saves() {
