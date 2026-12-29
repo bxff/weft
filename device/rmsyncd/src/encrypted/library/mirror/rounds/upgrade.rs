@@ -136,3 +136,80 @@ async fn previous_formatter_in_stopped_stock_is_only_an_install() -> io::Result<
     }
     Ok(())
 }
+
+// Synthetic a50b3e0 journal. The stock copy joined a two-page PDF
+// before a rename and a new typed column arrived in one save. v0.3.18
+// installed the rename, held its first annotation and finished the delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn previously_held_page_reaches_stock_without_another_save() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let root = &live.path().canonicalize()?;
+    let (_, _, stock) = test_stock(tmp.path(), root)?;
+    let dir = tmp.path().join("journal");
+    fs::create_dir(&dir)?;
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../revisions/tests/fixtures/held-v0318");
+    for name in ["journal.v3", "saves.v3"] {
+        fs::copy(fixture.join(name), dir.join(name))?;
+    }
+    let open = || Journal::open(&dir, Vault::new(&[61; 16], &[62; 32]).unwrap());
+    let writer = "77".repeat(16);
+    let key = format!("{PAGE}/ink");
+    let raw = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/format-origin.rm"
+    ));
+    let log = open()?;
+    let before = log.inventory();
+    let versions = log.log().versions();
+    assert_eq!(versions.len(), 2);
+    assert!(log.fully_confirmed() && log.pending_keys().is_empty());
+    assert!(log.delivery(&writer, true)?.is_none());
+    assert!(log.verify_entry("", &key, raw)?);
+    let local = log.head(&writer).unwrap();
+    assert!(log.read(&local, &key)?.is_none());
+    fs::create_dir(root.join(DOC))?;
+    for name in ["content", "metadata"] {
+        fs::write(
+            root.join(format!("{DOC}.{name}")),
+            log.read(&local, name)?.unwrap(),
+        )?;
+    }
+    let file = root.join(DOC).join(format!("{PAGE}.rm"));
+    fs::write(root.join(format!("{DOC}.pdf")), pdf::source_pdf(2, 610))?;
+    let sibling = root.join(DOC).join(format!("{OTHER}.rm"));
+    let other = weft_revisions::ink::empty_page(OTHER).unwrap();
+    assert!(log.verify_entry(&local, &format!("{OTHER}/ink"), &other)?);
+    fs::write(&sibling, &other)?;
+    let mut book = Notebook {
+        document: DOC.into(),
+        library: "3d".repeat(16),
+        kind: Some("pdf".into()),
+        journal: Arc::new(Mutex::new(log)),
+        relay: None,
+        stamps: Files::new(),
+        indexed: None,
+    };
+    let local = Local {
+        state: &stock,
+        stock: Some(&|| true),
+        writer: Some(&writer),
+        wake: &tokio::sync::Notify::new(),
+        deliver: true,
+    };
+    assert!(
+        book.update(local).await?,
+        "the held page never reached stock"
+    );
+    assert_eq!(fs::read(&file)?, raw);
+    assert_eq!(fs::read(&sibling)?, other);
+    assert!(!book.update(local).await?);
+    drop(book);
+    let log = open()?;
+    assert_eq!(log.inventory().tag, before.tag);
+    assert_eq!(log.log().versions(), versions);
+    assert!(log.verify_entry(&log.head(&writer).unwrap(), &key, raw)?);
+    assert!(!log.needs_install(&writer));
+    Ok(())
+}
