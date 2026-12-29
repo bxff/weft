@@ -662,11 +662,15 @@ The [calibration check](../apps/web/bench/column-calibration.ts) reads text posi
 
 The four em sizes are 32, 36, 46 and 64 native units. For each size the fallback has 95 printable ASCII advances in each of four mark combinations. It also has observed adjustments for adjacent characters and 37 marker extents. Pages 9–24 and 26 of the list notebook and pages 1–23 of the pair notebook supply the calibration rows. The reading sample on page 24 of the pair notebook is held out. At the two regular serif sizes 1,533 shared pairs agree after conversion to design units. **834 nonzero size-64 adjustments are inferred from size 46.** They have no direct size-64 measurement in these captures.
 
+For 32-unit bold, italic and bold italic body text, each stock grid measures 1,459 pairs. Some pairs are missing even in common words. The fallback now estimates 592 additional pairs per style where both upright sans grids agree on the direction of the adjustment. Italic uses regular spacing. Bold and bold italic use medium spacing rescaled to the body size. A measured adjustment always wins, including zero. The pinned reading and list samples never supply these estimates. Unseen text can still wrap differently, which can also move anchored ink in the preview. No text or anchor record changes on open.
+
+On 759 shared pairs, using the estimate in place of an unknown value reduced total absolute error from 22,864 to 4,512 ticks of 1/64 unit. In this check 673 improved, six tied and 80 were worse than zero adjustment. All 759 retain their measured values. On the independent list and reading samples, 25 and 52 observable positions respectively used to miss by at least one unit. Both counts are now zero.
+
 | Pinned stock control | Result in the default build | Remaining difference |
 |---|---|---|
 | Four typed columns, 60 paragraphs | All checked wraps, first pens, marker origins and 1,461 relative pen positions agree. This includes wrapped lines. | Maximum baseline error 0.01563 native units |
-| Nine list and editing pages, 104 paragraphs | All wraps, marker sequences, 48 numbered marker positions and 10 strike ends agree. The check includes 1,625 relative pen positions. | 25 positions differ by at least one unit, maximum 2.296875. One ligature interior cannot be observed. |
-| Twelve reading paragraphs, 15 lines | 545 observable positions, mean absolute error 0.174 units | 52 positions differ by at least one unit, maximum 1.8125. Four ligature interiors cannot be observed. |
+| Nine list and editing pages, 104 paragraphs | All wraps, marker sequences, 48 numbered marker positions and 10 strike ends agree. The check includes 1,625 relative pen positions. | Maximum difference 0.640625 units, down from 2.296875. One ligature interior cannot be observed. |
+| Twelve reading paragraphs, 15 lines | 545 observable positions, mean absolute error 0.00757 units, down from 0.174 | Maximum difference 0.140625 units, down from 1.8125. Four ligature interiors cannot be observed. |
 | Latin accents and mixed styles | Preserve the original grapheme and use the bundled outline bounds to avoid collisions. Each of six italic-to-upright heading pairs had 95–384 shared dark pixels at 4× in the three browser engines. All had zero after fitting. | Open Noto glyphs still differ in weight and shape. Serif italics use the browser’s synthesized slant. |
 | Native editing and sync | A 300-row page kept its full SVG text, both requested fonts and visible PNG ink at both ends and in the middle. Toggling a near-bottom task changed only the requested style after sync and reopen. | The live viewport mounts a subset of long static columns. Browser DOM search cannot see unmounted rows. Hit testing and exports use the complete layout. |
 
@@ -675,9 +679,11 @@ The [browser comparison](../e2e/device-typography.spec.ts) uses original native 
 | Browser, twelve pages at 1× | Stock foreground | Missing | Browser foreground | Extra | Exact foreground IoU by page |
 |---|---:|---:|---:|---:|---:|
 | Chromium before layout changes | 326,924 | 87,482 | 354,779 | 101,075 | 12.62–60.30% |
-| Chromium | 326,924 | 1,487 | 338,312 | 1,752 | 61.88–83.13% |
-| Firefox | 326,924 | 1,484 | 339,085 | 1,856 | 61.64–82.95% |
-| WebKit | 326,924 | 2,925 | 338,876 | 2,528 | 52.38–78.16% |
+| Chromium | 326,924 | 1,484 | 338,287 | 1,746 | 61.88–83.13% |
+| Firefox | 326,924 | 1,479 | 339,063 | 1,848 | 61.64–82.95% |
+| WebKit | 326,924 | 2,940 | 338,874 | 2,526 | 52.38–78.16% |
+
+The changed page was the mixed reading sample on list notebook page 8. Against the saved screen, foreground overlap rose from 65.79% to 67.04% in Chromium, 65.39% to 66.59% in Firefox and 62.97% to 63.71% in WebKit. At two pixels of tolerance WebKit missed 15 more foreground pixels and added two fewer. The other eleven pages in each browser retained their layout and foreground measurements. All 36 File menu downloads matched the pinned source pages byte for byte.
 
 The 9,147 addressable browser pens across the three engines were within 0.084 pixels of the independently loaded file layout. The stock comparison above has a different reference. Identical letterforms, full Unicode shaping and exact on-panel grayscale or color are unproven. Configured native font profiles retain their own metrics and shaping. Changing the open fallback never rewrites the column's content, marks, width or origin.
 
@@ -692,11 +698,11 @@ During editing, printable ASCII paragraphs of up to 1,000 characters without a d
 Run these commands in an unstaged, default font build. The Playwright cases use the ordinary isolated notebook test environment.
 
 ```sh
-bun --no-env-file apps/web/bench/column-calibration.ts
+bun --no-env-file apps/web/bench/column-calibration.ts --strict
 bun --no-env-file apps/web/bench/tablet-typed.ts --strict
-bun --no-env-file apps/web/bench/tablet-column.ts
-bun --no-env-file test apps/web/bench/column-svg.test.ts
+bun --no-env-file apps/web/bench/tablet-column.ts --strict
+bun --no-env-file test apps/web/bench/column-svg.test.ts apps/web/src/lib/tldraw/stock-text-metrics.test.ts
 bunx playwright test e2e/device-typography.spec.ts e2e/device-text-fit.spec.ts e2e/device-lists.spec.ts --browser=all --workers=1
 ```
 
-The typed check passes strict mode. Adding `--strict` to the list or calibration check reports the outstanding differences and exits nonzero. `--write` on the calibration tool regenerates the two numerical metric tables from the pinned inputs. To regenerate the open font data, install FontTools and Brotli and run `python3 scripts/generate-noto-advances.py`. The [SVG tests](../apps/web/bench/column-svg.test.ts) include hidden, shifted, incomplete, compressed and clipped text as negative controls. The [collision test](../e2e/device-text-fit.spec.ts) samples separate copies of the mounted glyphs without altering the source shapes.
+All three strict checks pass. The one-unit position threshold permits subunit differences and excludes unobservable ligature interiors. `--write` on the calibration tool regenerates the two numerical metric tables from the pinned inputs. To regenerate the open font data, install FontTools and Brotli and run `python3 scripts/generate-noto-advances.py`. The [SVG tests](../apps/web/bench/column-svg.test.ts) include hidden, shifted, incomplete, compressed and clipped text as negative controls. The [collision test](../e2e/device-text-fit.spec.ts) samples separate copies of the mounted glyphs without altering the source shapes.
