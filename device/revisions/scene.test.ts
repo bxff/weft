@@ -1,4 +1,5 @@
 import { flowSeeds } from '../../scripts/flow-seeds'
+import { exportedColumns, letters } from '../../scripts/compare-format-exports'
 import { typedPageFlow } from '../../packages/rm-format/test/typed-page-flow'
 import { nativePage, widthPage } from '../../packages/rm-format/test/column-fixtures'
 import { beforeAll, expect, test } from 'bun:test'
@@ -6,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import init, { Blobs, ClientLog, desktop_merge, EditSet, guest_ink, merge_scene, new_catalogue, Vault } from '../target/revisions/weft_revisions.js'
 import {
     createRootText, crdtId, deleteText, insertFormatCode, insertText, planFormatEdits, linearizeRootText, lww, Pen, PenColor, RmDocument, rootTextCharPositions,
-    setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
+    setParagraphStyle, ParagraphStyle, uuidToBytesLE, type CrdtId, type Line, type SceneLineItemBlock,
 } from '../../packages/rm-format/src/index'
 
 beforeAll(async () => {
@@ -509,22 +510,11 @@ test('introducing formatting to existing text keeps the observed position of the
     }
 })
 
-// Recorded from the Paper Pro export of synthetic columns. The expected
-// characters and style bits come from the exported text and font names,
-// independently of both linearizeRootText and the revision engine.
 test('inking either side of an archived format boundary preserves the exported text', () => {
-    const bytes = readFileSync(new URL('../../fixtures/format-boundaries.json.gz', import.meta.url))
-    const cases: [string, string, [string, number][]][] = JSON.parse(new TextDecoder().decode(Bun.gunzipSync(bytes)))
-    expect(new Set(cases.map(([name]) => name)).size).toBe(272)
-    for (const [name, encoded, expected] of cases) {
+    for (const [name, encoded, expected] of exportedColumns('format-boundaries', 272)) {
         const base = Buffer.from(encoded, 'base64')
         const local = RmDocument.parse(base), head = RmDocument.parse(base)
-        const check = (doc: RmDocument) => {
-            const paragraphs = linearizeRootText(doc.rootTextBlock!.text)
-            const letters = paragraphs.flatMap(p => p.spans.flatMap(s =>
-                Array.from(s.text, c => [c, Number(s.bold) + 2 * Number(s.italic)])))
-            expect(letters, name).toEqual(expected)
-        }
+        const check = (doc: RmDocument) => expect(letters(doc), name).toEqual(expected)
         check(local)
         local.appendLine(line(20), { authorUuid: tablet })
         head.appendLine(line(40), { authorUuid: relay })
@@ -533,6 +523,43 @@ test('inking either side of an archived format boundary preserves the exported t
         for (const doc of [page!, RmDocument.parse(checkpoint!, { readOnly: true })]) {
             check(doc)
             expect(live(doc), name).toHaveLength(2)
+        }
+    }
+})
+
+// Compare the raw positions as well as the visible runs. A dropped literal
+// can disappear from both views of the text without affecting a page hash
+// comparison between the two receiving clients.
+function columnRows(doc: RmDocument) {
+    const authors = doc.authorTable()
+    const id = ({ part1, part2 }: CrdtId) => [part1 ? authors.get(part1) ?? part1 : 0, part2]
+    return doc.rootTextBlock!.textItems.map(row => JSON.stringify([
+        id(row.itemId), id(row.leftId), id(row.rightId), row.value, row.deletedLength,
+    ])).sort()
+}
+
+test('neighbouring text runs retain every reference and both pen edits across each handoff', () => {
+    for (const [name, encoded] of exportedColumns('format-neighbours', 40)) {
+        const base = Buffer.from(encoded, 'base64')
+        const original = RmDocument.parse(base)
+        const text = letters(original), rows = columnRows(original)
+        const local = RmDocument.parse(base), head = RmDocument.parse(base)
+        local.appendLine(line(20), { authorUuid: tablet })
+        head.appendLine(line(40), { authorUuid: relay })
+        const check = (doc: RmDocument, xs: number[]) => {
+            expect(columnRows(doc), name).toEqual(rows)
+            expect(letters(doc), name).toEqual(text)
+            expect(live(doc).map(b => b.line!.points[0]!.x).sort((a, b) => a - b), name).toEqual(xs)
+        }
+        check(RmDocument.parse(guest_ink(base)), [])
+        check(RmDocument.parse(resolve(base, local, head)!), [20, 40])
+        check(RmDocument.parse(desktop_merge(base, local.serialize(), head.serialize())!), [20, 40])
+        for (const edits of [[], [local], [local, head]]) {
+            const { page, checkpoint, pending } = replay(base, edits, undefined, true)
+            expect(pending, name).toEqual([])
+            const xs = [20, 40].slice(0, edits.length)
+            check(page!, xs)
+            check(RmDocument.parse(checkpoint!), xs)
         }
     }
 })
