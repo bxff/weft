@@ -58,10 +58,41 @@ test('only complete event frames wake the owner and both private feeds must stay
     } finally { stop() }
 })
 
+test('only an already live stream can omit a verified echo, even across split frames', async () => {
+    const source = fixture()
+    const token = '0.8.' + 'b'.repeat(64)
+    const notice = 'data: changed ' + token + '\n\n'
+    let hints = 0
+    const covered: string[] = []
+    const feed = { ...source.feed, covers: (id: string) => { covered.push(id); return id === token } }
+    const stop = watchChanges([feed], new AbortController().signal, () => hints++, () => {})
+    try {
+        source.send(notice)
+        await Bun.sleep(0)
+        expect(hints).toBe(1) // a reconnect always checks
+        expect(covered).toEqual([])
+        source.send(notice.slice(0, 22))
+        await Bun.sleep(0)
+        source.send(notice.slice(22) + ': keepalive\n\n')
+        await Bun.sleep(0)
+        expect(hints).toBe(1)
+        expect(covered).toEqual([token])
+        for (const change of [notice.replace('0.8.', '0.9.'), 'data: changed\n\n',
+            notice.replace('0.8.', '1.8.') + notice, 'data: changed\n\n' + notice]) {
+            const before = hints
+            source.send(change)
+            await Bun.sleep(0)
+            expect(hints).toBe(before + 1)
+        }
+        expect(source.aborted()).toBe(false)
+    } finally { stop() }
+})
+
 test('invalid, oversized and non-event responses cannot drive a refresh', async () => {
     for (const [type, body] of [
         ['text/plain', 'data: changed\n\n'],
         ['text/event-stream', 'data: not a change\n\n'],
+        ['text/event-stream', 'data: changed 0.7.bad\n\n'],
         ['text/event-stream', 'data: ' + 'x'.repeat(512)],
     ] as const) {
         const source = fixture('stream', type)
@@ -74,4 +105,25 @@ test('invalid, oversized and non-event responses cannot drive a refresh', async 
             expect(source.aborted()).toBe(true)
         } finally { stop() }
     }
+})
+
+test('a queued notification cannot be dismissed after its stream disconnects', async () => {
+    const source = fixture()
+    let current = false
+    let pending: (() => boolean) | undefined
+    const stop = watchChanges([{ ...source.feed, covers: () => current }], new AbortController().signal,
+        covered => { pending = covered }, () => {})
+    try {
+        source.send(': connected\n\n')
+        await Bun.sleep(0)
+        source.send('data: changed 0.1.' + 'b'.repeat(64) + '\n\n')
+        await Bun.sleep(0)
+        expect(pending?.()).toBe(false)
+        current = true
+        expect(pending?.()).toBe(true)
+        source.send('invalid\n\n')
+        await Bun.sleep(0)
+        expect(source.aborted()).toBe(true)
+        expect(pending?.()).toBe(false)
+    } finally { stop() }
 })

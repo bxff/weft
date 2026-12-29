@@ -280,6 +280,7 @@ export class Stream {
     private readonly unsaved = new Map<string, Pick<Save,'writer'|'seq'>>()
     private verifiedEpoch: Uint8Array | null | undefined
     private verifiedView?: Inventory
+    private notice?: { view: Inventory; token: string }
     private fresh?: { commitment: string; parent: Inventory; encoded: string }
     private publishing = false
     private listingBase?: { tag: string; epoch: Uint8Array }
@@ -320,12 +321,21 @@ export class Stream {
     }
 
     matches(key: string) { return key === this.key.key }
-    events(account: string) {
+    events(account: string, displayed?: () => boolean) {
         // A tab can only share wakeups for the same account and stream.
         // Neither a credential nor a raw account ID enters a channel name.
         const id = Vault.id(utf8.encode(string([account, this.relay, this.scope, this.generation])))
+        const c = this.connection
+        const identify = displayed && c.editor && !c.guest && !c.shared && !c.lineage && !c.budget
+        const accept = identify ? 'text/event-stream; weft=revision' : 'text/event-stream'
         return { id, signal: this.signal, open: (signal: AbortSignal) =>
-            this.request(this.path + 'events', { signal, headers: { accept: 'text/event-stream' } }) }
+            this.request(this.path + 'events', { signal, headers: { accept } }),
+            covers: (token: string) => {
+                const view = this.verifiedView
+                return !!identify && !!view && this.last === view && this.notice?.view === view && this.notice.token === token &&
+                    this.verifiedEpoch !== undefined && !this.disagreement && !this.needsRefill && !this.unsaved.size &&
+                    !this.log.held() && !this.log.needs_originals() && this.log.tag() === view.tag && displayed()
+            } }
     }
     get log() { this.signal.throwIfAborted(); return this.state }
     get tag() { return this.last?.tag ?? this.log.tag() }
@@ -430,6 +440,11 @@ export class Stream {
             throw Object.assign(Error('Refresh library access before syncing'), { status: 409 })
         this.generation_ = view.generation
         this.policy = response.headers.get('x-weft-window') === '1'
+        // A wake-up is never a receipt. Associate the hint with this exact
+        // response. Only confirmLocal can make that response eligible.
+        const revision = response.headers.get('x-weft-revision')
+        if (revision && /^(?:0|[1-9]\d{0,15})$/.test(revision) && Number.isSafeInteger(Number(revision)))
+            this.notice = { view, token: `${view.generation}.${revision}.${view.tag}` }
         return view
     }
 
@@ -924,7 +939,12 @@ export class Stream {
     }
 
     private guard<T>(op: () => Promise<T>): Promise<T> {
-        const task = this.serial.then(op)
+        const task = this.serial.then(() => {
+            // Invalidate inside the queue. An earlier pass can still be
+            // finishing when a subsequent, failing request is enqueued.
+            delete this.notice
+            return op()
+        })
         this.serial = task.catch(() => {})
         return task
     }

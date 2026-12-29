@@ -1230,6 +1230,14 @@ test('a PDF gains its first annotation without changing the source or following 
         const first = await a.saveText(root, page, 'First')
         await a.saveText(first, page, 'Second')
         expect(await a.syncEditor()).toEqual([])
+        const echoCovered = async () => {
+            const reply = await fetch(key.relay + '/api/encrypted/v3/' + live + '/inventory',
+                { headers: { authorization: 'Bearer ' + token } })
+            expect(reply.status).toBe(200)
+            const { generation, tag } = await reply.json()
+            return a.events('browser')[0]!.covers([generation, reply.headers.get('x-weft-revision'), tag].join('.'))
+        }
+        expect(await echoCovered()).toBe(true)
         expect(await b.syncEditor()).toEqual([])
         const tip = b.head(live)!
         expect((await b.page(tip, page)).overlay.shapes[0]?.shapeId).toBe('note')
@@ -1261,6 +1269,7 @@ test('a PDF gains its first annotation without changing the source or following 
         const stale = await a.saveText(a.editorTip(), page, 'Offline')
         const held = await a.syncEditor()
         expect(held).toEqual([stale])
+        expect(await echoCovered()).toBe(false)
         const preview = await a.editorHistory(page, held)
         expect(preview.separate).toEqual([stale])
         expect(preview.removed).toEqual([])

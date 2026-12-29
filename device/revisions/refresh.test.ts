@@ -240,6 +240,72 @@ test('fetching an inventory without checking retained receipts cannot authorize 
     expect(await book.pending()).toEqual([])
 })
 
+test('an echo requires verified receipts and a displayed Main revision', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const feed = book.events('browser')[0]!
+    let token = ''
+    f.reply(async (path, response) => {
+        if (!path.endsWith(library + '/inventory')) return
+        const { generation, tag } = await response.clone().json()
+        token = [generation, response.headers.get('x-weft-revision'), tag].join('.')
+    })
+    await book.pull()
+    expect(token).toMatch(/^\d+\.\d+\.[0-9a-f]{64}$/)
+    expect(feed.covers(token)).toBe(false)
+    await book.exchangeEditor()
+    expect(feed.covers(token)).toBe(true)
+    expect(f.library.events('browser').covers(token)).toBe(false)
+    expect(feed.covers(token.replace(/^\d+\./, '100.'))).toBe(false)
+    expect(feed.covers(token.replace(/\.\d+\./, '.100.'))).toBe(false)
+    const first = token
+    const peer = await f.peer.open(f.first)
+    try { await peer.book.updatePageName(peer.tip, page, 'A peer edit') }
+    finally { peer.book.close() }
+    const failed = spyOn(book.main.cache, 'receipts').mockRejectedValueOnce(Error('Interrupted receipt check'))
+    try { await expect(book.pull()).rejects.toThrow('Interrupted receipt check') }
+    finally { failed.mockRestore() }
+    expect(token).not.toBe(first)
+    expect(feed.covers(token)).toBe(false)
+    expect(feed.covers(first)).toBe(false)
+    await book.pull()
+    const target = book.editorUpdate()!
+    expect(target).toBeTruthy()
+    expect(feed.covers(token)).toBe(false)
+    await book.adoptEditor(book.editorTip(), target, book.editorRepair)
+    expect(feed.covers(token)).toBe(false)
+    await book.exchangeEditor()
+    expect(feed.covers(token)).toBe(true)
+    const local = await book.saveText(target, page, 'Unsent')
+    expect(feed.covers(token)).toBe(false)
+    await f.library.publishEditor(f.active, local, AbortSignal.timeout(5000))
+    expect(feed.covers(token)).toBe(false)
+    await book.exchangeEditor()
+    expect(await book.pending()).toEqual([])
+    expect(feed.covers(token)).toBe(true)
+    await f.revoke()
+    await expect(book.exchangeEditor()).rejects.toMatchObject({ status: 401 })
+    expect(feed.covers(token)).toBe(false)
+    await f.authorize()
+    await book.exchangeEditor()
+    expect(feed.covers(token)).toBe(true)
+    let reads = 0
+    f.intercept(async path => {
+        if (path.endsWith(library + '/inventory') && ++reads > 1)
+            throw Object.assign(Error('Generation changed'), { status: 409 })
+    })
+    // The second operation is already queued when the first completes.
+    // Its failure must invalidate the just-completed receipt too.
+    const results = await Promise.allSettled([book.exchangeEditor(), book.pull()])
+    expect(results.map(r => r.status)).toEqual(['fulfilled', 'rejected'])
+    expect(feed.covers(token)).toBe(false)
+    await expect(book.pull()).rejects.toMatchObject({ status: 409 })
+    expect(feed.covers(token)).toBe(false)
+})
+
 test('old relays and queued or unregistered edits use only the normal exchange', async () => {
     await using db = await testDatabase()
     await using f = await writers(db)

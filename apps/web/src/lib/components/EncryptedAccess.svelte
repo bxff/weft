@@ -336,7 +336,8 @@
     let timer: ReturnType<typeof setTimeout> | undefined
     let due = 0
     let visiblePage = $state(!document.hidden)
-    let directoryLive = false, notebookLive = false, pendingHint = false, deferred = false
+    let directoryLive = false, notebookLive = false, deferred = false
+    let pendingHint: boolean | (() => boolean) = false
     // Tabs without a shared listener can consume every HTTP/1 connection
     // with idle watches. Keep a connection for edits by polling instead.
     const listen = $derived(!!navigator.locks?.request && visiblePage && connected && !settings && !managing && !access.localOnly)
@@ -348,14 +349,16 @@
 
     // One possible refresh per burst, not one per connection. Hints received
     // during a poll must still get a turn after its older reads finish.
-    function requestCheck(delay: number) {
+    function requestCheck(delay: number, covered?: () => boolean) {
         if (!access.current() || document.hidden || access.localOnly) return
         if (watchedBook) verification = 'checking'
-        pendingHint = true
-        schedule(delay)
+        pendingHint = covered ?? true
+        if (!background || !covered) schedule(delay)
     }
-    function hint() {
-        if (!pendingHint) requestCheck(editWake)
+    function hint(covered?: () => boolean) {
+        // A second hint may refer to a different edit or the directory.
+        if (pendingHint) pendingHint = true
+        else requestCheck(editWake, covered)
     }
     function pageChanged() {
         pendingPage = true
@@ -365,7 +368,7 @@
 
     $effect(() => {
         if (!listen || !library) return
-        const close = watchChanges([library.events(access.scope.key)], access.signal, hint, live => {
+        const close = watchChanges([library.events(access.scope.key)], access.signal, () => hint(), live => {
             directoryLive = live
             if (!live) schedule()
         })
@@ -375,8 +378,8 @@
         void watchedBranch
         if (!listen || !watchedBook) return
         nextPageProbe = 0
-        const close = watchChanges(watchedBook.events(access.scope.key), access.signal, () => {
-            hint()
+        const close = watchChanges(watchedBook.events(access.scope.key), access.signal, covered => {
+            hint(covered)
             pageChanged()
         }, live => {
             notebookLive = live
@@ -760,6 +763,12 @@
         }
         if (!held || signal.aborted || !access.current() || book !== session?.book) return
         const caughtUp = !book.editorUpdate()
+        // The relay can announce our own save while its inventory is in
+        // flight. Only a successful, displayed exchange can consume it.
+        if (caughtUp && !held.length && !branch && typeof pendingHint === 'function' && pendingHint()) {
+            pendingPage = false
+            pendingHint = false
+        }
         if (!pendingHint && caughtUp) verification = undefined
         status = book.main.disagreement
             ? 'These saves produced different pages on two devices. Weft kept both sets of edits and will check again.'

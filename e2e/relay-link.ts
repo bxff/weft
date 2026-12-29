@@ -9,7 +9,7 @@ export async function relayLink(origin: string) {
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('Private relay required')
     const port = Number(new URL(origin).port)
     const sockets = new Set<Socket>()
-    let received = 0
+    let received = 0, sent = 0
     let halfRTT = 0, offline = false, bytesPerMs = Infinity
     function forward(source: Socket, target: Socket) {
         let finish = 0, queued = 0
@@ -18,6 +18,7 @@ export async function relayLink(origin: string) {
             // Assign arrival times at ingress. Serializing both propagation
             // and transmission per TCP chunk would invent one RTT per 64 KiB.
             if (source.remotePort === port) received += chunk.length
+            else sent += chunk.length
             const due = finish = Math.max(finish, performance.now() + halfRTT) + chunk.length / bytesPerMs
             queued += chunk.length
             if (queued >= 2 << 20) source.pause()
@@ -47,6 +48,7 @@ export async function relayLink(origin: string) {
     const address = server.address()
     if (!address || typeof address === 'string') throw Error('Missing test port')
     return {
+        sentBytes: () => sent,
         receivedBytes: () => received,
         origin: 'http://127.0.0.1:' + address.port,
         shape(rttMs: number, kbps: number) {
