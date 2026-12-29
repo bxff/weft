@@ -98,6 +98,7 @@ if (values.replay === undefined) instrument(textMode);
 const { Pen } = await import("@weft/rm-format");
 const { explorer, shrink } = await import("./scenes");
 const { rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProInk } = await import("@weft/rm-ink/paper-pro");
+const { paintReturnedInk, returnSurface } = await import("../../src/lib/tldraw/return-ink");
 if (replay?.strokes.some(({ line, argb }) => !supportsPaperProInk(line.tool, line.color, argb)))
   throw Error("Unsupported replay stroke");
 const { compiledInk } = await import("@weft/rm-ink/paper-pro/compiled");
@@ -107,7 +108,7 @@ const paint = compiledInk(
   ),
 );
 
-function check({ strokes, camera }: Scene) {
+function check({ strokes, camera }: Scene, frame?: TextFrame) {
   const { width, height } = camera;
   const expected = rasterizePaperProInk(strokes, camera);
   const middle = height >> 1;
@@ -162,6 +163,33 @@ function check({ strokes, camera }: Scene) {
   const changed = rasterizePaperProInk(strokes, camera, background({ left: 0, top: 0, right: width, bottom: height }));
   const repaint = crop("repaint", changed, background(second), second);
   if (repaint) return repaint;
+  if (frame?.bounds && camera.scale === 1) {
+    // Exercise both sides of a movable seam on a bounded surface. Build
+    // the control directly from the page placement and the text anchor.
+    const view = { ...camera, landscape: true };
+    const bounds = {
+      left: second.left - view.x, top: second.top - view.y,
+      right: second.right - view.x, bottom: second.bottom - view.y,
+    };
+    const area = returnSurface(bounds, view);
+    if (!area) return { mode: "missing return surface" };
+    const local = strokes.map(({ line, argb }) => ({
+      argb, line: {
+        ...line,
+        grainOrigin: { dx: frame.dx - bounds.left, dy: frame.dy - bounds.top },
+        points: line.points.map(p => ({ ...p, x: p.x - bounds.left, y: p.y - bounds.top })),
+      },
+    }));
+    const blank = background({ left: 0, top: 0, right: width, bottom: height });
+    const control = rasterizePaperProInk(strokes, view, blank.slice());
+    const w = second.right - second.left, h = second.bottom - second.top;
+    const column = rasterizePaperProInk(local, { ...view, x: 0, y: 0, width: w, height: h }, background(second));
+    for (let y = 0; y < h; y++) control.set(column.subarray(y * w * 4, (y + 1) * w * 4),
+      ((y + second.top) * width + second.left) * 4);
+    paintReturnedInk(strokes, view, blank, area);
+    const difference = compare("returned ink", control, blank);
+    if (difference) return difference;
+  }
   if (strokes.length > 1) {
     // Cover previews read a new opaque RGBA buffer between native batches.
     // With no intervening paint, every split must preserve the ordered result.
@@ -306,13 +334,15 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
   if (pages) mkdirSync(pages);
   resetHits();
   let covered = 0, textCovered = 0, editCovered = 0, frames = 0, declinedDeletes = 0;
+  const textPaths = { layout: 0, glyphs: 0, browserFallback: 0, unsupported: 0 };
   for (let i = 0; i < (replay ? 1 : runs); i++) {
     const scene = replay ?? draw(corpus);
     let last: TextFrame | undefined;
-    const issue = inspectHistory(scene, pages ? (s, frame) => {
-      last = frame;
-      return check(s);
-    } : check, () => { declinedDeletes++ });
+    const issue = inspectHistory(scene, (s, frame) => {
+      if (pages) last = frame;
+      textPaths[frame.textPath]++;
+      return check(s, frame);
+    }, () => { declinedDeletes++ });
     const feedback = replay ? undefined : record();
     if (issue) {
       const small = replay ?? reduceText(scene, c => inspectHistory(c, check)?.mode === issue.mode);
@@ -355,7 +385,7 @@ async function runText(replay?: TextScene & Origin & { profile?: string }) {
     ? `Replay matched with ${declinedDeletes} declined deletion${declinedDeletes === 1 ? "" : "s"}`
     : "Replay matched";
   console.log(replay ? result : JSON.stringify({
-    seed, runs, frames, declinedDeletes, fresh: values.fresh, covered, ...functionSummary(), textCovered, editCovered, parents: corpus.length, profile,
+    seed, runs, frames, textPaths, declinedDeletes, fresh: values.fresh, covered, ...functionSummary(), textCovered, editCovered, parents: corpus.length, profile,
   }));
 }
 

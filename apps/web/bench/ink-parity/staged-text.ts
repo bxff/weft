@@ -1,6 +1,7 @@
 // A small invented face. Load it in an isolated process so the rest of
 // the test suite continues to exercise the open web fonts.
 import assert from "node:assert/strict";
+import { spyOn } from "bun:test";
 
 const widths = { A: .5, X: .5, f: .4, i: .25, fi: .6, ffi: .8, é: .625, o: .5, "-": .25, "•": .25 };
 const profile = {
@@ -71,11 +72,45 @@ assert.deepEqual(frames, [
 // A shaped cluster can have a different outline and baseline from the
 // single Unicode character at its start. Use deliberately distinct values.
 const { rowProvider } = await import("../../src/lib/tldraw/native-row-provider");
-const { prepareNotesTextPaint, sameNotesPaint } = await import("../../src/lib/tldraw/native-notes-text");
+const notes = await import("../../src/lib/tldraw/native-notes-text");
+const { prepareNotesTextPaint, sameNotesPaint } = notes;
 const { paragraphsToRichText } = await import("../../src/lib/tldraw/device-text-richtext");
 const { RM_SCALE } = await import("@weft/rm-ink/pure");
 const { END_MARKER } = await import("@weft/rm-format");
 const config = { fontBase: "", wasmUrl: "", faces: ["test"], decorations: true as const, glyphIds: true as const };
+const setup = spyOn(notes, "notesRasterSetup").mockReturnValue({ ...config, faces: ["regular"] });
+for (const [style, mode] of [
+  [1, "native glyphs"], [1, "paint origin"], [1, "unexpected glyph path"],
+  [5, "native markers"], [6, "native decorations"], [7, "native decorations"],
+] as const) {
+  const run = () => inspectHistory({ tool: Pen.PENCIL_2, scale: 1, history: [
+    { op: "type", at: 0, text: "A" }, { op: "style", at: 0, style, size: 0, indent: null },
+  ] }, () => undefined);
+  assert.equal(run(), undefined);
+  const changed = spyOn(notes, "prepareNotesTextPaint").mockImplementation((...args) => {
+    const paint = prepareNotesTextPaint(...args)!;
+    if (mode === "native glyphs") paint.glyphs[0]!.font = "bold";
+    if (mode === "paint origin") paint.textOrigin.x++;
+    if (mode === "unexpected glyph path") paint.browserGlyphs.push({ ...paint.glyphs[0]!, path: "M0 0H10" });
+    if (style === 5) paint.glyphs = paint.glyphs.filter(g => !g.marker);
+    if (style === 6 || style === 7) paint.boxes.pop();
+    return paint;
+  });
+  assert.equal(run()?.mode, mode);
+  changed.mockRestore();
+}
+rowProvider.rows = (_, m) => [{
+  start: 0, end: 1, top: 0, baseline: m.baselineInk, height: m.lineStrideInk, advance: 16,
+  carets: [[0, 4], [1, 20]], glyphs: [],
+}];
+assert.equal(inspectHistory({
+  tool: Pen.PENCIL_2, scale: 1, history: [{ op: "type", at: 0, text: "A" }],
+}, () => undefined)?.mode, "empty shaped row");
+assert.equal(inspectHistory({
+  tool: Pen.PENCIL_2, scale: 1, history: [{ op: "type", at: 0, text: "\u3164" }],
+}, () => undefined), undefined);
+setup.mockRestore();
+
 const shape = (style: number) => ({
   x: 0, y: 0, opacity: 1, rotation: 0, meta: {},
   props: { w: 500 * RM_SCALE, richText: paragraphsToRichText([

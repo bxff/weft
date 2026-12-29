@@ -1,4 +1,5 @@
 import { inkBitmapWriter, presentOnSheet } from './ink-bitmap'
+import { paintReturnedInk, returnSurface } from './return-ink'
 import { hasPaperProGrain, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import { PenColor, type Line } from '@weft/rm-format'
 import { PAPER_PRO_SCREEN_WIDTH } from '@weft/rm-ink/sheet'
@@ -340,7 +341,8 @@ async function onInkRequest(data: RasterRequest) {
         if (notes) {
             const clip = nativeNotesViewport(camera).clip
             const viewKey = JSON.stringify([camera, clip])
-            const retain = data.retain && !notes.browserGlyphs.length ? {
+            const repaint = visible.length ? returnSurface(notes.repaint, camera) : undefined
+            const retain = !repaint && data.retain && !notes.browserGlyphs.length ? {
                 id,
                 baseId: noteBase && noteBase.inkRevision === inkRevision &&
                     noteBase.viewKey === viewKey && noteBase.id === data.retain.baseId ? noteBase.id : undefined,
@@ -350,7 +352,10 @@ async function onInkRequest(data: RasterRequest) {
             const inkStarted = performance.now()
             noteBase = retain ? {id, inkRevision, viewKey} : undefined
             if (frame) {
-                if (data.retain) {
+                if (repaint) {
+                    retainedInk = undefined
+                    paintReturnedInk(visible, camera, frame.data, repaint)
+                } else if (data.retain) {
                     if (!retainedInk || retainedInk.revision !== inkRevision || retainedInk.viewKey !== viewKey) {
                         retainedInk = {revision: inkRevision, viewKey, paint: retainPaperProInk(visible, camera)}
                     }

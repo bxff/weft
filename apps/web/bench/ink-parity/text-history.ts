@@ -12,7 +12,7 @@ import { RefResolver } from "@weft/sync-engine";
 import { applyOps } from "../../../../packages/sync-engine/src/apply-ops";
 import { addInkGroup } from "../../../../fixtures/text-group";
 import { buildSvgLines } from "../../src/lib/tldraw/device-text-svg";
-import { notesRasterSetup, notesTextOrigin, prepareNotesTextPaint } from "../../src/lib/tldraw/native-notes-text";
+import { notesRasterSetup, notesTextOrigin, prepareNotesTextPaint, returnTextBounds } from "../../src/lib/tldraw/native-notes-text";
 import { nativeFontProfile, PROFILE_SERIF } from "../../src/lib/tldraw/native-font-profile";
 import {
   canvasMeasure, columnWidthInk, layoutText, metricsFor,
@@ -31,20 +31,21 @@ const index = (n: number, length: number) =>
   Math.max(0, Math.min(length - 1, n < 0 ? length + n : n));
 const missing = crdtId(1, 12345678);
 
-function points(x: number, y: number) {
+function points(x: number, y: number, ink: TextScene["ink"]) {
   return [0, 5, 10].map((d) => ({
     x: Math.fround(x + d), y: Math.fround(y + (d === 5 ? 5 : 0)),
-    speed: 60, pressure: 120, direction: 0, width: 40,
+    speed: ink?.speed ?? 60, pressure: ink?.pressure ?? 120, direction: 0, width: d ? 40 : ink?.tipWidth ?? 40,
   }));
 }
 
-function page({ tool, range, peer }: TextScene, split: boolean) {
+function page({ tool, ink, range, peer }: TextScene, split: boolean) {
   const doc = RmDocument.empty(authorUuid);
   createRootText(doc);
   const group = addInkGroup(doc, authorUuid);
   doc.appendLine({
     kind: "line", tool, color: tool === Pen.HIGHLIGHTER_2 ? PenColor.YELLOW : PenColor.BLACK,
-    thicknessScale: 1, startingLength: 0, points: points(464, 0), timestamp: END_MARKER, moveId: null,
+    thicknessScale: 1, startingLength: Math.fround(ink?.startingLength ?? 0), points: points(464, 0, ink),
+    timestamp: END_MARKER, moveId: null,
   }, { authorUuid, parentId: group.nodeId });
   apply(doc, { op: "anchor", target: "end", x: -464, type: 2 }, false);
   if (!range && !peer) return doc;
@@ -209,11 +210,20 @@ function paintedOrigin(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>,
   let at = Math.min(Math.max(0, visible - 1), chars.slice(0, target).filter(c => !c.deleted).length);
   // A discretionary hyphen painted at an explicit break has no advance
   // for the newline anchor. A literal hyphen still takes its full width.
-  if (input[at] === "\n" && input[at - 1] === "\u00ad") at--;
+  const beforeDash = input[at] === "\n" && input[at - 1] === "\u00ad";
+  if (beforeDash) at--;
   for (const [i, line] of lines.entries()) {
     const last = lines[i + 1]?.source.paragraph !== line.source.paragraph;
     const length = line.source.to - line.source.from;
     if (at < length || (last && at === length)) {
+      // The SVG runs carry fallback advances. A shaped line instead uses
+      // paragraph-relative UTF-16 stops, including its own trailing stop.
+      if (line.shaped) {
+        const column = line.source.from + at + Number(beforeDash);
+        const stop = line.shaped.carets.find(([offset]) => offset >= column);
+        if (!stop) throw Error("Shaped line is missing its caret");
+        return origin(stop[1], line.y);
+      }
       // Distinct letters painted at one origin share the glyph advance.
       // A clock within one grapheme instead snaps to its far edge.
       const xs = new Map<number, number>();
@@ -249,6 +259,8 @@ function paintedOrigin(doc: RmDocument, lines: ReturnType<typeof buildSvgLines>,
 export type TextFrame = Readonly<{
   doc: RmDocument; saved: RmDocument; paragraphs: readonly TextParagraph[];
   lines: ReturnType<typeof buildSvgLines>; attached: boolean; dx: number; dy: number;
+  textPath: "layout" | "glyphs" | "browserFallback" | "unsupported";
+  bounds: ReturnType<typeof returnTextBounds>;
 }>;
 type Check = (s: Scene, frame: TextFrame) => { mode: string } | undefined;
 
@@ -293,6 +305,8 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
     return field === 3 ? { ...p, sizeCode: undefined } : { ...p, indentLevel: undefined };
   });
   const layout = layoutText(paragraphs, text.width, measure);
+  const bounds = returnTextBounds(text, layout.bottomInk);
+  if (!same(bounds, returnTextBounds(reopened, layout.bottomInk))) return { mode: "reopened column repaint" };
   const edited = live.refresh();
   const shape = live.column();
   const width = columnWidthInk(shape.props.w);
@@ -318,7 +332,9 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
       if (unwrapped <= Math.max(1, width - x - DEVICE_TEXT_RIGHT_MARGIN_INK))
         return { mode: "unnecessary wrap", paragraph: i, width, unwrapped };
     }
-    if (cut !== undefined && p.wordsOnlyFrom !== cut && sameBreaks(str, cut)) {
+    // A shaped suffix can start with a different joining form once the
+    // preceding text is removed, even with identical break opportunities.
+    if (cut !== undefined && !p.glyphRows && p.wordsOnlyFrom !== cut && sameBreaks(str, cut)) {
       let skip = cut;
       const spans = source.spans.flatMap(span => {
         const text = span.text.slice(skip);
@@ -352,9 +368,16 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
         return { mode: "list marker", row, marker: line.marker, checkbox: line.checkbox };
       if (line.runs.map(r => r.text).join("") !== str.slice(from, to).replace(/\u00ad$/, "-"))
         return { mode: "glyphs", row };
-      if (source.spans.length === 1 && /^[A-Za-z0-9 ]*[A-Za-z0-9\u00ad]$/.test(str.slice(from, to)) &&
-          line.source.penEnd !== line.endX)
-        return { mode: "painted width", row, expected: line.endX, actual: line.source.penEnd };
+      if (source.spans.length === 1 && /^[A-Za-z0-9 ]*[A-Za-z0-9\u00ad]$/.test(str.slice(from, to))) {
+        // The fallback SVG pen can omit kerning against the next row's first
+        // glyph. A native LTR row ends at its last caret, except for a
+        // discretionary dash whose ink extends beyond the hidden clock.
+        const compareEnd = !line.shaped ||
+          (str[to - 1] !== "\u00ad" && !/[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(str));
+        const end = line.shaped ? line.shaped.carets.find(([offset]) => offset === to)?.[1] : line.source.penEnd;
+        if (compareEnd && end !== line.endX)
+          return { mode: "painted width", row, expected: line.endX, actual: end };
+      }
       if (line.y !== y || line.top !== top || line.bottom !== top + height ||
         line.emInk !== m.emInk || line.endX !== x + p.lineWidthsInk[j]!)
         return { mode: "line box", row, width, expected: [x + p.lineWidthsInk[j]!, y], actual: [line.endX, line.y] };
@@ -362,28 +385,71 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
   }
   if (row !== lines.length || (row && layout.bottomInk !== lines.at(-1)!.bottom)) return { mode: "height" };
   const raster = notesRasterSetup();
+  let textPath: TextFrame["textPath"] = "layout";
   if (raster && row) {
     const caret = checkCarets(shape, width, lines.map(l => l.y));
     if (caret) return caret;
-    const paint = prepareNotesTextPaint(shape, raster);
+    const paint = prepareNotesTextPaint(shape, raster, text);
+    if (paint && !same(bounds, paint.repaint)) return { mode: "column repaint" };
+    // A missing paint must not quietly turn a native run into a layout test.
+    // Older profiles explicitly opt out of shaped rows and decorations.
+    if (!paint) {
+      const unsupported = lines.some(l => (!raster.glyphIds && l.shaped) ||
+        (!raster.decorations && (l.strike || l.checkbox?.checked)));
+      if (!unsupported) return { mode: "missing native paint" };
+      textPath = "unsupported";
+    }
     if (paint) {
+      if (paint.textOrigin.x !== text.posX || paint.textOrigin.y !== text.posY)
+        return { mode: "paint origin", expected: origin, actual: paint.textOrigin };
+      if (lines.some(l => l.shaped && !l.shaped.glyphs.length &&
+          l.runs.some(r => /(?!\p{Default_Ignorable_Code_Point})[\p{L}\p{N}]/u.test(r.text))))
+        return { mode: "empty shaped row" };
+      textPath = paint.browserGlyphs.length ? "browserFallback" : "glyphs";
+      // Compare against the SVG rows. Markers use the paragraph face even
+      // when the first run is bold or uses a taller fallback.
+      const markers: typeof paint.glyphs = [];
+      const boxes: [number, number, number, number | undefined, boolean][] = [];
+      // Keep the measured ink-unit offsets independent of the painter.
+      const strikeWidth = 1.59375, strikeRise = 9.864583;
+      for (const l of lines) {
+        const m = l.marker;
+        if (m) Array.from(m.text).forEach((ch, i) => markers.push({
+          ch, marker: true, font: l.family.includes(PROFILE_SERIF) ? "serif" : "regular",
+          em: l.emInk, x: m.xs?.[i] ?? m.x, y: (m.baseline ?? l.y) + 0.40625,
+        }));
+        if (l.checkbox) boxes.push([l.checkbox.x, l.top + 26 / 3, 80 / 3, undefined, l.checkbox.checked]);
+        if (l.strike) {
+          const size = Math.floor(l.strike.x1) - l.strike.x0;
+          if (size > 0) boxes.push([l.strike.x0, l.y - strikeRise - strikeWidth / 2, size, strikeWidth, false]);
+        }
+      }
+      if (!same(markers, paint.glyphs.filter(g => g.marker))) return { mode: "native markers" };
+      const actual = paint.boxes.map(b => [b.x, b.y, b.size, b.height, b.checked ?? false]);
+      if (!same(boxes, actual)) return { mode: "native decorations", expected: boxes, actual };
       const expected = lines.flatMap(l => l.shaped
         ? l.shaped.glyphs.map(g => [g.ch, g.x, l.y + g.dy, l.emInk, true, g.font, g.glyphId])
         : l.runs.flatMap(r => {
+        const serif = l.family.includes(PROFILE_SERIF);
+        const font = [serif && "serif", (r.bold || l.weight === 700) && "bold", r.italic && "italic"]
+          .filter(Boolean).join("-") || (l.weight === 500 ? "medium" : "regular");
         const chars = r.xs.length === 1 ? [r.text] : Array.from(r.text);
         return r.xs.map((x, i) => {
           const ch = chars[i]!;
           // Match a single positioned cluster to its mapped character.
           // Do not fold unrelated characters or alter source clock counts.
-          const ligature = !l.family.includes(PROFILE_SERIF) && ["ﬁ", "ﬂ"].find(c => c.normalize("NFKD") === ch);
+          const ligature = !serif && ["ﬁ", "ﬂ"].find(c => c.normalize("NFKD") === ch);
           const composed = ch.normalize("NFC");
           const native = ligature || (/^[ -~]$/.test(ch) && ch) || (/^[À-ÿ]$/.test(composed) && composed);
-          return [native || ch, x, l.y, l.emInk, !!native];
+          return [native || ch, x, l.y, l.emInk, !!native, font];
         });
       }));
       const positions = paint.glyphs.filter(g => !g.marker).map(g => g.glyphId === undefined
-        ? [g.ch, g.x, g.y, g.em, true] : [g.ch, g.x, g.y, g.em, true, g.font, g.glyphId]);
-      for (const g of paint.browserGlyphs) if ("ch" in g) positions.push([g.ch, g.x, g.y, g.em, false]);
+        ? [g.ch, g.x, g.y, g.em, true, g.font] : [g.ch, g.x, g.y, g.em, true, g.font, g.glyphId]);
+      for (const g of paint.browserGlyphs) {
+        if ("path" in g || !("ch" in g)) return { mode: "unexpected glyph path" };
+        positions.push([g.ch, g.x, g.y, g.em, false, g.font]);
+      }
       // The worker separates native glyphs and browser fallbacks.
       if (!same(expected.sort(), positions.sort())) return { mode: "native glyphs" };
     }
@@ -411,7 +477,7 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
   const p = s.points[0]!;
   const camera = { scale, rasterScale: scale, width: 61, height: 53,
     x: 21 - Math.round(p.x * scale), y: 18 - Math.round(p.y * scale) };
-  return check({ strokes, camera }, { doc, saved, lines, paragraphs: stored, attached, dx, dy });
+  return check({ strokes, camera }, { doc, saved, lines, paragraphs: stored, attached, dx, dy, textPath, bounds });
 }
 
 // A copy intentionally has a different timestamp and move ID.

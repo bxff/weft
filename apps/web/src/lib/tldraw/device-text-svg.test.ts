@@ -10,6 +10,45 @@ import {
 } from '@weft/rm-format'
 import { paragraphsToRichText, richTextToLines } from './device-text-richtext'
 import { buildSvgLines } from './device-text-svg'
+import { rowProvider } from './native-row-provider'
+
+test('a native row break inside a fallback cluster retains each source unit once', () => {
+    const original = rowProvider.rows
+    try {
+        rowProvider.rows = (_, m) => [0, 2].map((start, i) => ({
+            start, end: i ? 3 : 2, top: i * m.lineStrideInk, baseline: i * m.lineStrideInk + m.baselineInk,
+            height: m.lineStrideInk, advance: 20, carets: [], glyphs: [],
+        }))
+        const spans = [{ text: 'A日\u0301', bold: false, italic: false }]
+        const rich = paragraphsToRichText([{ style: 1, startId: crdtId(0, 0), spans }])
+        const lines = buildSvgLines(rich, 64)
+        expect(lines.map(line => line.runs.map(r => r.text).join(''))).toEqual(['A日', '\u0301'])
+        expect(lines.map(line => [line.source.from, line.source.to])).toEqual([[0, 2], [2, 3]])
+    } finally {
+        if (original) rowProvider.rows = original
+        else delete rowProvider.rows
+    }
+})
+
+test('an explicit size overrides the legacy bold style for native rows', () => {
+    const original = rowProvider.rows
+    const calls: (number | undefined)[][] = []
+    try {
+        rowProvider.rows = (p, m) => { calls.push([p.style, p.sizeCode, m.emInk]); return undefined }
+        const spans = [{ text: 'Bold', bold: true, italic: true }]
+        const rich = paragraphsToRichText([
+            { style: 3, startId: crdtId(0, 0), spans },
+            { style: 3, startId: crdtId(0, 1), sizeCode: 2, spans },
+            { style: 4, startId: crdtId(0, 2), sizeCode: 2, spans },
+        ])
+        const lines = buildSvgLines(rich, 936)
+        expect(calls).toEqual([[3, undefined, 36], [1, 2, 36], [1, 2, 36]])
+        expect(lines.some(line => !!line.marker)).toBe(false)
+    } finally {
+        if (original) rowProvider.rows = original
+        else delete rowProvider.rows
+    }
+})
 
 describe('native imported indentation before editing', () => {
     const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'

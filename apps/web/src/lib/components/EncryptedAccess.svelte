@@ -31,6 +31,7 @@
     import { loadNotebookEditor } from '../loadNotebookEditor'
     import { NotebookPdf, inspectPdf } from '../pdf-render'
     import type { NotebookPage } from '../tldraw/controller'
+    import { PageTurns } from '../tldraw/page-turn'
     import { onDestroy, onMount, tick, untrack } from 'svelte'
     import { pushState, replaceState } from '$app/navigation'
     import { place } from '$lib/library-link'
@@ -285,6 +286,7 @@
     const originalPaused = $derived(originalUnavailable(preview))
     let retained = $state.raw<{ canvas: NotebookPage; revision: string; page: string }>()
     let tools: NonNullable<NotebookPage['tools']> = {}
+    let turns = new PageTurns()
     let menuTarget = $state<HTMLSpanElement>()
     let draftTarget = $state<HTMLDivElement>()
     let canvas = $state.raw<NotebookPage>()
@@ -753,6 +755,7 @@
         verification = undefined
         session = canvas = preview = retained = undefined
         tools = {}
+        turns = new PageTurns()
         recovered = []
         hiddenShapes = []
         displayed = ''
@@ -851,6 +854,7 @@
             : retained?.canvas === view ? retained.revision : journal.revision
         const view: NotebookPage = {
             preview: !!history || inspecting, paper,
+            returned: !history && !inspecting && turns.visit(order, next),
             tools: history || inspecting ? undefined : tools,
             camera: history || inspecting ? undefined : nav.camera(page),
             templates: journal.template && owner ? {
@@ -1312,6 +1316,7 @@
         const selected = id && (await manager.list(true)).find(row => row.id === id)
         if (book !== session?.book || !access.current()) throw Error('Page closed')
         branch = selected || undefined
+        turns = new PageTurns()
         pdf.close()
     }
 
@@ -1330,7 +1335,10 @@
                 branch = manager.current ? (await manager.list(true)).find(row => row.id === manager.current) : undefined
                 if (manager.current && !branch) throw Error('Page link unavailable')
                 if (switched || !preview && book.editorTip() !== displayed) {
-                    if (switched) pdf.close()
+                    if (switched) {
+                        turns = new PageTurns()
+                        pdf.close()
+                    }
                     status = ''
                     await readPage()
                 }
@@ -1426,6 +1434,7 @@
             timer = undefined
             if (!library) {
                 canvas = undefined
+                turns = new PageTurns()
                 pdf.close()
                 return
             }

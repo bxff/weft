@@ -52,6 +52,7 @@ import {
 } from '@weft/sync-engine'
 import {
     decodeRmPointData,
+    encodeRmPointData,
     readRmPointData,
     penToBrush,
     penColorName,
@@ -76,6 +77,7 @@ import {
     PenColor,
     type Line,
     type SceneLineItemBlock,
+    type RmDocument,
     type CrdtId,
     type GlyphRange,
     type SceneItem,
@@ -159,17 +161,46 @@ function isTranslation(xf: Mat) {
     return xf.a === 1 && xf.d === 1 && xf.b === 0 && xf.c === 0
 }
 
-function copyPositions(shape: TLDrawShape, xf: Mat, line: Line, binding: InkBinding) {
+// Only v1 stores angle and pressure as floats. Their conversion to display
+// units needs more precision than rmPointData's Float32 fields. Speed and
+// width scale by four, so the existing fields retain those values exactly.
+type V1Copy = { min: 0 | 1; directionPressure: number[] }
+
+function v1Sources(doc: RmDocument) {
+    // A save can reparse the page without changing an existing shape.
+    const sources = new Map<string, 0 | 1>()
+    const resolver = new RefResolver(doc)
+    for (const block of doc.blocks) {
+        if (block.type !== 'sceneLineItem' || !block.line || block.deletedLength || block.version.current !== 1) continue
+        const { min } = block.version
+        const ref = resolver.toRef(block.itemId)
+        if (ref && (min === 0 || min === 1) && canTranslateInk(block)) sources.set(itemRefKey(ref), min)
+    }
+    return sources
+}
+
+// A partial stroke starts partway through the brush texture. Bind that
+// distance to the exact geometry, keeping older zero-offset copies valid.
+function positionCheck(shape: TLDrawShape, x: number, y: number, xy: number[], startingLength: number, v1?: V1Copy) {
+    const fields = [shape.props.segments[0]!.path, x, y, xy]
+    if (startingLength) fields.push(startingLength)
+    if (v1) fields.push(v1.min, v1.directionPressure, String(shape.meta.rmPointData))
+    return getHashForObject(fields)
+}
+
+function copyPositions(shape: TLDrawShape, xf: Mat, line: Line, binding: InkBinding, min: 0 | 1 | undefined) {
     if (!isTranslation(xf) || binding.x === undefined || binding.y === undefined ||
         binding.path !== shape.props.segments[0]!.path) return
+    if (min !== undefined && shape.meta.rmPointData !== encodeRmPointData(line.points)) return
     const { dx, dy } = shapeAnchor(shape)
     const tx = (xf.e - binding.x) / RM_SCALE
     const ty = (xf.f - binding.y) / RM_SCALE
     const xy = line.points.flatMap(p => [Math.fround(p.x + tx) + dx, Math.fround(p.y + ty) + dy])
     // Detect stale samples if another editor changes the selection. The
     // segment is already in props, so don't send its full path twice.
-    const check = getHashForObject([shape.props.segments[0]!.path, xf.e, xf.f, xy])
-    return { x: xf.e, y: xf.f, xy, check }
+    const v1 = min !== undefined ? { min, directionPressure: line.points.flatMap(p => [p.direction, p.pressure]) } : undefined
+    const check = positionCheck(shape, xf.e, xf.f, xy, line.startingLength, v1)
+    return { x: xf.e, y: xf.f, xy, startingLength: line.startingLength, ...(v1 && { v1 }), check }
 }
 
 function readPositions(shape: TLDrawShape, count: number) {
@@ -177,9 +208,21 @@ function readPositions(shape: TLDrawShape, count: number) {
     if (!data || typeof data !== 'object' || Array.isArray(data) ||
         typeof data.x !== 'number' || typeof data.y !== 'number' ||
         !Number.isFinite(data.x) || !Number.isFinite(data.y) || !Array.isArray(data.xy) ||
-        data.xy.length !== 2 * count || !data.xy.every(v => typeof v === 'number' && Number.isFinite(Math.fround(v))) ||
-        data.check !== getHashForObject([shape.props.segments[0]!.path, data.x, data.y, data.xy])) return
-    return { x: data.x, y: data.y, xy: data.xy as number[] }
+        data.xy.length !== 2 * count || !data.xy.every(v => typeof v === 'number' && Number.isFinite(Math.fround(v)))) return
+    const startingLength = data.startingLength === undefined ? 0 : data.startingLength
+    const xy = data.xy as number[]
+    let v1: V1Copy | undefined
+    if (data.v1 !== undefined) {
+        const record = data.v1
+        if (!record || typeof record !== 'object' || Array.isArray(record) ||
+            (record.min !== 0 && record.min !== 1) || !Array.isArray(record.directionPressure) ||
+            record.directionPressure.length !== 2 * count ||
+            !record.directionPressure.every(v => typeof v === 'number' && Number.isFinite(Math.fround(v)))) return
+        v1 = { min: record.min, directionPressure: record.directionPressure as number[] }
+    }
+    if (typeof startingLength !== 'number' || !Number.isFinite(Math.fround(startingLength)) ||
+        data.check !== positionCheck(shape, data.x, data.y, xy, startingLength, v1)) return
+    return { x: data.x, y: data.y, xy, startingLength, ...(v1 && { v1 }) }
 }
 
 // One gesture can update content, opacity and paint order together. Retain
@@ -239,6 +282,7 @@ function plainParagraph(line: RichLine) {
 }
 
 export interface NotebookPage {
+    returned?: boolean
     tools?: {
         saved?: Pick<TLInstance, 'stylesForNextShape' | 'opacityForNextShape' | 'isToolLocked'> & { tool: string }
     } | undefined
@@ -1250,6 +1294,13 @@ export class StudioController {
         return this.paintColors.values
     }
 
+    returnedPageText() {
+        // A live TipTap draft can wrap differently from the saved text.
+        if (!this.opts.notebook.returned || this.editor.getEditingShapeId() === 'shape:device-text' ||
+            this.textCommands.length || this.deviceTextConflict?.editable) return
+        return this.session.visibleText
+    }
+
     hasBlankInkPage(): boolean {
         return this.opts.notebook.journal.source?.fileIndex == null
     }
@@ -1269,12 +1320,13 @@ export class StudioController {
         if (!content.shapes.some(plainStroke)) return content
         const keys = new Map<TLShapeId, string>()
         for (const [key, id] of this.inkShapes) keys.set(id, key)
+        const sources = v1Sources(this.session.document)
         const shapes = content.shapes.map(shape => {
             const key = keys.get(shape.id)
             if (!key || !plainStroke(shape)) return shape
             const line = this.inkLineSources.get(key)
             const binding = this.inkShapeOff.get(key)
-            const positions = line && binding && copyPositions(shape, this.editor.getShapePageTransform(shape), line, binding)
+            const positions = line && binding && copyPositions(shape, this.editor.getShapePageTransform(shape), line, binding, sources.get(key))
             return positions ? { ...shape, meta: { ...shape.meta, weftPositions: positions } } : shape
         })
         return { ...content, shapes }
@@ -3111,6 +3163,7 @@ export class StudioController {
         for (const sh of this.session.currentOverlay.shapes)
             for (const part of sh.rendered) for (const i of part.items) referenced.add(itemRefKey(i))
         const items: InkTransform[] = []
+        let sources: ReturnType<typeof v1Sources> | undefined
         const lines = new Map<string, SceneLineItemBlock>()
         if (moves.size > 1) for (const block of doc.blocks) {
             if (block.type === 'sceneLineItem') lines.set(crdtIdKey(block.itemId), block)
@@ -3170,7 +3223,7 @@ export class StudioController {
             const rm = meta.rmPointData ? decodeRmPointData(meta.rmPointData) : []
             const orig = block?.line?.points ?? (restore?.source.kind === 'line' ? restore.source.points : rm)
             if (!orig.length) continue
-            let positions: { x: number; y: number; xy: number[] } | undefined
+            let positions: ReturnType<typeof readPositions>
             if (!key && plainStroke(shape) && isTranslation(xf) && rel.length === orig.length) {
                 if (restore?.source.kind === 'line') {
                     const binding = this.erased.get(shapeId)?.binding
@@ -3190,11 +3243,14 @@ export class StudioController {
                     const src = typeof from === 'string' && isShapeId(from) && this.editor.getShape(from)
                     const sourceKey = src && keyByShape.get(src.id)
                     if (!positions && src && plainStroke(src) && sourceKey &&
+                        src.meta.rmPointData === shape.meta.rmPointData &&
                         src.props.segments[0]!.path === shape.props.segments[0]!.path) {
                         const line = this.inkLineSources.get(sourceKey)
                         const binding = this.inkShapeOff.get(sourceKey)
-                        if (line?.points.length === rel.length && binding)
-                            positions = copyPositions(src, this.editor.getShapePageTransform(src), line, binding)
+                        if (line?.points.length === rel.length && binding) {
+                            sources ??= v1Sources(doc)
+                            positions = copyPositions(src, this.editor.getShapePageTransform(src), line, binding, sources.get(sourceKey))
+                        }
                     }
                 }
             }
@@ -3202,16 +3258,18 @@ export class StudioController {
                 const abs = xf.applyToPoint(v)
                 const base = orig[Math.min(i, orig.length - 1)]!
                 const src = rm[Math.min(i, rm.length - 1)]
+                const v1 = positions?.v1
+                const sample = src && v1
+                    ? { ...src, direction: v1.directionPressure[2 * i]!, pressure: v1.directionPressure[2 * i + 1]! }
+                    : src ? {
+                        speed: Math.round(src.speed),
+                        direction: Math.round(src.direction),
+                        pressure: Math.round(src.pressure),
+                        // Preserve a tapered tip on an unchanged native copy.
+                        width: positions && src.width === 0 ? 0 : Math.max(1, Math.round(src.width * wScale)),
+                    } : { width: Math.max(1, Math.round(base.width * wScale)) }
                 return {
-                    ...base,
-                    ...(src
-                        ? {
-                              speed: Math.round(src.speed),
-                              direction: Math.round(src.direction),
-                              pressure: Math.round(src.pressure),
-                              width: Math.max(1, Math.round(src.width * wScale)),
-                          }
-                        : { width: Math.max(1, Math.round(base.width * wScale)) }),
+                    ...base, ...sample,
                     x: positions ? positions.xy[2 * i]! + (xf.e - positions.x) / RM_SCALE : abs.x / RM_SCALE - (off?.dx ?? 0),
                     y: positions ? positions.xy[2 * i + 1]! + (xf.f - positions.y) / RM_SCALE : abs.y / RM_SCALE - (off?.dy ?? 0),
                 }
@@ -3227,7 +3285,9 @@ export class StudioController {
                 if (pen) placements.set(shapeId, {
                     type: 'paste-ink', argb: typeof argb === 'number' && argb === (argb >>> 0) ? argb : undefined,
                     ...(layer && { layer }),
-                    source: { kind: 'line', ...pen, points, startingLength: 0, moveId: null, timestamp: { part1: 0, part2: 0 } },
+                    ...(positions?.v1 && { v1Min: positions.v1.min }),
+                    source: { kind: 'line', ...pen, points, startingLength: positions?.startingLength ?? 0,
+                        moveId: null, timestamp: { part1: 0, part2: 0 } },
                 })
             }
         }

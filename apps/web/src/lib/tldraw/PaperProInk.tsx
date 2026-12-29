@@ -332,7 +332,7 @@ function NotesAndInk({ controller, confirmedBlank }: { controller: StudioControl
             if (raster && text?.type === 'device-text' && text !== preparedShape) {
                 storeEditAt = performance.now()
                 preparedShape = text
-                const next = prepareNotesTextPaint(text, raster)
+                const next = prepareNotesTextPaint(text, raster, controller.returnedPageText())
                 if (!sameNotesPaint(preparedNotes, next)) {
                     preparedNotes = next
                 }

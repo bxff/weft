@@ -108,7 +108,7 @@ export type LocalOp =
           expectedDetached?: OverlayShape
           version: OpVersion
       }
-    | ({ type: 'paste-ink'; source: Line; onNewLayer?: true; layer?: LayerRef; argb?: number | undefined } & CanvasPlacement)
+    | ({ type: 'paste-ink'; source: Line; v1Min?: 0 | 1; onNewLayer?: true; layer?: LayerRef; argb?: number | undefined } & CanvasPlacement)
     | ({ type: 'restore-ink' | 'copy-ink'; item: ItemRef; source: Line | Image; argb?: number | undefined } & CanvasPlacement)
     | ({ type: 'set-ink-index'; item: ItemRef; paint: PaintPosition } & CanvasPlacement)
     | { type: 'remove-ink'; items: ItemRef[] }
@@ -794,6 +794,7 @@ function applyLocalOps(
                             parentId = fallback = layer
                         }
                         const line = append(nativeCopy(mark.source), parentId)
+                        if (mark.v1Min === 0 || mark.v1Min === 1) line.version = { min: mark.v1Min, current: 1 }
                         writeInkColor(line, mark.argb)
                         bind(mark, line)
                         const next = ops[i + 1]

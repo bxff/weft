@@ -9,6 +9,59 @@ import { StudioController } from "../../src/lib/tldraw/controller";
 import { inspectHistory } from "./text-history";
 import { textExplorer, reduceText, validateTextScene, type Edit, type TextScene } from "./text-scenes";
 import { tools, type Scene } from "./scenes";
+import { rowProvider } from "../../src/lib/tldraw/native-row-provider";
+
+test("shaped anchors use paragraph carets even when removing a prefix changes the next form", () => {
+  const original = rowProvider.rows;
+  try {
+    rowProvider.rows = (p, m) => {
+      const text = p.spans.map(s => s.text).join("");
+      if (text !== "لع" && text !== "ع") return;
+      return Array.from(text, (_, i) => ({
+        start: i, end: i + 1, top: i * m.lineStrideInk, baseline: i * m.lineStrideInk + m.baselineInk,
+        height: m.lineStrideInk, advance: text.length === 1 ? 16 : 17,
+        carets: [[i, 41], [i + 1, 24]], glyphs: [],
+      }));
+    };
+    const history: Edit[] = [
+      { op: "type", at: 0, text: "لع" }, { op: "anchor", target: 1, type: 1, x: 0 },
+    ];
+    const offsets: number[] = [];
+    const issue = inspectHistory({ tool: Pen.MARKER_2, scale: 1, history }, (_, frame) => {
+      offsets.push(frame.dx - frame.doc.rootTextBlock!.text.posX);
+      return undefined;
+    });
+    expect(issue).toBeUndefined();
+    expect(offsets.at(-1)).toBe(41);
+  } finally {
+    if (original) rowProvider.rows = original;
+    else delete rowProvider.rows;
+  }
+});
+
+test("a shaped Latin line checks the native end caret with the following ligature still in context", () => {
+  const original = rowProvider.rows;
+  let end = 21, omit = false;
+  try {
+    rowProvider.rows = (p, m) => {
+      const text = p.spans.map(s => s.text).join("");
+      if (text !== "Tﬂ") return;
+      return Array.from(text, (_, i) => ({
+        start: i, end: i + 1, top: i * m.lineStrideInk, baseline: i * m.lineStrideInk + m.baselineInk,
+        height: m.lineStrideInk, advance: 17, carets: omit ? [[i, 4]] : [[i, 4], [i + 1, end]], glyphs: [],
+      }));
+    };
+    const scene: TextScene = { tool: Pen.MARKER_2, scale: 1, history: [{ op: "type", at: 0, text: "Tﬂ" }] };
+    expect(inspectHistory(scene, () => undefined)).toBeUndefined();
+    end = 22;
+    expect(inspectHistory(scene, () => undefined)?.mode).toBe("painted width");
+    omit = true;
+    expect(inspectHistory(scene, () => undefined)?.mode).toBe("painted width");
+  } finally {
+    if (original) rowProvider.rows = original;
+    else delete rowProvider.rows;
+  }
+});
 
 test("a completed row leaves the next discretionary break alone", () => {
   const history: Edit[] = [
@@ -108,6 +161,33 @@ test("seeded edits cover native ranges, column changes, all tools and mutations 
   expect(pens.size).toBe(tools.length);
   expect([...links].sort()).toEqual(["absent", "end", "next"]);
   expect([...kinds].sort()).toEqual(["anchor", "column", "erase", "fit", "format", "move", "style", "transform", "type"]);
+});
+
+test("fresh histories exercise tapered copies and grain offsets with independently replayable inputs", () => {
+  const next = textExplorer(44761), seen = new Set<string>();
+  for (let i = 0; i < 512; i++) {
+    const scene = next([]);
+    for (const e of scene.history) {
+      if (e.op !== "move" || (e.via !== "paste-ink" && e.via !== "duplicate")) continue;
+      if (scene.ink?.tipWidth === 0) seen.add(e.via + "/tip");
+      if (scene.ink?.startingLength) seen.add(e.via + "/length");
+    }
+  }
+  expect(seen.size).toBe(4);
+  const scene: TextScene = {
+    tool: Pen.PAINTBRUSH_2, scale: 1, ink: { startingLength: 23.25, tipWidth: 0, speed: 401, pressure: 255 },
+    history: [{ op: "move", via: "paste-ink", x: 0, y: 0 }],
+  };
+  for (const ink of [null, [], { tipWidth: -1 }, { pressure: 256 }, { speed: 1.5 }, { startingLength: Infinity }])
+    expect(() => validateTextScene({ ...scene, ink } as TextScene)).toThrow();
+  const reduced = reduceText(scene, s => s.ink?.tipWidth === 0);
+  expect(reduced.ink).toEqual({ tipWidth: 0 });
+  expect(scene.ink?.startingLength).toBe(23.25);
+  expect(inspectHistory(scene, ({ strokes }) => {
+    expect(strokes[0]!.line).toMatchObject({ startingLength: 23.25 });
+    expect(strokes[0]!.line.points[0]).toMatchObject({ width: 0, speed: 401, pressure: 255 });
+    return undefined;
+  })).toBeUndefined();
 });
 
 test("shrinking keeps both clocks of a supplementary character and the edit that exposes the fault", () => {
@@ -256,6 +336,7 @@ test("the history check catches a clipboard that only carries compressed draw se
     expect(problem).toMatchObject({ mode: "placed history", point: 1, step: 1 });
     for (const override of [
       { check: "" }, { xy: [0] }, { xy: [0, 0, 0, null, 0, 0] },
+      { startingLength: 9 }, { startingLength: Number.MAX_VALUE }, { startingLength: null },
       { xy: [0, 337.140625, 19, 342.140625, 10, 337.140625] }, { x: -32 }, { y: 130 },
     ]) {
       copy.mockImplementation(function (this: StudioController, c) {
@@ -266,6 +347,13 @@ test("the history check catches a clipboard that only carries compressed draw se
       });
       expect(run()).toEqual(problem);
     }
+    // Older native clipboard records omitted the zero grain offset.
+    copy.mockImplementation(function (this: StudioController, c) {
+      const content = original.call(this, c);
+      delete (content.shapes[0]!.meta.weftPositions as { startingLength?: number }).startingLength;
+      return content;
+    });
+    expect(run()).toBeUndefined();
     // Editing a point before or after copying invalidates the precision
     // data even if the shape still has the same number of samples.
     const segments = compressLegacySegments([{

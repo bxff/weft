@@ -528,6 +528,14 @@ export function* positionedRows(
             shaped ??= paintUnits(s.text, m, span)
             const first = unit
             while (at < end) at += shaped[unit++]!.length
+            // Native fallback faces can break a row inside a cluster the SVG
+            // painter groups together. Keep the rest for the next row.
+            if (at > end && Array.isArray(shaped)) {
+                const cluster = shaped[unit - 1]!
+                const split = cluster.length - (at - end)
+                shaped.splice(unit - 1, 1, cluster.slice(0, split), cluster.slice(split))
+                at = end
+            }
             const pp = positionUnits(shaped.slice(first, unit), m, span, measure, pen - left, shaped[unit], shaped[unit + 1])
             // A discretionary dash has its own advance. A literal '-' here
             // would kern against the preceding letter.

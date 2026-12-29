@@ -125,9 +125,11 @@ test("coverage reports unvisited outcomes at reproducible source locations", asy
     const first = run(...args);
     expect(first.code, first.err).toBe(0);
     const saved = await Bun.file(file).text();
-    const { covered, total, locations, functions } = JSON.parse(saved);
+    const { covered, total, locations, functions, novelty } = JSON.parse(saved);
     const report = JSON.parse(first.out);
     expect(covered).toBe(report.covered);
+    expect(novelty.newOutcome + novelty.newFunction + novelty.newCount).toBe(report.parents);
+    expect(report.parents + novelty.repeated).toBe(report.runs);
     const bodies = new Set<string>();
     let called = 0;
     for (const { file, line, column, name, entered } of functions) {
@@ -190,15 +192,19 @@ test("body feedback retains a new function even when its caller takes the same b
       }`);
     const driver = join(dir, "probe.ts");
     await Bun.write(driver, `
-      import { instrument, record, resetHits } from ${JSON.stringify(join(import.meta.dir, "feedback.ts"))};
+      import { coverage, instrument, record, resetHits } from ${JSON.stringify(join(import.meta.dir, "feedback.ts"))};
       instrument();
       const { run, first, second } = await import(${JSON.stringify(source)});
       resetHits();
-      console.log(JSON.stringify([first, first, second, second].map(fn => [run(fn), record()])));
+      const results = [first, first, second, second].map(fn => [run(fn), record()]);
+      run(first); run(first);
+      record();
+      console.log(JSON.stringify({ results, novelty: coverage().novelty }));
     `);
     const proc = Bun.spawnSync([process.execPath, driver]);
     expect(proc.exitCode, proc.stderr.toString()).toBe(0);
-    const results = JSON.parse(proc.stdout.toString());
+    const { results, novelty } = JSON.parse(proc.stdout.toString());
+    expect(novelty).toEqual({ newOutcome: 1, newFunction: 1, newCount: 1, repeated: 2 });
     for (const [i, novel] of [true, false, true, false].entries()) {
       expect(results[i]).toMatchObject([[1, 2, 2], { novel, covered: 1 }]);
     }

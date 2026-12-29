@@ -7,6 +7,8 @@ const hits: number[] = [], buckets: number[] = [];
 const sites: { file: string; line: number; column: number; kind: string; id: number; outcomes: string[] }[] = [];
 const functions: { file: string; line: number; column: number; name: string; id: number }[] = [];
 const layout = new Set<number>(), edits = new Set<number>(), entries = new Set<number>();
+// Classify each recorded scene once, including fresh runs that retain no parents.
+const novelty = { newOutcome: 0, newFunction: 0, newCount: 0, repeated: 0 };
 let covered = 0, textCovered = 0, editCovered = 0, functionsCovered = 0;
 
 // Return the original value, including falsey operands of ?? and &&.
@@ -37,6 +39,7 @@ export function coverage() {
   return {
     scope: "Loaded TypeScript only. Switch entries include fallthrough.",
     covered,
+    novelty: { ...novelty },
     total: hits.length - functions.length,
     functions: functions.map(({ id, ...f }) => ({ ...f, entered: !!buckets[id] })).sort(bySource),
     locations,
@@ -45,7 +48,7 @@ export function coverage() {
 
 export function instrument(text = false) {
   const filter = text
-    ? /\/(?:rm-ink\/src\/paper-pro\/.+|rm-format\/src\/(?:text-doc|text-edit|root-text|scene-tree|document|crdt-sequence)|sync-engine\/src\/apply-ops|tldraw\/(?:controller|text-metrics|text-anchor-layout|device-text-richtext|device-text-svg|device-text-ascii-edit|native-notes-text))\.tsx?$/
+    ? /\/(?:rm-ink\/src\/paper-pro\/.+|rm-format\/src\/(?:text-doc|text-edit|root-text|scene-tree|document|crdt-sequence)|sync-engine\/src\/apply-ops|tldraw\/(?:controller|text-metrics|text-anchor-layout|device-text-richtext|device-text-svg|device-text-ascii-edit|native-notes-text|return-ink))\.tsx?$/
     : /\/rm-ink\/src\/paper-pro\/.*\.ts$/;
   Bun.plugin({
     name: "ink-decisions",
@@ -134,6 +137,7 @@ export function instrument(text = false) {
 }
 
 export function record() {
+  const prior = covered, bodies = functionsCovered;
   let novel = false;
   // Retain the first visit and new powers of two, so loops can still
   // contribute after both outcomes of a condition have been seen.
@@ -156,5 +160,9 @@ export function record() {
     hits[i] = 0;
   }
   if (!covered) throw Error("No renderer branches observed");
+  if (covered !== prior) novelty.newOutcome++;
+  else if (functionsCovered !== bodies) novelty.newFunction++;
+  else if (novel) novelty.newCount++;
+  else novelty.repeated++;
   return { novel, covered, textCovered, editCovered };
 }

@@ -143,6 +143,8 @@ The explorer varies pen samples, colour, order and zoom. It draws from all 140 p
 
 `--coverage` records file, line and column for each instrumented function and decision. The `functions` list shows which bodies ran after setup. `locations` lists the outcomes taken and missed for conditions, loop tests, short circuits and switch cases, including fallthrough. For example, a missed `nullish` outcome means every sample supplied the value to the left of `??`. Try omitting that value in the generator.
 
+The report classifies each scene once under `novelty`. The first applicable category wins. A new decision outcome counts toward `newOutcome`, a newly entered body toward `newFunction`, and a new visit count range alone toward `newCount`. All other scenes count toward `repeated`. The first three counts add up to the number of parents on guided runs. A fresh run still measures these categories and retains no parents.
+
 The report also works with `--text` and `--fresh`. It counts the loaded TypeScript modules selected in [feedback.ts](feedback.ts). A function that ran only during startup appears as unvisited. The counters do not measure the compiled worker, GPU shaders or tablet firmware.
 
 Use `--fresh` to draw every scene from scratch with the same checks. This gives rare point combinations more chances to occur. An earlier generator found a marker segment so short that adding a camera offset erased it. The worker showed the segment only when rendering part of the page. We now project each point relative to its tile and round the scaled tile bounds before adding the integer camera offset. Keep the reduced file for replay, as the same seed can produce different drawings when the generator changes.
@@ -196,9 +198,13 @@ renderer.
 
 Each [history](text-scenes.ts) starts with a synthetic v6 page, one stroke and a text column. The generator types, erases, changes marks and paragraph styles, moves and resizes the column and changes what the stroke follows. It also moves, rotates, scales and replaces ink. Some histories measure a run of text, set the column to fit it exactly or miss by 1/64 of an ink unit, and keep typing. Others start with formatting marks from a second author. Anchors can follow the start or end of the text, a newline, a character, the second half of a UTF-16 pair or an absent ID. Erasing the target leaves its deleted record in the file.
 
-[After each operation](text-history.ts), we compare a live page with a copy edited one Unicode scalar at a time and reopened from the file. The two copies can allocate different IDs. We check the visible text against a plain string, track the marks on surviving characters, and check paragraph styles against the requested edits. Removing the first visual line must leave the same breaks and widths in the rest of that paragraph.
+One in three fresh histories varies the attached pen’s starting length, first width, speed and pressure. This checks tapered tips and strokes starting partway through a brush texture across edits, paste and duplication. A separate random stream keeps the sequence of fresh text edits stable. Saved histories without `ink` use the original samples.
+
+[After each operation](text-history.ts), we compare a live page with a copy edited one Unicode scalar at a time and reopened from the file. The two copies can allocate different IDs. We check the visible text against a plain string, track the marks on surviving characters, and check paragraph styles against the requested edits. When the break opportunities and shaping context stay the same, removing the first visual line should leave the remaining breaks and widths alone.
 
 The [editor check](text-view.ts) uses the production controller with a one-stroke store. It checks the lines painted by the SVG renderer, the column bounds, anchor offsets, pencil grain, drag preview and saved samples. The worker and reference then render the ink in a small viewport around the stroke. The public run uses weft’s open font metrics and a fallback advance for unmeasured characters. It compares text positions and ink pixels. It does not rasterise the tablet’s fonts.
+
+`textPaths` counts the route each edit took. `layout` covers layout without a native raster. `glyphs` means the native paint record was prepared, including rows with only spaces. `browserFallback` counts frames that need the browser to draw a character. `unsupported` counts frames with decorations or shaping that the selected profile cannot draw. A missing paint record on a supported row fails the run. The [synthetic face tests](staged-text.ts) also change the font, move a glyph origin and remove list markers to check that each fault is detected.
 
 `frames` counts edits. `textCovered` and `editCovered` count observed branch outcomes in the editor and in the file and operation code. Both are included in `covered`. A failure reports the original history’s iteration and the zero-based step in the reduced history. Step `-1` is the imported page before any edits. The reducer removes edits and Unicode scalars while keeping the same kind of failure. If the run writes a file, replay it without the probes.
 
@@ -207,6 +213,14 @@ bun run bench:ink:explore --replay /tmp/reflow.json
 ```
 
 Replay detects a text history automatically. Keep `--gpu` for separate ink-only runs. If you have an authorised local font profile, set `WEFT_INK_FONT_PROFILE` to the path of the generated JSON before running the text explorer. It loads in memory. A private replay records the profile’s SHA-256 digest and requires an identical profile. Keep the profile and font files outside the checkout.
+
+#### Turn back to a page
+
+Open A, turn to B and turn straight back to A. In a second run, open A, B and C, then return through B to A. The same file can give different ink on those two visits to A. Keep the visits in order and compare each with the corresponding tablet capture. Opening A twice in isolation misses the difference.
+
+On a Paper Pro running 3.29.1.0 in landscape at 1×, an immediate turn back can repaint the text column in its own coordinates. In [one regression](../../src/lib/tldraw/return-ink.test.ts) 141 pixels of a brush stroke changed. The nearby pencil kept the same pattern because its grain follows the text anchor. The saved points of both strokes were unchanged.
+
+The text explorer compares the column bounds on both copies of the page. At 1× it also checks [the two ink passes](../../src/lib/tldraw/return-ink.ts) on a small surface, moving the boundary through the ink over a coloured background. This can catch a dropped pencil origin or a stroke blended twice. Independent tablet captures are still needed to establish where that boundary belongs.
 
 #### Change the order of independent edits
 

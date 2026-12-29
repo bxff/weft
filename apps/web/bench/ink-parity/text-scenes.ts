@@ -14,6 +14,7 @@ export type Edit =
 export type TextScene = {
   tool: number;
   scale: number;
+  ink?: { startingLength?: number; tipWidth?: number; speed?: number; pressure?: number };
   history: Edit[];
   range?: { code: 1 | 3; gap: number; missing?: "open-left" | "open-right" | "close-right" };
   peer?: { word: string; at: number; right: "next" | "end" | "absent" };
@@ -21,6 +22,15 @@ export type TextScene = {
 
 export function textExplorer(seed: number) {
   const { pick, int } = choices(seed);
+  // Keep fresh text edits comparable when varying the anchored stroke.
+  // A partial stroke can start mid-grain or taper all the way to zero.
+  const pen = choices(seed ^ 0x51a47);
+  const ink = () => pen.int(3) ? {} : { ink: {
+    startingLength: pen.pick([0, Math.fround(pen.random() * 64)]),
+    tipWidth: pen.pick([0, 0, 1, 40]),
+    speed: pen.pick([0, 12, 20, 120, 201, 401]),
+    pressure: pen.pick([0, 120, 178, 179, 255]),
+  } };
   const token = () => pick([
     "A", "We", "office", "AV", "water", "window", "1.", "notebook", "ooo", "Type", "W".repeat(9),
     " ", "  ", "-", "a-b", "!", "é", "e\u0301", "🐈", "👩‍💻", "日", "\n", "\n\n",
@@ -69,7 +79,7 @@ export function textExplorer(seed: number) {
       if (int(6) === 0) {
         const run = token().repeat(1 + int(7));
         return {
-          tool: pick(tools), scale: pick([1, 1.375, 45 / 52]),
+          tool: pick(tools), scale: pick([1, 1.375, 45 / 52]), ...ink(),
           history: [
             { op: "type", at: 0, text: run }, style(), { op: "fit", at: 0, delta: 0 },
             { op: "type", at: -1, text: run.repeat(2 + int(4)) }, anchor(), edit(),
@@ -79,13 +89,13 @@ export function textExplorer(seed: number) {
       if (!int(8)) {
         const word = pick(["AB", "ABC", "letter", "pencil", "window"]);
         return {
-          tool: pick(tools), scale: pick([1, 1.375, 2]),
+          tool: pick(tools), scale: pick([1, 1.375, 2]), ...ink(),
           peer: { word, at: 1 + int(word.length - 1), right: pick(["next", "end", "absent"]) },
           history: [anchor(), { op: "erase", at: at(), count: 1 + int(3) }, type(), style(), column(), edit()],
         };
       }
       return {
-        tool: pick(tools), scale: pick([1, 1, 0.75, 1.375, 2, 45 / 52]),
+        tool: pick(tools), scale: pick([1, 1, 0.75, 1.375, 2, 45 / 52]), ...ink(),
         history: [type(), anchor(), style(), column(), ...Array.from({ length: 2 + int(7) }, edit)],
         // Only earlier origins are editable. Future links are read-only codec controls.
         ...(int(6) === 0 && { range: {
@@ -132,6 +142,12 @@ export function validateTextScene(scene: TextScene) {
     }
   }
   if (!scene || !tools.includes(scene.tool) || !Number.isFinite(scene.scale) || !(scene.scale > 0 && scene.scale <= 5) ||
+    (scene.ink !== undefined && (!scene.ink || typeof scene.ink !== "object" || Array.isArray(scene.ink) ||
+      (scene.ink.startingLength !== undefined && (!Number.isFinite(scene.ink.startingLength) ||
+        scene.ink.startingLength < 0 || scene.ink.startingLength > 1e5)) ||
+      (scene.ink.tipWidth !== undefined && !uint(scene.ink.tipWidth, 65535)) ||
+      (scene.ink.speed !== undefined && !uint(scene.ink.speed, 65535)) ||
+      (scene.ink.pressure !== undefined && !uint(scene.ink.pressure, 255)))) ||
     (scene.peer !== undefined && (!scene.peer || scene.range !== undefined || typeof scene.peer.word !== "string" ||
       !/^[a-zA-Z]{2,32}$/.test(scene.peer.word) || !uint(scene.peer.at, scene.peer.word.length - 1) || !scene.peer.at ||
       !["next", "end", "absent"].includes(scene.peer.right))) ||
@@ -146,6 +162,16 @@ export function reduceText(scene: TextScene, fails: (candidate: TextScene) => bo
   // Delete entire operations first. Keep supplementary characters intact.
   for (;;) {
     const before = scene;
+    if (scene.ink) {
+      const { ink, ...plain } = scene;
+      if (fails(plain)) scene = plain;
+      else for (const key of Object.keys(ink)) {
+        const reduced = { ...scene.ink };
+        delete reduced[key as keyof typeof ink];
+        const next = { ...scene, ink: reduced };
+        if (fails(next)) scene = next;
+      }
+    }
     if (scene.range) {
       const { range, ...plain } = scene;
       if (fails(plain)) scene = plain;

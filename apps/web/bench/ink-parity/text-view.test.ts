@@ -1,4 +1,5 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
+import { StudioController } from '../../src/lib/tldraw/controller'
 import { getSchema } from '@tiptap/core'
 import { EditorState, TextSelection, type Transaction } from '@tiptap/pm/state'
 import type { EditorView } from '@tiptap/pm/view'
@@ -126,6 +127,101 @@ test('an insert/delete cycle leaves anchored ink identical to a fresh import', (
     expect(pixels(after, 19)).toEqual(pixels(before, 19))
     expect(after.line).toEqual(reopened.line)
     expect(after.line).toEqual(expected(doc, 267.59375))
+})
+
+for (const via of ['paste-ink', 'duplicate'] as const) {
+    for (const [tool, startingLength, width] of [[Pen.PAINTBRUSH_2, 23.25, 40], [Pen.FINELINER_2, 0, 0]] as const) {
+        test(`${via} keeps ${Pen[tool]} pixels after reopening a copied stroke`, () => {
+            const source = anchored(tool, 40, 464, 0, 10, 5)
+            const line = source.blocks.find(b => b.type === 'sceneLineItem')!.line!
+            line.startingLength = startingLength
+            line.points[0]!.width = width
+            const doc = RmDocument.parse(source.serialize())
+            const live = view(doc, author)
+            const original = live.refresh()
+            live.replace(via, 0, 0).accept()
+            const saved = strokesFor(RmDocument.parse(doc.serialize()))[0]!
+            // Both renders see exactly the same tile phase. Neither brush
+            // uses the group-local paper texture of an anchored pencil.
+            const camera = { width: 61, height: 53, scale: 2, rasterScale: 2, x: 21, y: -517 }
+            const expected = rasterizePaperProInk([original], camera)
+            expect(expected.some(v => v !== 255)).toBe(true)
+            for (const stroke of [live.paint(), saved]) {
+                expect(stroke.line.points.map(p => [p.x, p.y])).toEqual(original.line.points.map(p => [p.x, p.y]))
+                const pixels = rasterizePaperProInk([stroke], camera)
+                expect(pixels.findIndex((v, i) => v !== expected[i])).toBe(-1)
+                expect(stroke.line.startingLength).toBe(startingLength)
+                expect(stroke.line.points).toEqual(original.line.points)
+            }
+        })
+    }
+}
+
+function fractionalCopy(min: 0 | 1, opaque = false) {
+    const initial = anchored(Pen.FINELINER_2, 15.875, 464, 0, 7.078125, 5.1328125)
+    const row = initial.blocks.find(b => b.type === 'sceneLineItem')!
+    row.version = { min, current: 1 }
+    row.line!.startingLength = 23.25
+    for (const p of row.line!.points) Object.assign(p, { speed: 70.375, direction: 10.125, pressure: 80.875, width: 15.875 })
+    if (opaque) row.extraValueData = Uint8Array.of(0x84)
+    return RmDocument.parse(initial.serialize())
+}
+
+test('clipboard and duplicate retain v1 samples after a second independent copy and reopen', () => {
+    for (const min of [0, 1] as const) for (const first of ['paste-ink', 'duplicate'] as const) {
+        let doc = fractionalCopy(min)
+        const source = strokesFor(doc)[0]!.line
+        const camera = { width: 121, height: 82, scale: 5, rasterScale: 5, x: 24, y: -1316 }
+        const expected = rasterizePaperProInk([{ line: source }], camera)
+        expect(expected.some(v => v !== 255)).toBe(true)
+        for (const via of [first, first === 'paste-ink' ? 'duplicate' : 'paste-ink'] as const) {
+            const live = view(doc, author)
+            live.refresh()
+            // A new journal revision can replace the document behind an unchanged selection.
+            doc.blocks.splice(0, doc.blocks.length, ...RmDocument.parse(doc.serialize()).blocks)
+            live.replace(via, 0, 0).accept()
+            expect(live.paint().line.points).toEqual(source.points)
+            doc = RmDocument.parse(doc.serialize())
+            const saved = doc.blocks.find(b => b.type === 'sceneLineItem' && !b.deletedLength)
+            expect(saved?.version).toEqual({ min, current: 1 })
+            const line = strokesFor(doc)[0]!.line
+            expect(line.points).toEqual(source.points)
+            expect(line.startingLength).toBe(source.startingLength)
+            expect(rasterizePaperProInk([{ line }], camera)).toEqual(expected)
+        }
+    }
+})
+
+test('opaque or stale clipboard samples cannot opt in to v1', () => {
+    const original = StudioController.prototype.withInkPositions
+    const copy = spyOn(StudioController.prototype, 'withInkPositions')
+    try {
+        for (const edit of ['opaque', 'min', 'missing', 'changed', 'before', 'after']) {
+            copy.mockImplementation(function (this: StudioController, c) {
+                const shape = c.shapes[0]!
+                const other = { ...shape, meta: { ...shape.meta, rmPointData: String(shape.meta.rmPointData) + ' ' } }
+                if (edit === 'before') return original.call(this, { ...c, shapes: [other] })
+                const content = original.call(this, c)
+                const meta = content.shapes[0]!.meta
+                if (edit === 'after') meta.rmPointData = other.meta.rmPointData
+                if (edit === 'opaque' || edit === 'after') return content
+                const data = meta.weftPositions as { v1: { min: number; directionPressure: number[] } }
+                expect(data.v1).toBeDefined()
+                if (edit === 'min') data.v1.min = 2
+                if (edit === 'missing') data.v1.directionPressure.pop()
+                if (edit === 'changed') data.v1.directionPressure[1] = 200
+                return content
+            })
+            const doc = fractionalCopy(0, edit === 'opaque')
+            const live = view(doc, author)
+            live.refresh()
+            live.replace('paste-ink', 0, 0).accept()
+            const page = RmDocument.parse(doc.serialize())
+            expect(page.blocks.find(b => b.type === 'sceneLineItem' && !b.deletedLength)?.version.current).toBe(2)
+        }
+    } finally {
+        copy.mockRestore()
+    }
 })
 
 test('a saved fractional drag uses the exact wire samples through later reflow', () => {
