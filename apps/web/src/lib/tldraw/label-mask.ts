@@ -1,56 +1,73 @@
 import { Mat } from 'tldraw'
-import { RM_SCALE, polylineToPoints, type InkStroke } from '@weft/rm-ink'
+import { RM_SCALE, polylineToPoints, type InkStroke, type Xy } from '@weft/rm-ink'
 
-type Point = { x: number; y: number }
-type Rect = Point & { w: number; h: number }
+type Rect = Xy & { w: number; h: number }
 
-/** The browser masks the shaft under the arrow label. Split at the box
- * crossings in shape space so the gap also follows bent and rotated arrows.
- * White cover strokes would erase unrelated content underneath the arrow. */
-export function maskLabel(strokes: InkStroke[], transform: Mat, box: Rect): InkStroke[] {
-    const inverse = Mat.Inverse(transform)
-    const local = (p: Point) => Mat.applyToPoint(inverse, { x: p.x * RM_SCALE, y: p.y * RM_SCALE })
+/** A white cover stroke would also erase unrelated content under the arrow.
+ * Split the shaft where it enters/exits the label or a convex closed head.
+ * The mask and the ink are in the same native page coordinates. */
+export function maskConvex(strokes: InkStroke[], polygon: Xy[]): InkStroke[] {
+    let area = 0
+    const edges = polygon.map((a, i) => {
+        const b = polygon[(i + 1) % polygon.length]!
+        area += a.x * b.y - b.x * a.y
+        return { a, x: b.x - a.x, y: b.y - a.y }
+    })
+    if (Math.abs(area) < 1e-8) return strokes
+    const sign = Math.sign(area)
+    const side = ({ a, x, y }: typeof edges[number], p: Xy) => sign * (x * (p.y - a.y) - y * (p.x - a.x))
+    const stored = (v: number) => Math.fround(Math.round(v * 100) / 100)
     const pieces: InkStroke[] = []
     for (const stroke of strokes) {
         const points = stroke.points
-        if (!points.length) continue
-        let line: Point[] = []
+        if (points.length === 1 && edges.some(edge => side(edge, points[0]!) < 0)) pieces.push(stroke)
+        let line: Xy[] = []
         const finish = () => {
-            if (line.length > 1) pieces.push({ ...stroke, points: polylineToPoints(line, { width: points[0]!.width }) })
+            // Clipping can leave a sliver smaller than one stored coordinate.
+            // Unlike a genuine dot this remnant has no round cap of its own.
+            const first = line[0]
+            if (first && line.some(p => stored(p.x) !== stored(first.x) || stored(p.y) !== stored(first.y))) {
+                pieces.push({ ...stroke, points: polylineToPoints(line, { width: points[0]!.width }) })
+            }
             line = []
-        }
-        let a = local(points[0]!)
-        if (points.length === 1) {
-            if (a.x < box.x || a.x > box.x + box.w || a.y < box.y || a.y > box.y + box.h) pieces.push(stroke)
-            continue
         }
         for (let i = 1; i < points.length; i++) {
             const p = points[i - 1]!, q = points[i]!
             const at = (t: number) => ({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t })
-            const b = local(q)
             let start = 0, end = 1
-            for (const key of ['x', 'y'] as const) {
-                const d = b[key] - a[key]
-                const min = box[key] - a[key]
-                const max = min + (key === 'x' ? box.w : box.h)
-                if (!d) {
-                    if (min > 0 || max < 0) end = -1
-                } else {
-                    start = Math.max(start, (d > 0 ? min : max) / d)
-                    end = Math.min(end, (d > 0 ? max : min) / d)
+            for (const edge of edges) {
+                const a = side(edge, p), b = side(edge, q)
+                if (a < -1e-8 && b < -1e-8) {
+                    end = -1
+                    break
                 }
+                if (a < -1e-8) start = Math.max(start, a / (a - b))
+                if (b < -1e-8) end = Math.min(end, a / (a - b))
             }
             if (!line.length) line.push(p)
             if (start < end) {
-                if (start > 0) line.push(at(start))
+                if (start > 1e-8) line.push(at(start))
                 finish()
-                if (end < 1) line.push(at(end), q)
-            } else {
-                line.push(q)
-            }
-            a = b
+                if (end < 1 - 1e-8) line.push(at(end), q)
+            } else line.push(q)
         }
         finish()
     }
     return pieces
+}
+
+export function maskLabel(strokes: InkStroke[], transform: Mat, { x, y, w, h }: Rect, radius = 0): InkStroke[] {
+    const r = Math.min(radius, w / 2, h / 2)
+    const corners = [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }]
+    const polygon = r <= 0 ? corners : corners.flatMap((p, i) => {
+        const cx = p.x + (p.x === x ? r : -r), cy = p.y + (p.y === y ? r : -r)
+        return Array.from({ length: 7 }, (_, j) => {
+            const angle = Math.PI + (i + j / 6) * Math.PI / 2
+            return { x: cx + r * Math.cos(angle), y: cy + r * Math.sin(angle) }
+        })
+    })
+    return maskConvex(strokes, polygon.map(point => {
+        const p = transform.applyToPoint(point)
+        return { x: p.x / RM_SCALE, y: p.y / RM_SCALE }
+    }))
 }
