@@ -341,6 +341,10 @@
     const listen = $derived(!!navigator.locks?.request && visiblePage && connected && !settings && !managing && !access.localOnly)
     const watchedBranch = $derived(branch?.id)
 
+    // The editor already groups changes into durable saves. Coalesce
+    // notifications within a frame, then start the first available turn.
+    const editWake = 16
+
     // One possible refresh per burst, not one per connection. Hints received
     // during a poll must still get a turn after its older reads finish.
     function requestCheck(delay: number) {
@@ -350,7 +354,7 @@
         schedule(delay)
     }
     function hint() {
-        if (!pendingHint) requestCheck(180)
+        if (!pendingHint) requestCheck(editWake)
     }
     function pageChanged() {
         pendingPage = true
@@ -513,7 +517,7 @@
                 delay = setTimeout(() => {
                     if (!current() || session !== foreground || !watchedBook || branch || document.hidden) return
                     reading = read().catch(cause => { readFailure = cause })
-                }, 180)
+                }, editWake)
             } : undefined
             readDuringDrain = readHint
             if (pendingPage) readHint?.()
@@ -617,7 +621,7 @@
                 if (receipt && receipt === canvas && !access.localOnly && awaitingReceipt()) hint()
                 const changed = outgoing
                 outgoing ||= waiting || sending && (offline || paused)
-                schedule(pendingHint ? 180 : changed ? 650 : interval())
+                schedule(pendingHint || changed ? editWake : interval())
             })
             background = { stop, task }
         }, delay)
@@ -1068,7 +1072,7 @@
                     })
                 }
                 nextPageProbe = 0
-                schedule(650, true)
+                schedule(editWake, true)
             },
         }
         notice = undefined

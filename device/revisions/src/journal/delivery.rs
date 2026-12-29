@@ -16,6 +16,15 @@ pub struct Delivery {
     pub(super) held: BTreeSet<String>,
 }
 
+// Store only the digest of the exact exported bytes, never a normalized
+// scene hash. Checking the next selection immediately precedes installation,
+// so keep the most recent two checks (the old and the new page).
+pub(super) struct CheckedInk {
+    tag: String,
+    page: String,
+    digest: [u8; 32],
+}
+
 /// The actual .rm installed before an upgrade, bound to one pending delivery.
 /// Keep its spelling local so the next capture sends only the new strokes.
 pub struct OriginalInk {
@@ -154,7 +163,46 @@ impl Journal {
                 return Err(stale());
             }
         }
+        if tip.is_empty() && ink.is_some() {
+            let mut recent = self.checked_ink.borrow_mut();
+            let tag = self.log.tag();
+            if recent
+                .back()
+                .is_none_or(|row| row.tag != tag || row.page != page)
+            {
+                if recent.len() == 2 {
+                    recent.pop_front();
+                }
+                recent.push_back(CheckedInk {
+                    tag,
+                    page: page.to_owned(),
+                    digest: Sha256::digest(bytes).into(),
+                });
+            }
+        }
         Ok(())
+    }
+
+    /// Compare against the exact prior file during installation. The journal
+    /// may hold a different physical spelling, a missing page, or a pin from
+    /// an earlier install. In all those cases use the normal physical read.
+    pub fn prior_ink_digest(&self, parent: &str, key: &str) -> io::Result<Option<String>> {
+        self.check_root()?;
+        if let (Some(view), Some(page)) = (self.view(parent), key.strip_suffix("/ink")) {
+            if !view.files.contains_key(key) {
+                if let Some(proof) = self
+                    .checked_ink
+                    .borrow()
+                    .iter()
+                    .find(|row| row.tag == view.basis.tag && row.page == page)
+                {
+                    return Ok(Some(hex::encode(proof.digest)));
+                }
+            }
+        }
+        Ok(self
+            .read(parent, key)?
+            .map(|bytes| hex::encode(Sha256::digest(bytes))))
     }
 
     // A physical receipt can override the file selected by the log. Only
@@ -925,4 +973,54 @@ fn local_format_marker_retry_requires_a_held_install() {
     assert!(!held_install(writer, &view));
     view.files.insert("pdf".into(), Value::Missing);
     assert!(held_install(writer, &view));
+}
+
+#[test]
+fn checked_ink_is_bound_to_the_exact_selection_and_physical_copy() -> io::Result<()> {
+    const PAGE: &str = "00000000-0000-4000-8000-000000000001";
+    let writer = "02".repeat(16);
+    let key = format!("{PAGE}/ink");
+    let dir = tempfile::tempdir()?;
+    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+    let mut log = open()?;
+    let raw = include_bytes!("../../../../fixtures/ferrari-poc-append-history.rm");
+    let edit = |log: &mut Journal, bytes: &[u8]| -> io::Result<()> {
+        let mut b = Batch::default();
+        b.put(key.clone(), log.read("", &key)?, Some(bytes.to_vec()))
+            .unwrap();
+        log.publish("edit", b)?;
+        log.confirm(&log.inventory())
+    };
+    edit(&mut log, &raw[..2450])?;
+    let before = log.inventory().tag;
+    log.attach(&writer, Provenance::Editor, Some(&before))?;
+    let hash = |bytes: Vec<u8>| hex::encode(Sha256::digest(bytes));
+    let original = log.read(&before, &key)?.map(hash);
+    assert!(original.is_some());
+    assert!(log.pending_keys().is_empty());
+    edit(&mut log, &raw[..3437])?;
+    let next = log.delivery(&writer, false)?.unwrap();
+    assert_eq!(next.parent, before);
+    assert_ne!(log.read(&next.source, &key)?.map(hash), original);
+    assert_eq!(log.checked_ink.borrow().len(), 2);
+    assert_eq!(log.prior_ink_digest(&before, &key)?, original);
+    assert_eq!(log.prior_ink_digest(&before, "another/ink")?, None);
+
+    // A held (absent) physical page overrides even a matching logical digest.
+    let view = &mut log.state.copies.get_mut(&writer).unwrap().view;
+    view.files.insert(key.clone(), Value::Missing);
+    assert_eq!(log.prior_ink_digest(&before, &key)?, None);
+    log.state
+        .copies
+        .get_mut(&writer)
+        .unwrap()
+        .view
+        .files
+        .remove(&key);
+    log.stage_delivery(&next)?;
+    drop(log);
+    let log = open()?;
+    assert!(log.checked_ink.borrow().is_empty());
+    assert_eq!(log.prior_ink_digest(&before, &key)?, original);
+    Ok(())
 }

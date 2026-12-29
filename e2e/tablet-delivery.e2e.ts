@@ -14,6 +14,7 @@ import { type CrdtId, crdtId, Pen, PenColor, RmDocument, uuidToBytesLE, writeBlo
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 import { notebookAppend } from './v3'
+import { relayLink } from './relay-link'
 import { saveThroughReader } from './page-resave'
 
 test.use({ serviceWorkers: 'block', trace: 'off', screenshot: 'off', video: 'off' })
@@ -449,5 +450,104 @@ test('the tablet receives the original EPUB, the browser paper and ink addressed
         await cleanRestart(await start())
         expect(await drain(2)).toHaveLength(notices.length)
         check()
+    })
+})
+
+// Keep browser, relay, persistent storage, filesystem watcher and daemon in
+// the timed path. Only the native editor's bus endpoint is a stand-in.
+const timed = test.extend<{ link: Awaited<ReturnType<typeof relayLink>> }>({
+    link: async ({ baseURL }, use) => {
+        const link = await relayLink(baseURL!)
+        try { await use(link) } finally { await link.close() }
+    },
+    page: async ({ browser, link }, use) => {
+        const page = await browser.newPage({ baseURL: link.origin, serviceWorkers: 'block' })
+        try { await use(page) } finally { await page.close() }
+    },
+})
+
+timed('live latency from pen up to native reload and from tablet save to browser paint', async ({ page, link }) => {
+    timed.setTimeout(100_000)
+    await createLibrary(page)
+    const name = 'Live timing'
+    await createItem(page, name)
+    await openNotebook(page, name)
+    const spot = place(new URL(page.url()).hash)
+    if (!spot?.scope || !spot.page || spot.kind !== 'app') throw Error('Missing page address')
+    const relative = spot.id + '/' + spot.page + '.rm'
+    await button(page, 'Close').click()
+    await withTablet(page, link.origin, relative, async ({ root, native, tree, start, refreshes, heard, exited }) => {
+        const file = join(native, relative)
+        const health = await start()
+        await expect.poll(() => existsSync(file) && heard(spot.id + '.content'), { timeout }).toBe(true)
+        await page.goto('/library')
+        await openNotebook(page, name)
+        const index = (ink: Buffer) => Buffer.concat([Buffer.from(relative + '\0\0 '), digest(ink)])
+        writeFileSync(tree, index(readFileSync(file)))
+        const canvas = (await page.locator('.tl-canvas').boundingBox())!
+        const x = canvas.x + canvas.width / 2
+        await page.keyboard.press('d')
+        const draw = async (stroke: number) => {
+            const y = canvas.y + 100 + 65 * stroke
+            await page.mouse.move(x, y)
+            await page.mouse.down()
+            await page.mouse.move(x + 90, y + 30, { steps: 5 })
+            const start = performance.now()
+            await page.mouse.up()
+            return start
+        }
+        const reload = async (count: number, strokes: number, start: number) => {
+            let written: number | undefined
+            while (refreshes().length === count) {
+                if (exited() || performance.now() - start > 15_000) throw Error('No refresh after stroke ' + strokes)
+                if (!written && pens(readFileSync(file)).length === strokes) written = performance.now() - start
+                await new Promise(resolve => setTimeout(resolve, 4))
+            }
+            const ms = Math.round(performance.now() - start)
+            console.log('stroke', strokes, 'file by', Math.round(written ?? ms), 'ms, reload by', ms, 'ms')
+            expect(refreshes()).toHaveLength(count + 1)
+            expect(pens(readFileSync(file))).toHaveLength(strokes)
+            return ms
+        }
+        const results: number[] = []
+        for (const stroke of [1, 2, 3]) {
+            if (stroke === 2) link.shape(20, 5000)
+            const count = refreshes().length
+            results.push(await reload(count, stroke, await draw(stroke)))
+        }
+        await delivered(health, 3)
+        const doc = RmDocument.parse(readFileSync(file))
+        doc.appendLine({
+            kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLUE, timestamp: crdtId(0, 0), moveId: null,
+            thicknessScale: 2, startingLength: 0,
+            points: Array.from({ length: 30 }, (_, i) => ({
+                x: 240 + i * 8, y: 310 + i * 6, speed: 0, width: 20, direction: 0, pressure: 160,
+            })),
+        }, { authorUuid: crypto.randomUUID() })
+        const edited = Buffer.from(doc.serialize())
+        writeFileSync(join(root, 'pen'), edited)
+        const saved = performance.now()
+        renameSync(join(root, 'pen'), file)
+        writeFileSync(tree, index(edited))
+        await page.waitForFunction(() => document.querySelectorAll('.tl-shape[data-shape-type=draw]').length === 4)
+        await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
+        const incoming = Math.round(performance.now() - saved)
+        console.log('native save to browser paint', incoming, 'ms')
+        expect(pens(await exported(page))).toEqual(pens(edited))
+
+        // Sever both directions with a save outstanding. Recovery is measured
+        // separately from connected latency. No reload, remount or manual sync.
+        const before = refreshes().length
+        link.disconnect()
+        await page.keyboard.press('d')
+        await draw(5)
+        await page.waitForTimeout(500)
+        expect(pens(readFileSync(file))).toHaveLength(4)
+        link.reconnect()
+        const recovered = await reload(before, 5, performance.now())
+        await delivered(health, 4)
+        expect(pens(await exported(page))).toEqual(pens(readFileSync(file)))
+        expect(recovered).toBeLessThan(5000)
+        for (const ms of [...results, incoming]) expect(ms).toBeLessThan(500)
     })
 })

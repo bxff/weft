@@ -797,7 +797,9 @@ impl Notebook {
                             .ok_or_else(invalid)?,
                     ),
                 };
-                if matches!(c.target_file, Target::Ink(_) | Target::PageData) && c.prior.is_none() {
+                if matches!(c.target_file, Target::Ink(_)) {
+                    store.publish_page(&c.path, &bytes, c.prior.is_none(), verify)?;
+                } else if matches!(c.target_file, Target::PageData) && c.prior.is_none() {
                     install_new_file(&c.path, &bytes, 0o666, verify)?;
                 } else if let Target::Asset(page, file) = c.target_file {
                     store.write_asset_if(doc, page, file, &bytes, verify)?;
@@ -1245,11 +1247,17 @@ impl Notebook {
                 }
                 continue;
             }
-            let mut previous = log.read(&delivery.parent, key)?;
-            let mut prior = previous.as_deref().map(sha256_hex);
-            if !matches!(key, "metadata" | "content") {
-                previous = None;
-            }
+            let mut previous = None;
+            let mut prior = if key.ends_with("/ink") {
+                log.prior_ink_digest(&delivery.parent, key)?
+            } else {
+                let before = log.read(&delivery.parent, key)?;
+                let digest = before.as_deref().map(sha256_hex);
+                if matches!(key, "metadata" | "content") {
+                    previous = before;
+                }
+                digest
+            };
             let Some(bytes) = log.read(&delivery.source, key)? else {
                 if prior.is_none() {
                     continue;
