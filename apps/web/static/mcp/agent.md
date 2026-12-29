@@ -1,6 +1,6 @@
 # Weft MCP for agents
 
-Weft CLI 0.1.18. Use the connected server's MCP tools/list for the current permissions and schemas. The [full input schemas](./tools.json) are a snapshot from a library writer. [Brush capabilities](./brushes.json) come from get_brushes. Human guides are at /docs/mcp and /docs/mcp-reference.
+Weft CLI 0.1.19. Use the connected server's MCP tools/list for the current permissions and schemas. The [full input schemas](./tools.json) are a snapshot from a library writer. [Brush capabilities](./brushes.json) come from get_brushes. Human guides are at /docs/mcp and /docs/mcp-reference.
 
 ## Establish access
 
