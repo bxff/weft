@@ -2,7 +2,7 @@
 // This file never starts a desktop application or touches the real library.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
@@ -105,9 +105,14 @@ export async function macPackage(consumer) {
         const send = { ...id, version: opened.version, base: opened.base, confirm: 'send-page' }
         assert.equal((await post('send', { ...send, base: 'old' })).status, 409)
         assert.equal((await post('send', { ...send, confirm: '' })).status, 409)
+        // A closed Mac app must reach the real native swap. Accepting either
+        // status here hid a bridge that always reported the app as running.
+        const mac = process.platform === 'darwin'
+        const desktopOpen = mac && spawnSync('/usr/bin/pgrep', ['-x', 'reMarkable']).status === 0
         const result = await post('send', send)
         const name = join(doc, page + '.rm')
-        if (result.status === 409) {
+        if (!mac || desktopOpen) {
+            assert.equal(result.status, 409)
             const { error } = await result.json()
             if (process.platform === 'darwin') assert.match(error, /Quit the reMarkable desktop app/)
             else assert.match(error, /Cannot safely access/)

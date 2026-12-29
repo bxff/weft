@@ -219,7 +219,10 @@ async function pickup(paper: MacPaper, draft: Saved, current: string) {
     // desktop index cannot acknowledge a send or supply another edit.
     if (sent.outcome === 'prepared' && draft.ancestor && !await retained(draft.dir, draft.ancestor)) return
     if (current === draft.ink) return draft.overlay
-    if (paper.indexed && desktop_received(Buffer.from(draft.ink, 'base64'), paper.ink)) return rebound(draft, paper.ink)
+    const returning = paper.indexing && sent.outcome === 'installed'
+    if ((paper.indexed || returning) && desktop_received(Buffer.from(draft.ink, 'base64'), paper.ink)) {
+        return rebound(draft, paper.ink)
+    }
 }
 
 export async function openSheet(sheet: Sheet, readOnly = false, opened?: (paper: MacPaper) => void) {
@@ -320,7 +323,7 @@ async function describe(paper: MacPaper, draft?: Saved) {
     let ink = paper.ink.toString('base64'), overlay = '', merged = false
     let base = baseOf(paper) ?? paper.revision
     let prior: Buffer | undefined
-    let state: 'original' | 'received' | 'waiting' | 'draft' | 'conflict' | 'review' = 'original'
+    let state: 'original' | 'received' | 'waiting' | 'indexing' | 'draft' | 'conflict' | 'review' = 'original'
     if (draft) {
         const sent = draft.sent
         state = 'conflict'
@@ -328,7 +331,7 @@ async function describe(paper: MacPaper, draft?: Saved) {
             const shapes = await pickup(paper, draft, ink)
             if (shapes !== undefined) {
                 overlay = shapes
-                state = paper.indexed ? 'received' : 'waiting'
+                state = paper.indexed ? 'received' : paper.indexing ? 'indexing' : 'waiting'
             } else if (sent.outcome !== 'installed') state = 'review'
         } else {
             prior = await original(paper, draft)
@@ -581,7 +584,9 @@ const swap = [
     "ObjC.import('AppKit')",
     "ObjC.bindFunction('renamex_np', ['int', ['char *', 'char *', 'int']])",
     "function run(args) {",
-    "  if ($.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.remarkable.desktop').count) return 'open'",
+    // JXA can expose NSUInteger as the string "0". Only an explicit zero is safe.
+    "  const count = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.remarkable.desktop').count",
+    "  if (count !== 0 && count !== '0') return 'open'",
     "  if (!args.length) return 'closed'",
     "  return $.renamex_np(args[0], args[1], Number(args[2])) === 0 ? 'done' : 'failed'",
     "}",

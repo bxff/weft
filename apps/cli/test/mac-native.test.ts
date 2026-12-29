@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import init, { desktop_can_copy, desktop_edit, desktop_merge, desktop_photos_unchanged, desktop_received } from '../../../device/target/revisions/weft_revisions.js'
 import { crdtId, lww, Pen, RmDocument } from '../../../packages/rm-format/src'
 import { applyOps } from '../../../packages/sync-engine/src/apply-ops'
-import { stroke } from './mac-scene'
+import { redrawnLabel, scene, stroke } from './mac-scene'
 
 beforeAll(async () => {
     const bytes = await readFile(new URL('../../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url))
@@ -43,6 +43,21 @@ test('an unbased stroke copy cannot introduce erasers or empty live lines', () =
         expect(desktop_can_copy(base, d.serialize(), new Uint8Array())).toBeFalse()
     }
     expect(desktop_can_copy(base, append(base, 2), new Uint8Array())).toBeTrue()
+})
+
+test('a shorter desktop prefix does not turn an undone pen into a draft stroke', () => {
+    const { base } = scene(4, 1, false)
+    const { next, overlay } = redrawnLabel(base)
+    const desktop = RmDocument.parse(base)
+    expect(desktop.blocks.pop()?.type).toBe('sceneLineItem')
+    expect(desktop_can_copy(desktop.serialize(), next, Buffer.from(overlay, 'base64'))).toBeFalse()
+})
+
+test('a label cannot bring an unrelated author back after Undo removed its entire entry', () => {
+    const { base } = scene(4, 1, false)
+    const prior = append(base, 9)
+    const { next, overlay } = redrawnLabel(Buffer.from(prior))
+    expect(desktop_can_copy(base, next, Buffer.from(overlay, 'base64'))).toBeFalse()
 })
 
 function move(bytes: Uint8Array, photo: boolean, author: number) {

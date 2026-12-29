@@ -1,4 +1,5 @@
 import { beforeAll, expect, test } from 'bun:test'
+import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -299,18 +300,25 @@ test('a failed exchange can retry and an interrupted exchange never installs twi
 // The native operation only ever targets this fixture. An open real desktop
 // app should cause the production guard to refuse even a fixture handoff.
 test.skipIf(process.platform !== 'darwin')('Darwin atomic exchange and the running-app guard', async () => {
-    for (const blank of [false, true]) await desktop(async ({ sheet, ink }) => {
+    // Determine the expected branch independently of the JXA bridge. A
+    // refusal when the app isn't running must fail this test, including CI.
+    const { status } = spawnSync('/usr/bin/pgrep', ['-x', 'reMarkable'])
+    expect(status === 0 || status === 1).toBeTrue()
+    for (const blank of [false, true]) await desktop(async ({ sheet, ink, sync }) => {
         const next = draw(original)
         const { version } = await save(sheet, next)
-        try { await sendSheet(sheet, version) } catch (e) {
-            if (!(e instanceof Error && /Quit the reMarkable/.test(e.message))) throw e
+        if (status === 0) {
+            await expect(sendSheet(sheet, version)).rejects.toThrow('Quit the reMarkable')
             if (blank) await expect(readFile(ink)).rejects.toMatchObject({ code: 'ENOENT' })
             else expect(await readFile(ink)).toEqual(original)
             expect((await openSheet(sheet)).state).toBe('draft')
             return
         }
+        await sendSheet(sheet, version)
         expect(await readFile(ink)).toEqual(next)
         expect((await openSheet(sheet)).state).toBe('waiting')
+        await sync()
+        expect((await openSheet(sheet)).state).toBe('received')
     }, blank)
 })
 
@@ -731,6 +739,78 @@ test('a legacy redraw retains 21 retired IDs, 16 live label strokes and the orig
     expect(await openSheet(sheet)).toMatchObject({ state: 'received', overlay: draft.overlay })
     expect(await readFile(ink)).toEqual(draft.next)
     expect(await readFile(data.asset)).toEqual(png)
+}))
+
+test('a redrawn label and independent tablet edits survive Send page and reopen', async () => {
+    for (const erased of [false, true]) await desktop(async ({ sheet, ink }) => {
+        const data = await photos(sheet, ink, scene(erased ? 4 : 2461, 1))
+        const draft = redrawnLabel(data.base)
+        const { version } = await save(sheet, draft.next, draft.overlay)
+        // Each device independently assigned the same author slot.
+        data.remote.appendLines(Array.from({ length: 20 }, (_, i) => stroke(i + 2600)), { authorUuid: data.tablet })
+        if (erased) expect(data.remote.tombstone(data.marks[0]!.itemId)).toBeTrue()
+        const received = Buffer.from(data.remote.serialize())
+        await writeFile(ink, received)
+        await data.sync()
+
+        const view = await openSheet(sheet)
+        expect(view).toMatchObject({ state: 'draft', merged: true, overlay: draft.overlay })
+        expect(await readFile(ink)).toEqual(received)
+        await sendSheet(sheet, version, exchange, view.base)
+        expect((await openSheet(sheet)).state).toBe('waiting')
+        await data.sync()
+        expect(await openSheet(sheet)).toMatchObject({ state: 'received', overlay: draft.overlay, ink: view.ink })
+        const result = await readFile(ink)
+        const label = paintOrder(draft.next).filter(id => id.startsWith(draft.writer + ':'))
+        expect(label).toHaveLength(16)
+        const expected = [...paintOrder(received), ...label]
+        const actual = paintOrder(result)
+        expect(actual).toHaveLength(expected.length)
+        expect(new Set(actual)).toEqual(new Set(expected))
+        if (!erased) expect(lines(result)).toEqual(new Map([...lines(received), ...lines(draft.next)]))
+        expect(await readFile(data.asset)).toEqual(png)
+    })
+})
+
+test('a rewritten return waits for its index without losing the editable label or sending twice', () => desktop(async ({ sheet, ink }) => {
+    const { base, sync, asset } = await photos(sheet, ink)
+    const { next, overlay, writer } = redrawnLabel(base)
+    const { version } = await save(sheet, next, overlay)
+    await sendSheet(sheet, version, exchange)
+    await sync()
+    const installed = await openSheet(sheet)
+    expect(installed.state).toBe('received')
+
+    // Stock reassigned the label's author slot and marked the matching
+    // .rm row with 2, then cleared it without changing a single stroke.
+    const stock = RmDocument.parse(base)
+    stock.blocks.find(b => b.type === 'authorIds')!.authors.set(9, writer)
+    const returned = redrawnLabel(Buffer.from(stock.serialize()), writer).next
+    expect(returned).not.toEqual(next)
+    expect(paintOrder(returned)).toEqual(paintOrder(next))
+    await writeFile(ink, returned)
+    const tree = await sync()
+    const key = join(sheet.doc, sheet.page + '.rm')
+    const status = tree.indexOf(key) + key.length + 44
+    tree.writeUInt32BE(2, status)
+    await writeFile(join(sheet.root, '.tree'), tree)
+    const current = await openSheet(sheet)
+    expect(current).toMatchObject({ state: 'indexing', indexed: false, overlay, ink: returned.toString('base64') })
+    expect(current.comparison).toBeUndefined()
+    await expect(sendSheet(sheet, current.version, exchange)).rejects.toThrow()
+    await expect(saveSheet(sheet, current.version, { base: current.base, overlay, ink: current.ink })).rejects.toThrow()
+    await expect(resolveDraft(sheet, current.version, current.base, 'archive')).rejects.toThrow()
+    expect(await readFile(ink)).toEqual(returned)
+    expect(await readFile(asset)).toEqual(png)
+    // A bad digest or an unknown state isn't a verified pending return.
+    for (const offset of [status - 40, status + 3]) {
+        const bad = Buffer.from(tree)
+        bad[offset] = bad[offset]! ^ 1
+        await writeFile(join(sheet.root, '.tree'), bad)
+        expect((await openSheet(sheet)).state).toBe('conflict')
+    }
+    await sync()
+    expect(await openSheet(sheet)).toMatchObject({ state: 'received', indexed: true, overlay, version: installed.version })
 }))
 
 test('copying an older draft cannot erase desktop ink, adopt its strokes or replace a photo', async () => {
