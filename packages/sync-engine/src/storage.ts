@@ -184,8 +184,13 @@ export class IdbStorage implements KeyValueStorage {
             lock => lock ? work() : false)
     }
 
-    has(key: string) {
+    has(key: string | IDBKeyRange) {
         return this.tx('readonly', store => store.getKey(key)).then(id => id !== undefined)
+    }
+
+    hasPrefix(prefix: string) {
+        const range = keyRange(prefix)
+        return range ? this.has(range) : this.keys(prefix).then(keys => keys.length > 0)
     }
 
     // Even a small replacement marker can abort at quota. Recheck the

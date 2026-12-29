@@ -4,6 +4,8 @@ import init, { ClientLog, Vault } from '../target/revisions/weft_revisions.js'
 import { MemoryStorage } from '../../packages/sync-engine/src/storage'
 import { coverSlot, selectedPage, coverInput, legacyCover, paperPacket } from './covers'
 import { PreviewBudget, Stream, randomKey } from './stream'
+import { blankNotebook, EditSet, Library, newNotebookKey } from './client'
+import { LocalLog } from './browser'
 
 beforeAll(async () => {
     await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
@@ -293,4 +295,82 @@ test('a version change retires shifted notebook rasters, including sheets insert
         expect(await (await slot(false)).save(moved)).toBe(true)
         expect((await slot(false)).cached).toEqual(moved)
     } finally { root.free(); vault.free() }
+})
+
+test('preview transfers recheck only the selected notebook outbox, including edits made after rendering', async () => {
+    const scans: string[] = []
+    const returned: string[] = []
+    class Disk extends MemoryStorage {
+        override async keys(prefix: string) {
+            const keys = await super.keys(prefix)
+            if (prefix.startsWith('v3/send/')) {
+                scans.push(prefix)
+                returned.push(...keys)
+            }
+            return keys
+        }
+    }
+    const store = new Disk(), relay = 'https://relay.invalid'
+    // Stop at the credential boundary. A blocked transfer must never reach it.
+    const token = async () => { throw Error('Offline') }
+    const options = { store, token, generation: 1 }
+    const key = newNotebookKey(relay), root = newNotebookKey(relay)
+    const child = new Stream(key, options), directory = new Stream(root, options)
+    const document = crypto.randomUUID(), page = crypto.randomUUID()
+    const first = child.prepare(blankNotebook(document, 'Preview', '', page), 'edit')
+    await child.cache.receive([first.save], first.objects)
+    await child.local()
+    const metadata = new TextDecoder().decode(await child.read(child.version(), 'metadata'))
+    const edits = new EditSet()
+    edits.put('directory', undefined, Buffer.from(JSON.stringify([{
+        document, metadata, book: { library: key.library, key: key.key, revision: first.save.commitment, kind: 'notebook' },
+    }])))
+    const listing = directory.prepare(edits, 'directory')
+    await directory.cache.receive([listing.save], listing.objects)
+    child.close()
+    directory.close()
+    const file = JSON.stringify({ version: 2, ...root, revision: listing.save.commitment })
+    const library = await Library.recover(file, relay, token, store, undefined, 'local', options)
+    const { book, tip } = await library.open(document, 'local')
+    try {
+        const base = 'v3/send/' + key.library, prefix = base + '/'
+        const foreignMarkers = Array.from({ length: 2048 }, (_, i) =>
+            ['v3/send/' + root.library + '/' + 'b'.repeat(64) + '/' + String(i + 1).padStart(16, '0'), Uint8Array.of(1)] as const)
+        await store.update([], () => ({ result: undefined, writes: foreignMarkers }))
+        for (const foreign of [base, base + '0/', 'v3/send/' + root.library + '/other'])
+            await store.set(foreign, Uint8Array.of(255))
+        const card = (await library.cover(document, new AbortController().signal))!
+        const render = async () => frame(288, 384)
+        const image = await card.draw('local', render)
+        const offer = () => card.offer(image!.tag, { requests: 1, bytes: 1 << 20 }, () => {})
+        scans.length = returned.length = 0
+        await expect(offer()).rejects.toThrow('Offline')
+        await expect(card.fallback()).rejects.toThrow('Offline')
+        const initial = scans.splice(0)
+
+        const revision = await book.saveText(tip, page, 'First')
+        await book.saveText(revision, page, 'Newest')
+        const [one, two] = await book.main.cache.pending()
+        scans.length = 0
+        expect(await card.draw('online', render)).toBeUndefined()
+        expect(await offer()).toBeUndefined()
+        expect(await book.main.cache.ack(one!)).toBeTrue()
+        expect(await card.fallback()).toBeUndefined()
+        expect(await book.main.cache.ack(two!)).toBeTrue()
+        await expect(card.fallback()).rejects.toThrow('Offline')
+        const whileEditing = scans.splice(0)
+
+        // Even a damaged marker or an empty suffix can represent unsent edits.
+        await store.set(prefix, Uint8Array.of(255))
+        expect(await offer()).toBeUndefined()
+        expect(await card.fallback()).toBeUndefined()
+        console.info('Preview outbox keys returned', returned.length, 'UTF-8 bytes', Buffer.byteLength(returned.join('')))
+        expect(initial).toEqual([prefix, prefix])
+        expect(whileEditing).toEqual([prefix, prefix, prefix, prefix])
+        expect(scans).toEqual([prefix, prefix])
+        expect(returned.every(key => key.startsWith(prefix))).toBeTrue()
+        for (const invalid of ['', key.library + '/', key.library.slice(1), 'g'.repeat(32)])
+            await expect(LocalLog.hasPending(store, invalid)).rejects.toThrow('Invalid log scope')
+        expect(scans).toEqual([prefix, prefix])
+    } finally { book.close(); library.close() }
 })
