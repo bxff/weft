@@ -194,6 +194,7 @@ struct Feed {
 }
 
 struct InventoryFlags {
+    check_objects: bool,
     window: bool,
     import_retired: bool,
 }
@@ -201,7 +202,9 @@ struct InventoryFlags {
 impl InventoryFlags {
     fn read(headers: &reqwest::header::HeaderMap) -> Self {
         let mut values = headers.get_all("x-weft-legacy-import").iter();
+        let mut objects = headers.get_all("x-weft-object-check").iter();
         Self {
+            check_objects: objects.next().is_some_and(|v| v == "1") && objects.next().is_none(),
             window: headers.get("x-weft-window").is_some_and(|v| v == "1"),
             import_retired: values.next().is_some_and(|v| v == "retired")
                 && values.next().is_none(),
@@ -416,6 +419,8 @@ impl Feed {
             let kind = match response.status().as_u16() {
                 401 | 403 => io::ErrorKind::PermissionDenied,
                 404 => io::ErrorKind::NotFound,
+                // Some legacy routers reject an unrecognized POST with 405.
+                405 if response.url().path().ends_with("/present") => io::ErrorKind::NotFound,
                 409 | 412 => io::ErrorKind::AlreadyExists,
                 426 => io::ErrorKind::Unsupported,
                 429 => io::ErrorKind::WouldBlock,
@@ -689,7 +694,12 @@ impl Feed {
             // committed. Refresh signed receipts before retrying the gap.
             for attempt in 0..=2 {
                 let result = self
-                    .push(&mut Storage::Local(&mut old), &current, &pending)
+                    .push(
+                        &mut Storage::Local(&mut old),
+                        &current,
+                        &pending,
+                        flags.check_objects,
+                    )
                     .await;
                 let interrupted = match result {
                     Ok(()) => None,
@@ -816,11 +826,51 @@ impl Feed {
         Ok(())
     }
 
+    // Hints only save a PUT on this attempt. The append and final signed
+    // inventory still govern acceptance, even if a staged object expires.
+    async fn present(&self, ids: &[&str], generation: u32) -> io::Result<Option<BTreeSet<String>>> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            generation: u32,
+            present: Vec<String>,
+        }
+        let req = self
+            .client
+            .post(format!("{}/present", self.url))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(
+                &json!({ "generation": generation, "ids": ids }),
+            )?);
+        let raw = match self.request(req, 1024).await {
+            // A rolling deployment may route us back to a legacy node.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        // Serde also accepts positional arrays for struct types. This wire
+        // response must be an object with named fields.
+        if raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(invalid());
+        }
+        let reply: Reply = serde_json::from_slice(&raw)?;
+        if reply.generation != generation || reply.present.len() > ids.len() {
+            return Err(invalid());
+        }
+        let mut held = BTreeSet::new();
+        for id in reply.present {
+            if !ids.contains(&id.as_str()) || !held.insert(id) {
+                return Err(invalid());
+            }
+        }
+        Ok(Some(held))
+    }
+
     async fn push(
         &self,
         disk: &mut Storage<'_>,
         inventory: &Inventory,
         want: &[Have],
+        mut check_objects: bool,
     ) -> io::Result<()> {
         let ids = disk.with(|j| Ok(j.ordered(want)))?;
         let mut batch = vec![];
@@ -833,13 +883,38 @@ impl Feed {
                 self.append(&mut batch).await?;
                 size = 16;
             }
-            for object in &save.objects {
-                if !staged.insert(object.clone()) {
-                    continue;
+            let objects: Vec<_> = save
+                .objects
+                .iter()
+                .filter(|id| staged.insert((*id).clone()))
+                .map(String::as_str)
+                .collect();
+            for group in objects.chunks(8) {
+                // Read just one piece at a time. A remote hit must never
+                // hide a missing or damaged local object.
+                let first = disk.with(|j| j.object(group[0]))?;
+                let held = if check_objects && (objects.len() > 1 || first.len() >= 128 << 10) {
+                    match self.present(group, inventory.generation).await? {
+                        Some(held) => held,
+                        None => {
+                            check_objects = false;
+                            BTreeSet::new()
+                        }
+                    }
+                } else {
+                    BTreeSet::new()
+                };
+                let mut initial = Some(first);
+                for &object in group {
+                    let bytes = match initial.take() {
+                        Some(first) => first,
+                        None => disk.with(|j| j.object(object))?,
+                    };
+                    if !held.contains(object) {
+                        self.stage_object(object, bytes, inventory.generation)
+                            .await?;
+                    }
                 }
-                let bytes = disk.with(|j| j.object(object))?;
-                self.stage_object(object, bytes, inventory.generation)
-                    .await?;
             }
             size += n;
             batch.push(save);
@@ -870,7 +945,9 @@ impl Feed {
         if wanted.is_empty() {
             return Ok((inventory, flags));
         }
-        let result = self.push(&mut disk, &inventory, &wanted).await;
+        let result = self
+            .push(&mut disk, &inventory, &wanted, flags.check_objects)
+            .await;
         if result
             .as_ref()
             .is_err_and(|e| e.kind() != io::ErrorKind::ConnectionAborted)

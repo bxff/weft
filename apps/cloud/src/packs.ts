@@ -3,7 +3,7 @@ import {
   check, checkpoint, CHUNK, fail, fields, isId, isStream, prepare, privateHeaders, requested, sha,
 } from "./pack-codec";
 import {
-  authority, type Charge, commit, commitStreams, getObject, inventory, inventoryTag, type PackContext, publishCheckpoint, read, stage,
+  authority, type Charge, commit, commitStreams, getObject, inventory, inventoryTag, type PackContext, present, publishCheckpoint, read, stage,
 } from "./pack-store";
 import { readBytes, readJson } from "./request";
 
@@ -17,7 +17,7 @@ const owner = (ctx: PackContext) => ctx.owner && (ctx.via === "clerk" || ctx.via
 export async function appendPack(tx: SQL, ctx: PackContext, admit: Charge,
   generation: number, stream: string, entries: unknown) {
   const batch = prepare(stream, entries);
-  return commit(tx, ctx, admit, stream, await authority(tx, ctx, stream, generation, true), batch, false);
+  return commit(tx, ctx, admit, stream, await authority(tx, ctx, stream, generation, "write"), batch, false);
 }
 
 export async function handlePacks(req: Request, ctx: PackContext): Promise<Response | undefined> {
@@ -40,7 +40,7 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
     for (const stream of seen) notifyChanges(ctx.user, stream);
     return json({ ok: true });
   }
-  const match = /^\/api\/encrypted\/v3\/([^/]+)\/(inventory|events|read|append|replace|checkpoints|agreement|objects\/[^/]+)$/.exec(url.pathname);
+  const match = /^\/api\/encrypted\/v3\/([^/]+)\/(inventory|events|read|append|replace|checkpoints|agreement|present|objects\/[^/]+)$/.exec(url.pathname);
   if (!match) return;
   const [, stream, op] = match;
   check(isStream(stream) && op && !url.search, "Invalid encrypted route");
@@ -48,11 +48,26 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
 
   const get = req.method === "GET";
   const post = req.method === "POST";
-  const view = <T>(fn: (tx: SQL, state: {generation: number; revision: number}) => Promise<T>) =>
+  const view = <T>(fn: (tx: SQL, state: Awaited<ReturnType<typeof authority>>) => Promise<T>) =>
     ctx.transaction(false, async (tx, _, generation) =>
-      fn(tx, await authority(tx, ctx, stream, generation)), stream);
+      fn(tx, await authority(tx, ctx, stream, generation, op === "inventory" ? "inventory" : "read")), stream);
   if (op === "inventory" && get) {
-    return view(async (tx, { generation }) => json({ generation, ...await inventory(tx, ctx.user, stream) }));
+    return view(async (tx, { generation, objects }) => {
+      const response = json({ generation, ...await inventory(tx, ctx.user, stream) });
+      if (objects) response.headers.set("x-weft-object-check", "1");
+      return response;
+    });
+  }
+  if (op === "present" && post) {
+    if (ctx.via === "share") denied();
+    const { generation, ids } = fields(await readJson(req, 1024), "generation ids");
+    check(typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 &&
+      Array.isArray(ids) && ids.length > 0 && ids.length <= 8 && ids.every(isId) && new Set(ids).size === ids.length);
+    return view(async (tx, state) => {
+      if (state.shared) denied();
+      if (state.generation !== generation) fail(409, "Refresh object generation");
+      return json({ generation, present: await present(tx, ctx.user, stream, generation, ids) });
+    });
   }
   if (op === "events" && get) {
     return events(req.signal, ctx.user, stream, () => view(async (_, state) => state.revision));
@@ -99,7 +114,7 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
       const data = await readBytes(req, CHUNK);
       check(data.length && sha(data) === id, "Invalid object digest");
       await ctx.transaction(true, async (tx, admit, current) => {
-        const { generation } = await authority(tx, ctx, stream, current, true);
+        const { generation } = await authority(tx, ctx, stream, current, "write");
         await stage(tx, ctx.user, stream, generation, admit, id, data);
       }, stream);
       return json({ ok: true });
@@ -109,7 +124,7 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
     if (!owner(ctx) && ctx.via !== "device") denied();
     const publication = checkpoint(stream, await readJson(req, 512 << 10));
     await ctx.transaction(true, async (tx, admit, current) => {
-      const { generation } = await authority(tx, ctx, stream, current, true);
+      const { generation } = await authority(tx, ctx, stream, current, "write");
       await publishCheckpoint(tx, ctx.user, stream, generation, admit, publication, req.headers.get("if-match"));
     }, stream);
     return json({ ok: true });
@@ -121,7 +136,7 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
     const batch = prepare(stream, saves, replace);
     const guard = req.headers.get("if-match");
     await ctx.transaction(true, async (tx, admit, generation) => {
-      const state = await authority(tx, ctx, stream, generation, true);
+      const state = await authority(tx, ctx, stream, generation, "write");
       if (guard !== null && guard !== await inventoryTag(tx, ctx.user, stream)) fail(412, "History changed");
       await commit(tx, ctx, admit, stream, state, batch, replace);
     }, stream);

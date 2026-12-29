@@ -129,7 +129,7 @@ const CORS = {
   "access-control-allow-origin": "*",
   "access-control-allow-headers": "authorization, content-type, x-base-revision, x-weft-directory, x-weft-generation, if-none-match, if-match, x-device-token, x-api-key",
   "access-control-allow-methods": "GET, PUT, POST, DELETE, OPTIONS",
-  "access-control-expose-headers": "etag, x-base-revision, x-weft-window, retry-after",
+  "access-control-expose-headers": "etag, x-base-revision, x-weft-window, x-weft-object-check, retry-after",
 };
 const json = (body: unknown, status = 200, headers: Record<string, string> = privateHeaders) =>
   Response.json(body, { status, headers });

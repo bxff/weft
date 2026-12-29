@@ -216,7 +216,10 @@ test("equal opaque addresses never share staged resources, library entries or gr
   await sql`INSERT INTO pack_streams(user_id,stream,shared,share_generation) VALUES ('alice',${other},true,1)`;
   const expired = await put(randomBytes(51));
   await sql`UPDATE pack_objects SET expires_at=now()-interval '1 second' WHERE user_id='alice' AND stream=${stream} AND id=${expired}`;
-  await put(randomBytes(52), 200, guest, other);
+  const guestObject = await put(randomBytes(52), 200, guest, other);
+  const probe = { generation: 1, ids: [guestObject] };
+  await json("present", probe, 403, alice, other);
+  await json("present", probe, 403, guest, other);
   expect(await sql`SELECT 1 FROM pack_objects WHERE user_id='alice' AND stream=${stream} AND id=${expired}`).toHaveLength(1);
   const shared = save(b, other, 1, 1);
   await append([shared], 200, guest, other);
@@ -225,6 +228,7 @@ test("equal opaque addresses never share staged resources, library entries or gr
   await json("checkpoints", {}, 403, guest, other);
   await sql`UPDATE pack_streams SET shared_closed=true WHERE user_id='alice' AND stream=${other}`;
   await json("inventory", undefined, 403, guest, other);
+  await json("present", probe, 403, alice, other);
   await append([save(b, other, 2, 1)], 403, alice, other);
   expect((await json("read", { want: [all(b.writer)] }, 200, alice, other)).saves).toEqual([shared]);
   await sql`DELETE FROM accounts WHERE user_id='alice'`;
@@ -1051,3 +1055,71 @@ for (const seed of flowSeeds(4)) {
     expect(await inventoryTag(sql, "bob", stream)).toBe(tag(stream, allSaves));
   });
 }
+
+test("object checks are private, generation-bound and preserve staged expiry and charges", async () => {
+  const inventory = (ctx = alice) => route(new Request(api(stream, "inventory")), ctx);
+  const hint = async (ctx = alice) => (await inventory(ctx)).headers.get("x-weft-object-check");
+  const control = async () => sql`SELECT id,expires_at::text,active_refs,in_history,checkpoint_refs
+    FROM pack_objects WHERE user_id='alice' ORDER BY id`;
+  const missing = digest(randomBytes(128));
+  expect(await hint()).toBeNull();
+  expect(await json("present", { generation: 0, ids: [missing] })).toEqual({ generation: 0, present: [] });
+  expect(await sql`SELECT * FROM pack_streams`).toHaveLength(0);
+  const left = await put(randomBytes(1024)), right = await put(randomBytes(2048));
+  expect(await hint()).toBe("1");
+  expect(await hint(bob)).toBeNull();
+  const ids = [right, missing, left];
+  const request = { generation: 0, ids };
+  const staged = await control();
+  const tag = await json("inventory");
+  const before = await charge();
+  for (const via of ["clerk", "apikey", "device", "selfhost"] as const)
+    expect(await json("present", request, 200, context("alice", via))).toEqual({ generation: 0, present: [right, left] });
+  expect((await json("present", request, 200, bob)).present).toEqual([]);
+  expect((await json("present", request, 200, alice, other)).present).toEqual([]);
+  await json("present", request, 403, context("alice", "share", stream));
+  await json("present", request, 403, context("alice", "share", other));
+  await json("present", { generation: 1, ids }, 409);
+  expect(await charge()).toBe(before);
+  expect(await control()).toEqual(staged);
+  expect(await json("inventory")).toEqual(tag);
+
+  await append([save(a, stream, 1, 0, [left])]);
+  const pinned = await control();
+  const paid = await charge();
+  expect((await json("present", request)).present).toEqual([right, left]);
+  expect(await control()).toEqual(pinned);
+  expect(await charge()).toBe(paid);
+  await sql`UPDATE pack_objects SET expires_at=now()+interval '2 minutes' WHERE id=${right}`;
+  expect((await json("present", request)).present).toEqual([left]);
+  await sql`UPDATE pack_objects SET expires_at=now()-interval '1 second' WHERE id=${right}`;
+  // A prior hint cannot turn a missing object into an acknowledged save.
+  await append([save(a, stream, 2, 0, [right])], 409);
+  expect((await json("inventory")).have).toEqual([want(a.writer, [1, 1])]);
+  expect((await json("present", request)).present).toEqual([left]);
+  await sql`UPDATE accounts SET generation=1 WHERE user_id='alice'`;
+  await json("present", request, 409);
+  expect((await json("present", { generation: 1, ids })).present).toEqual([]);
+  await sql`UPDATE accounts SET enabled=false WHERE user_id='alice'`;
+  await json("present", { generation: 1, ids }, 403);
+});
+
+test("an object check requires bounded canonical identifiers and verifies actual stored bytes", async () => {
+  const id = await put(randomBytes(256));
+  for (const ids of [[], [id, id], ["x"], [null], [id.toUpperCase()], id,
+    Array.from({ length: 9 }, () => digest(randomBytes(10)))]) {
+    await json("present", { generation: 0, ids }, 400);
+  }
+  for (const generation of [-1, 0.1, null, "0", undefined])
+    await json("present", { generation, ids: [id] }, 400);
+  await json("present", { generation: 0, ids: [id], user: "alice" }, 400);
+  await json("present", { generation: 0, ids: ["x".repeat(1024)] }, 413);
+  const probe = () => json("present", { generation: 0, ids: [id] }, 500);
+  const data = await object(id);
+  await sql`UPDATE pack_objects SET bytes=${randomBytes(256)} WHERE id=${id}`;
+  await probe();
+  await sql`UPDATE pack_objects SET bytes=${data} WHERE id=${id}`;
+  await append([save(a, stream, 1, 0, [id])]);
+  await sql`UPDATE pack_objects SET bytes=${randomBytes(256)} WHERE id=${id}`;
+  await probe();
+});
