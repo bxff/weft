@@ -678,6 +678,49 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
         }
     }, [editor, suspended, preview, pageBlocked, controller, notebook])
 
+    // A pointer drag can leave DOM focus on the body while the SDK still
+    // owns the interaction. Escape then misses its container listener and
+    // pointer-up would commit the position the user tried to cancel.
+    useLayoutEffect(() => {
+        if (!editor || preview || suspended || pageBlocked) return
+        const container = editor.getContainer()
+        const doc = container.ownerDocument
+        // A held key starts repeating on the refocused container. Mirror
+        // the SDK's Escape latch and release it even if focus moves again.
+        let held = false
+        const release = () => {
+            if (held) editor.inputs.keys.delete('Escape')
+            held = false
+        }
+        const onKeyUp = (event: KeyboardEvent) => {
+            if (event.key === 'Escape') release()
+        }
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape' || event.target !== doc.body || doc.activeElement !== doc.body ||
+                event.defaultPrevented || event.repeat || event.isComposing || doc.body.isContentEditable ||
+                editor.isDisposed || !notebook.current() || !editor.getIsFocused() || editor.getIsReadonly() ||
+                !controller.isTransformingSelection(editor) || editor.getEditingShapeId() || editor.menus.getOpenMenus().length ||
+                editor.wasEventAlreadyHandled(event) || doc.querySelector('dialog[open], [aria-modal="true"]')) return
+            event.preventDefault()
+            editor.markEventAsHandled(event)
+            editor.cancel()
+            if (doc.activeElement === doc.body) container.focus({ preventScroll: true })
+            if (doc.activeElement === container && !editor.inputs.keys.has('Escape')) {
+                held = true
+                editor.inputs.keys.add('Escape')
+            }
+        }
+        doc.addEventListener('keydown', onKeyDown)
+        doc.addEventListener('keyup', onKeyUp, true)
+        doc.defaultView?.addEventListener('blur', release)
+        return () => {
+            release()
+            doc.removeEventListener('keydown', onKeyDown)
+            doc.removeEventListener('keyup', onKeyUp, true)
+            doc.defaultView?.removeEventListener('blur', release)
+        }
+    }, [controller, editor, notebook, preview, suspended, pageBlocked])
+
     // Carry only drawing preferences between pages, never shapes or Undo.
     useLayoutEffect(() => {
         const tools = notebook.tools
