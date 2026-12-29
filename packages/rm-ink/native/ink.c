@@ -481,6 +481,13 @@ static inline float map(double p, double scale, int offset, int precise) {
     return (float)(sum + ((leading - (sum - extra) + (offset - extra)) + p * (scale - (float)scale)));
 }
 static void mesh(View *v, const Point *points, int count, double length0, int precise) {
+    // Select the opening nib before transforming saved positions into the tile.
+    if (grain(v->brush)) {
+        while (count > 1 && points[0].x == points[1].x && points[0].y == points[1].y) {
+            points++;
+            count--;
+        }
+    }
     Sample first = {0}, prev = {0};
     Section firstEdge = {0}, prevEdge = {0};
     int active = 0;
@@ -537,10 +544,8 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
             continue;
         }
         float dx = s.x - prev.x, dy = s.y - prev.y, dist = __builtin_sqrtf(madd(dx, dx, dy * dy));
-        if (!dist) {
-            if (!active && grain(v->brush)) first = prev = s;
+        if (!dist)
             continue;
-        }
         length += dist;
         s.len = length;
         float nx = -dy / dist, ny = dx / dist;

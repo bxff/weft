@@ -3,6 +3,9 @@ import { paperProTileSize } from "./stroke-bounds";
 import { PaperProPen, Pen, PenColor, type Line } from "@weft/rm-format";
 import { finelinerStrokeSpans } from "./fineliner-stroke";
 import { highlighterStrokeSpans } from "./highlighter-stroke";
+import { isLegacyPen, legacyStrokeSpans, supportsLegacyStroke } from "./legacy-stroke";
+import { legacyProfile, paintbrushMasks } from "./legacy-profile";
+import { legacyPaintbrushSpans, supportsLegacyPaintbrush } from "./legacy-paintbrush";
 import { grainStrokeSpans } from "./marker-stroke";
 import { mechanicalPencilStrokeSpans } from "./mechanical-pencil-stroke";
 import { pencilStrokeSpans } from "./pencil-stroke";
@@ -32,7 +35,8 @@ export type NativeStroke = {
 export function placeNativeLine(
   line: Line, dx: number, dy: number, anchor = { dx, dy },
 ): NativeStroke["line"] {
-  const anchored = (anchor.dx || anchor.dy) && brushForTool[line.tool] === "pencil";
+  const anchored = (anchor.dx || anchor.dy) &&
+    (brushForTool[line.tool] === "pencil" || isLegacyPen(line.tool) || line.tool === Pen.PAINTBRUSH_1);
   if (!dx && !dy && !anchored) return line;
   return {
     ...line,
@@ -48,6 +52,9 @@ const brushForTool: Partial<Record<Pen, NativeBrush>> = {
   [PaperProPen.PENCIL_2]: "pencil",
   [Pen.FINELINER_1]: "fineliner",
   [Pen.FINELINER_2]: "fineliner",
+  // Saved IDs 19 and 20 use the round solid nib with a narrower tile margin.
+  [Pen.SOLID_PEN]: "fineliner",
+  [Pen.RESERVED_PEN]: "fineliner",
   [Pen.CALLIGRAPHY]: "fineliner",
   [PaperProPen.BALLPOINT_2]: "mechanical-pencil",
   [Pen.SHADER]: "shader",
@@ -59,15 +66,24 @@ const brushForTool: Partial<Record<Pen, NativeBrush>> = {
 
 export function hasPaperProGrain(tool: Pen): boolean {
   const brush = brushForTool[tool];
-  return brush === "pencil" || brush === "mechanical-pencil" || brush === "grain" || brush === "shader";
+  return brush === "pencil" || brush === "mechanical-pencil" || brush === "grain" ||
+    brush === "shader" || isLegacyPen(tool) || tool === Pen.PAINTBRUSH_1;
 }
 
+/** Only pen/colour combinations supported independently of the samples. */
 export function supportsPaperProInk(tool: Pen, color: PenColor, argb?: number): boolean {
   return brushForTool[tool] !== undefined && lookupViewerColor(tool, color, argb) !== undefined;
 }
 
+/** A single low-pressure sample can change a historical pen from solid to textured. */
+export function supportsPaperProStroke(line: Line, argb?: number): boolean {
+  if (line.tool === Pen.PAINTBRUSH_1) return supportsLegacyPaintbrush(line, paintbrushMasks);
+  if (isLegacyPen(line.tool)) return supportsLegacyStroke(line, argb, legacyProfile);
+  return supportsPaperProInk(line.tool, line.color, argb);
+}
+
 type RasterLayer = {
-  kind: "copy" | "darken" | "source-over" | "multiply" | "add";
+  kind: "copy" | "paintbrush" | "darken" | "source-over" | "multiply" | "add";
   spans: RasterSpan[];
   color: Rgba;
 };
@@ -85,6 +101,16 @@ function* layers(
   };
   for (const { line, argb } of strokes) {
     const brush = brushForTool[line.tool];
+    if (line.tool === Pen.PAINTBRUSH_1) {
+      // The original paintbrush draws QPen segments. Grey is skipped,
+      // white sets the pen colour and other saved slots use black.
+      yield {
+        kind: "paintbrush",
+        spans: legacyPaintbrushSpans(line, camera, paintbrushMasks),
+        color: line.color === PenColor.WHITE ? [255, 255, 255, 255] : [0, 0, 0, 255],
+      };
+      continue;
+    }
     const [r, g, b, alpha] = viewerInkColor(line.tool, line.color, argb);
     const premultiplied: Rgba = [
       Math.trunc((r * alpha) / 255),
@@ -122,12 +148,14 @@ function* layers(
         spans: shaderStrokeSpans(line, camera, grid!, table),
         color: premultiplied,
       };
-    } else if (brush === "grain") {
+    } else if (brush === "grain" || isLegacyPen(line.tool)) {
       // The shared grain fill copies straight ARGB, including RGB
       // bytes that exceed the stored alpha.
       yield {
         kind: "copy",
-        spans: grainStrokeSpans(line, camera, table),
+        spans: brush === "grain"
+          ? grainStrokeSpans(line, camera, table)
+          : legacyStrokeSpans(line, camera, legacyProfile),
         color: [r, g, b, alpha],
       };
     } else if (brush === "highlighter") {
@@ -272,6 +300,9 @@ function* compositePasses(
 
   const divide255Word = (value: number) =>
     (value + ((value + 257) >>> 8)) >>> 8;
+  // Qt rounds each destination product when a cosmetic pen is thinner
+  // than one screen pixel. The newer span compositor truncates instead.
+  const brushProduct = (v: number) => (v + (v >>> 8) + 128) >>> 8;
   const multiplyChannel = (
     destination: number,
     a: number,
@@ -300,6 +331,13 @@ function* compositePasses(
           data[i + 1] = layer.color[1];
           data[i + 2] = layer.color[2];
           if (storedAlpha) storedAlpha[pixel] = layer.color[3];
+        } else if (layer.kind === "paintbrush") {
+          const keep = 255 - coverage;
+          const ink = layer.color[0] ? coverage : 0;
+          data[i] = ink + brushProduct(data[i]! * keep);
+          data[i + 1] = ink + brushProduct(data[i + 1]! * keep);
+          data[i + 2] = ink + brushProduct(data[i + 2]! * keep);
+          if (storedAlpha) storedAlpha[pixel] = coverage + brushProduct(storedAlpha[pixel]! * keep);
         } else {
           const destinationAlpha = storedAlpha?.[pixel] ?? 255;
           if (layer.kind === "multiply") {

@@ -54,7 +54,14 @@ export function grainStrokeSpans(
   camera: PencilCamera,
   table: Uint8Array,
 ): RasterSpan[] {
-  if (line.points.length < 2) return [];
+  // Only exact repeats of the first saved position update the opening nib.
+  // A real move can still round to zero length in the tile.
+  let start = 0;
+  while (start + 1 < line.points.length &&
+    line.points[start + 1]!.x === line.points[0]!.x &&
+    line.points[start + 1]!.y === line.points[0]!.y) start++;
+  if (start + 1 >= line.points.length) return [];
+  const samples = start ? line.points.slice(start) : line.points;
   const spans: RasterSpan[] = [];
   const { width, height } = paperProTileSize(camera);
   const originX = Math.round(camera.x);
@@ -78,7 +85,7 @@ export function grainStrokeSpans(
       tileX < Math.min(camera.width, bounds.right);
       tileX += width
     ) {
-      const points = line.points.map((point) => ({
+      const points = samples.map((point) => ({
         x: f32(point.x * camera.scale + (camera.x - tileX)),
         y: f32(point.y * camera.scale + (camera.y - tileY)),
         ...(paintbrush
@@ -215,15 +222,7 @@ export function grainStrokeSpans(
         const dx = f32(point.x - previous.x);
         const dy = f32(point.y - previous.y);
         const length = f32(Math.sqrt(multiplyAdd(dx, dx, f32(dy * dy))));
-        if (!length) {
-          // Pressure, width and speed can change while the nib is still
-          // stationary. Only the samples before the first edge replace it.
-          if (!previousSection) {
-            point.length = previous.length;
-            previous = point;
-          }
-          continue;
-        }
+        if (!length) continue;
         point.length = f32(previous.length + length);
         const nx = f32(-dy / length);
         const ny = f32(dx / length);

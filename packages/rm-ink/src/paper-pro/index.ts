@@ -5,6 +5,7 @@ export {
   retainPaperProInk,
   hasPaperProGrain,
   supportsPaperProInk,
+  supportsPaperProStroke,
   type NativeCamera,
   type NativeRasterRegion,
   type NativeStroke,

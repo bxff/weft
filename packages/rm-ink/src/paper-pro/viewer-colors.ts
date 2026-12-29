@@ -17,6 +17,9 @@ const paperProPalette: Partial<Record<PenColor, Rgba>> = {
   [PenColor.CYAN]: [0, 255, 255, 255],
   [PenColor.MAGENTA]: [255, 0, 255, 255],
   [PenColor.YELLOW_2]: [255, 255, 0, 255],
+  [PenColor.HIGHLIGHTER_BLUE]: [190, 234, 254, 255],
+  [PenColor.HIGHLIGHTER_ORANGE]: [255, 195, 140, 255],
+  [PenColor.HIGHLIGHTER_GRAY]: [199, 199, 198, 255],
 };
 
 /** v6 preserves custom ARGB as tag 8 on pen strokes and tag 10 on glyphs. */
@@ -35,7 +38,10 @@ export function lookupViewerColor(
   color: PenColor,
   customArgb?: number,
 ): Rgba | undefined {
-  if (color === PenColor.HIGHLIGHT && customArgb !== undefined) {
+  if (color === PenColor.HIGHLIGHT) {
+    // The v6 line reader initializes a missing tag 8 to transparent black.
+    // Glyph ranges use a separate field and a different default below.
+    if (customArgb === undefined) return [0, 0, 0, 0];
     return [
       (customArgb >>> 16) & 255,
       (customArgb >>> 8) & 255,
@@ -53,12 +59,8 @@ export function lookupViewerColor(
 /** Native glyphs use the highlighter palette, with tag 10 only for
  * custom color. An absent custom color and unknown indices paint black. */
 export function viewerGlyphColor(color: PenColor, argb?: number): Rgba {
-  switch (color) {
-    case PenColor.HIGHLIGHTER_BLUE: return [190, 234, 254, 255];
-    case PenColor.HIGHLIGHTER_ORANGE: return [255, 195, 140, 255];
-    case PenColor.HIGHLIGHTER_GRAY: return [199, 199, 198, 255];
-    default: return lookupViewerColor(Pen.HIGHLIGHTER_2, color, argb) ?? [0, 0, 0, 255];
-  }
+  if (color === PenColor.HIGHLIGHT && argb === undefined) return [0, 0, 0, 255];
+  return lookupViewerColor(Pen.HIGHLIGHTER_2, color, argb) ?? [0, 0, 0, 255];
 }
 
 export function viewerInkColor(tool: Pen, color: PenColor, customArgb?: number): Rgba {
@@ -73,7 +75,8 @@ export function viewerInkColor(tool: Pen, color: PenColor, customArgb?: number):
 // For a fully opaque color with binary RGB channels, each colored channel of a source-over span
 // is either its coverage or zero. Its monochrome mask can composite over text.
 export function paperProMaskColor(tool: Pen, color: PenColor, argb?: number): number | undefined {
-  if (tool !== Pen.FINELINER_1 && tool !== Pen.FINELINER_2 && tool !== Pen.CALLIGRAPHY) return;
+  if (tool !== Pen.FINELINER_1 && tool !== Pen.FINELINER_2 &&
+      tool !== Pen.SOLID_PEN && tool !== Pen.RESERVED_PEN && tool !== Pen.CALLIGRAPHY) return;
   const rgba = lookupViewerColor(tool, color, argb);
   if (!rgba) return;
   const [r, g, b, a] = rgba;

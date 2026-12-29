@@ -58,6 +58,8 @@ function brushFor({ tool, grainOrigin }: NativeStroke['line'], camera: NativeCam
             return 4
         case Pen.FINELINER_1:
         case Pen.FINELINER_2:
+        case Pen.SOLID_PEN:
+        case Pen.RESERVED_PEN:
         case Pen.CALLIGRAPHY:
             return 2
         default:

@@ -94,6 +94,27 @@ test("a stationary marker or brush keeps the last nib setting before the first e
   }
 });
 
+test("grain selects the last stationary nib before tile rounding hides the first move", async () => {
+  const { compiledInk } = await import("../src/paper-pro/compiled-ink");
+  const paint = compiledInk(new WebAssembly.Module(await Bun.file(new URL("../native/ink.wasm", import.meta.url)).arrayBuffer()));
+  const view = { width: 200, height: 64, x: 0, y: 0, scale: 1.25 };
+  for (const tool of [Pen.MARKER_2, Pen.PAINTBRUSH_2]) {
+    const { line } = stroke(tool, PenColor.BLACK);
+    const first = { x: 103 + 2 ** -17, y: 18, width: 64, pressure: 159, speed: 0, direction: 0 };
+    const thin = { ...first, width: 2, pressure: 254, speed: 16 };
+    const moved = { ...thin, x: 103 + 2 ** -16 };
+    const end = { ...first, x: 133, y: 25.25, width: 24, pressure: 220, speed: 200 };
+    expect(Math.fround(first.x * view.scale)).toBe(Math.fround(moved.x * view.scale));
+    const draw = (...points: typeof line.points) => [{ line: { ...line, points } }];
+    const expected = rasterizePaperProInk(draw(first, end), view);
+    expect(expected).not.toEqual(rasterizePaperProInk(draw(thin, end), view));
+    for (const strokes of [draw(first, moved, end), draw(thin, first, moved, moved, end)]) {
+      expect(rasterizePaperProInk(strokes, view)).toEqual(expected);
+      expect(paint(strokes, view)).toEqual(expected);
+    }
+  }
+});
+
 test("pencil grain follows the text anchor without changing the stored points", () => {
   const { line } = stroke(PaperProPen.PENCIL_2);
   const original = structuredClone(line);
@@ -192,13 +213,22 @@ const pens = [
   ],
 ] as const;
 
-test("Paper Pro eligibility rejects legacy brush and unsupported palette records", () => {
+test("Paper Pro eligibility rejects unknown colours and pens that need sample inspection", () => {
   for (const [, tool] of pens) expect(supportsPaperProInk(tool, PenColor.BLUE)).toBe(true);
   for (const tool of [Pen.PENCIL_1, Pen.MARKER_1]) {
     expect(supportsPaperProInk(tool, PenColor.BLUE)).toBe(false);
   }
-  expect(supportsPaperProInk(Pen.MARKER_2, PenColor.HIGHLIGHT)).toBe(false);
-  expect(supportsPaperProInk(Pen.MARKER_2, PenColor.HIGHLIGHT, 0)).toBe(true);
+  expect(supportsPaperProInk(Pen.MARKER_2, PenColor.LAST_COLOR)).toBe(false);
+});
+
+test("an absent custom stroke colour and explicit zero have the same effect on later ink", () => {
+  const overlay = stroke(Pen.HIGHLIGHTER_2, PenColor.PINK, true);
+  for (const [, tool] of pens) {
+    expect(supportsPaperProInk(tool, PenColor.HIGHLIGHT)).toBe(true);
+    expect(digest([stroke(tool, PenColor.HIGHLIGHT), overlay])).toBe(
+      digest([stroke(tool, PenColor.HIGHLIGHT, false, 0), overlay]),
+    );
+  }
 });
 
 test("optional Paper Pro color accepts complete ARGB and ignores truncated trailing data", () => {

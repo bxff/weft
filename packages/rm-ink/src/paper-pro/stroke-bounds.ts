@@ -13,10 +13,17 @@ export function paperProTileSize(camera: { landscape?: boolean | undefined }) {
 // The tablet selects tiles using the pen setting before it reads the
 // recorded sample widths. A wide nib alone cannot enter the next tile.
 const widths: Partial<Record<Pen, number>> = {
+  [Pen.PAINTBRUSH_1]: 50,
+  [Pen.PENCIL_1]: 50,
+  [Pen.BALLPOINT_1]: 2,
+  [Pen.MARKER_1]: 20,
+  [Pen.MECHANICAL_PENCIL_1]: 3,
   [PaperProPen.PENCIL_2]: 18,
   [PaperProPen.MECHANICAL_PENCIL_2]: 4,
   [PaperProPen.BALLPOINT_2]: 2,
   [Pen.MARKER_2]: 20,
+  [Pen.SOLID_PEN]: 2,
+  [Pen.RESERVED_PEN]: 2,
   [Pen.HIGHLIGHTER_1]: 30,
   [Pen.HIGHLIGHTER_2]: 30,
   [Pen.PAINTBRUSH_2]: 15,
