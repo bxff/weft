@@ -136,7 +136,11 @@ Two strokes drawn with different tools can have the same pixels. On our first th
 
 The next three sheets put a broad stroke beside a tile boundary. The centre of the stroke stays to one side. The pen setting determines which tiles the tablet draws into, even when the saved samples give the stroke a much wider tip. The two pencils now disagree. So do Calligraphy and Fineliner. Of the 90 ways to swap one pen ID for another, only the two directions between the original and current Fineliner still match across all six sheets.
 
-The [test](pen-ids.test.ts) reads every supported pen ID from the renderer and requires a separate row for it on each sheet. It checks the saved file and the RGB digest of the tablet crop against the reference and the worker. Run the substitutions with the second command.
+The [test](pen-ids.test.ts) checks all ten IDs on the sheets. Each ID must have a row on every sheet. It checks the saved file and the RGB digest of the tablet crop against the reference and the worker. Run the substitutions with the second command.
+
+One older Highlighter turned up when we checked saved files against the generator. Its ID is 5. A horizontal stroke from x = 50 to x = 70 with width 40 covers 30 columns. With the current Highlighter (18) it covers 20. A taper is more interesting. Each side extends along its own edge, so the two corners can move closer together. A final sample at the same position can still change the length of the cap.
+
+The same test saves and reopens six synthetic paths with each Highlighter. It checks the complete 810 × 1080 RGBA tile against digests from the drawing routine in Paper Pro 3.29.1.0. We ran that routine offline with the cap setting for each ID. The legacy samples have no physical display captures in this set. The editor sends pages with ID 5 to the worker because the retained shader only draws the flat ends.
 
 ```sh
 bun test apps/web/bench/ink-parity/pen-ids.test.ts
@@ -155,7 +159,7 @@ bun run bench:ink:explore --seed 4 --runs 1000 --out /tmp/ink.json --coverage /t
 bun run bench:ink:explore --gpu --seed 35 --runs 1000 --out /tmp/ink.json
 ```
 
-The explorer varies pen samples, colour, order and zoom. It draws from all 140 pen and colour pairs supported by the renderer, including the older fineliner. It tries single samples, repeated coordinates and points on either side of a tile edge. A drawing becomes a parent when it enters a new function, takes a new branch or reaches a new visit count range (1, 2–3, 4–7, …).
+The explorer varies pen samples, colour, order and zoom. It draws from all 154 pen and colour pairs supported by the renderer. The text explorer uses the same eleven pen IDs, including the older Fineliner and Highlighter. It tries single samples, repeated coordinates and points on either side of a tile edge. A drawing becomes a parent when it enters a new function, takes a new branch or reaches a new visit count range (1, 2–3, 4–7, …).
 
 `--coverage` records file, line and column for each instrumented function and decision. The `functions` list shows which bodies ran after setup. `locations` lists the outcomes taken and missed for conditions, loop tests, short circuits and switch cases, including fallthrough. For example, a missed `nullish` outcome means every sample supplied the value to the left of `??`. Try omitting that value in the generator.
 

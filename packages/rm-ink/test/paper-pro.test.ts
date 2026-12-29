@@ -194,7 +194,7 @@ const pens = [
 
 test("Paper Pro eligibility rejects legacy brush and unsupported palette records", () => {
   for (const [, tool] of pens) expect(supportsPaperProInk(tool, PenColor.BLUE)).toBe(true);
-  for (const tool of [Pen.PENCIL_1, Pen.MARKER_1, Pen.HIGHLIGHTER_1]) {
+  for (const tool of [Pen.PENCIL_1, Pen.MARKER_1]) {
     expect(supportsPaperProInk(tool, PenColor.BLUE)).toBe(false);
   }
   expect(supportsPaperProInk(Pen.MARKER_2, PenColor.HIGHLIGHT)).toBe(false);

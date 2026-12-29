@@ -27,7 +27,7 @@ test("seeded mutations reuse parents without changing them", () => {
     Object.freeze(scene.camera);
     parents.push(scene);
   }
-  expect(pens.size).toBe(10);
+  expect(pens.size).toBe(11);
 });
 
 test("fresh scenes reach every supported pen and colour, including taps and coincident samples", () => {
@@ -53,7 +53,7 @@ test("fresh scenes reach every supported pen and colour, including taps and coin
       pens.add(pen);
     }
   }
-  expect(expected.size).toBe(140);
+  expect(expected.size).toBe(154);
   expect(pairs).toEqual(expected);
   expect(taps).toEqual(pens);
   expect(repeats).toEqual(pens);
@@ -85,7 +85,7 @@ test("the hardware export gives a repeatable v6 page of short paths", () => {
   const page = mixed(43);
   expect(page).toEqual(mixed(43));
   const strokes = strokesFor(RmDocument.parse(page));
-  expect(new Set(strokes.map((s) => s.line.tool)).size).toBe(10);
+  expect(new Set(strokes.map((s) => s.line.tool)).size).toBe(11);
   expect(strokes.some((s) => s.line.points.some((p) => p.width === 0))).toBe(true);
   expect(strokes.every((s) => s.line.points.length >= 2)).toBe(true);
 });

@@ -17,6 +17,7 @@ const widths: Partial<Record<Pen, number>> = {
   [PaperProPen.MECHANICAL_PENCIL_2]: 4,
   [PaperProPen.BALLPOINT_2]: 2,
   [Pen.MARKER_2]: 20,
+  [Pen.HIGHLIGHTER_1]: 30,
   [Pen.HIGHLIGHTER_2]: 30,
   [Pen.PAINTBRUSH_2]: 15,
   [Pen.CALLIGRAPHY]: 6,

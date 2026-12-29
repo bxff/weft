@@ -96,6 +96,7 @@ const replay = values.replay === undefined || textMode ? undefined : readCase(in
 // Install before loading either implementation. Replay skips the transform.
 if (values.replay === undefined) instrument(textMode);
 const { Pen } = await import("@weft/rm-format");
+const { canRetainStroke } = await import("../../src/lib/tldraw/retained-pens");
 const { explorer, shrink } = await import("./scenes");
 const { rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProInk } = await import("@weft/rm-ink/paper-pro");
 const { paintReturnedInk, returnSurface } = await import("../../src/lib/tldraw/return-ink");
@@ -242,7 +243,7 @@ function check({ strokes, camera }: Scene, frame?: TextFrame) {
   // Tracing the same closed path twice must leave the mask unchanged.
   for (const stroke of strokes) {
     const { points, tool } = stroke.line;
-    if (tool !== Pen.HIGHLIGHTER_2 || points.length < 3) continue;
+    if ((tool !== Pen.HIGHLIGHTER_2 && tool !== Pen.HIGHLIGHTER_1) || points.length < 3) continue;
     const a = points[0]!,
       b = points.at(-1)!;
     if (Math.hypot(a.x - b.x, a.y - b.y) * camera.scale < 1 / 64) continue;
@@ -257,7 +258,7 @@ const gpu = values.gpu || replay?.gpu ? await (await import("./browser")).openIn
 let gpuScenes = 0;
 async function inspect(scene: Scene) {
   const issue = check(scene);
-  if (issue || !gpu || scene.strokes.some((s) => s.line.grainOrigin)) return issue;
+  if (issue || !gpu || !scene.strokes.every(canRetainStroke)) return issue;
   gpuScenes++;
   const result = await gpu.page.evaluate((s) => window.exploreInkProbe(s), scene);
   if (result) return { mode: "WebGL", ...result };

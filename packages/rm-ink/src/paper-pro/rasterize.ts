@@ -53,6 +53,7 @@ const brushForTool: Partial<Record<Pen, NativeBrush>> = {
   [Pen.SHADER]: "shader",
   [Pen.MARKER_2]: "grain",
   [Pen.PAINTBRUSH_2]: "grain",
+  [Pen.HIGHLIGHTER_1]: "highlighter",
   [Pen.HIGHLIGHTER_2]: "highlighter",
 };
 

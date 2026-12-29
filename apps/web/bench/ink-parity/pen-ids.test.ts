@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { Pen, PenColor, RmDocument } from "@weft/rm-format";
+import { END_MARKER, Pen, PenColor, RmDocument } from "@weft/rm-format";
 import { rasterizePaperProInk, supportsPaperProInk, type NativeStroke } from "@weft/rm-ink/paper-pro";
 import { compiledInk } from "@weft/rm-ink/paper-pro/compiled";
 import pages from "./paper-pro/pen-ids/manifest.json";
+import { canRetainStroke } from "../../src/lib/tldraw/retained-pens";
 import { strokesFor } from "./strokes";
 
 // Registered landscape view on Paper Pro 3.29.1.0. The digest includes
@@ -19,8 +20,8 @@ const folder = join(import.meta.dir, "paper-pro/pen-ids");
 const paint = compiledInk(
   new WebAssembly.Module(readFileSync(join(import.meta.dir, "../../../../packages/rm-ink/native/ink.wasm"))),
 );
-const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-const pens = Array.from({ length: Pen.UNDEFINED }, (_, id) => id as Pen).filter((tool) =>
+const digest = (bytes: Uint8Array | Uint8ClampedArray) => createHash("sha256").update(bytes).digest("hex");
+const supported = Array.from({ length: Pen.UNDEFINED }, (_, id) => id as Pen).filter((tool) =>
   Array.from({ length: PenColor.LAST_COLOR }, (_, color) => color).some((color) =>
     supportsPaperProInk(tool, color, 0x80808080),
   ),
@@ -46,7 +47,12 @@ function band({ line }: NativeStroke) {
   return Math.floor((line.points[0]!.y - firstRow) / rowHeight);
 }
 
-test("every saved pen the renderer accepts has an independent tablet row", () => {
+test("every supported pen has a tablet row or a separate native tile check", () => {
+  // ID 5 is the older square-cap highlighter. The six live sheets predate
+  // its discovery, so the independent tile checks below cover it separately.
+  const pens = supported.filter((id) => id !== Pen.HIGHLIGHTER_1);
+  expect(supported).toContain(Pen.HIGHLIGHTER_1);
+  expect(pens).toHaveLength(10);
   expect(pages.length).toBe(6);
   const distinguish = process.env.WEFT_INK_SWAP_PENS === "1";
   const changed = new Set<string>();
@@ -90,3 +96,66 @@ test("every saved pen the renderer accepts has an independent tablet row", () =>
     expect(identical).toEqual([[Pen.FINELINER_1, Pen.FINELINER_2], [Pen.FINELINER_2, Pen.FINELINER_1]]);
   }
 }, 60_000);
+
+// SHA-256 of opaque 810 × 1080 RGBA tiles from the Paper Pro 3.29.1.0
+// drawing routine. These are isolated native renders, not display captures.
+const caps = [
+  {
+    name: "widen", color: PenColor.YELLOW, scale: 1,
+    points: [[50, 50, 40], [70, 50, 80]],
+    square: "34e100a0a497c601dc32fa2c72db7ce4631e8071be5ff2890526aab3cddd0347",
+    flat: "31ae474c6dbb1f87f68db721bd1ef244f12fbea606c937871dd94de39d6ebebb",
+  },
+  {
+    name: "still-end", color: PenColor.YELLOW, scale: 1,
+    points: [[50, 50, 40], [70, 50, 80], [70, 50, 40]],
+    square: "227fa1c27a787f5427d17a846e742056d07c3dad2a9075afe59fedad38a15735",
+    flat: "31ae474c6dbb1f87f68db721bd1ef244f12fbea606c937871dd94de39d6ebebb",
+  },
+  {
+    name: "closed", color: PenColor.YELLOW, scale: 1,
+    points: [[30, 30, 32], [80, 60, 61], [56, 85, 128], [30, 30, 24]],
+    square: "f3105552ed211a19035986467dc141aed0139f7932c4fa9dafe6f3226c10f579",
+    flat: "c77c88128ad4979bc7c3a079c3af3f476c62837f7fff8823235633c7b7a4a8aa",
+  },
+  {
+    name: "subpixel", color: PenColor.YELLOW, scale: 1,
+    points: [[38.5, 37.125, 40], [38.53125, 37.25, 36]],
+    square: "9f09e4e08fee293afaf7f15e75aca0ecbc98b6873eac19b35bd96a18cf4a0460",
+    flat: "e93c150c37da2c2cd10a479aaa168da8b0e1b2ba49ae9025e7dadc452a93679c",
+  },
+  {
+    name: "black-default", color: PenColor.BLACK, scale: 1,
+    points: [[59, 36, 44], [49, 85, 44]],
+    square: "687afea38e7122d1c487869180b0918b2079f57475709e94a67878124590ad72",
+    flat: "7bb1aae1af73b61b64c00a65fc6f374789a4fb50e627fd59a3a82d4a548fd38a",
+  },
+  {
+    name: "zoom-5-2", color: PenColor.PINK, scale: 1.125,
+    points: [[51.0625, 44.171875, 9], [51.125, 44.21875, 41], [51.4375, 45.75, 11]],
+    square: "60922b631494d065c59ed589d98554692dca98b65449cef1df8db83329391c6c",
+    flat: "60922b631494d065c59ed589d98554692dca98b65449cef1df8db83329391c6c",
+  },
+] as const;
+
+for (const { name, color, scale, points, square, flat } of caps) {
+  test("saved highlighter caps match the native tile, " + name, () => {
+    const view = { width: 810, height: 1080, x: 0, y: 0, scale };
+    for (const [tool, expected] of [[Pen.HIGHLIGHTER_1, square], [Pen.HIGHLIGHTER_2, flat]] as const) {
+      const authorUuid = "3613d8fe-efa4-4d6d-9169-3ab7426b0ee2";
+      const doc = RmDocument.empty(authorUuid);
+      doc.appendLines([{
+        kind: "line", tool, color, startingLength: 0, thicknessScale: 1, timestamp: END_MARKER, moveId: null,
+        points: points.map(([x, y, width]) => ({ x, y, width, pressure: 153, direction: 12, speed: 19 })),
+      }], { authorUuid });
+      const strokes = strokesFor(RmDocument.parse(doc.serialize()));
+      expect(strokes).toHaveLength(1);
+      expect(strokes[0]!.line.tool).toBe(tool);
+      expect(strokes.every(canRetainStroke)).toBe(tool === Pen.HIGHLIGHTER_2);
+      expect(digest(rasterizePaperProInk(strokes, view))).toBe(expected);
+      const worker = paint(strokes, view);
+      if (!worker) throw Error("Ink worker declined the highlighter");
+      expect(digest(worker)).toBe(expected);
+    }
+  });
+}

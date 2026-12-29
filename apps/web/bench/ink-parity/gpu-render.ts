@@ -1,3 +1,4 @@
+import { canRetainStroke } from "../../src/lib/tldraw/retained-pens";
 import type { Scene } from "./scenes";
 import { meshSurface } from "../../src/lib/tldraw/scene-mesh";
 import { RmDocument } from "@weft/rm-format";
@@ -12,7 +13,7 @@ export type Render = (input: string, png: string, view: NativeCamera, bounds: nu
 const bytes = (s: string) => Uint8Array.from(atob(s), (x) => x.charCodeAt(0));
 const render: Render = async (input, png, view, [left, top, right, bottom]) => {
   const strokes = strokesFor(RmDocument.parse(bytes(input)));
-  if (strokes.some((s) => s.line.grainOrigin)) return "worker";
+  if (!strokes.every(canRetainStroke)) return "worker";
   const image = await createImageBitmap(new Blob([bytes(png)], { type: "image/png" }), {
     colorSpaceConversion: "none",
   });
@@ -59,7 +60,7 @@ function compare(
 // Retain a single loaded scene while the zoom changes, as the editor does.
 function zoom(input: string, views: NativeCamera[]) {
   const strokes = strokesFor(RmDocument.parse(bytes(input)));
-  if (!strokes.length || strokes.some((s) => s.line.grainOrigin)) throw Error("Expected retained ink");
+  if (!strokes.length || !strokes.every(canRetainStroke)) throw Error("Expected retained ink");
   mesh.load(strokes);
   for (const view of views) {
     const expected = rasterizePaperProInk(strokes, view);

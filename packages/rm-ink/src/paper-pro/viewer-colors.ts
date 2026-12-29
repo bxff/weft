@@ -44,7 +44,7 @@ export function lookupViewerColor(
     ];
   }
   return paperProPalette[
-    tool === Pen.HIGHLIGHTER_2 && color === PenColor.BLACK
+    (tool === Pen.HIGHLIGHTER_1 || tool === Pen.HIGHLIGHTER_2) && color === PenColor.BLACK
       ? PenColor.YELLOW
       : color
   ];

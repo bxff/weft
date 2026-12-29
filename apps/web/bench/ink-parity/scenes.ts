@@ -2,18 +2,6 @@ import { END_MARKER, PaperProPen, Pen, PenColor, type Point } from "@weft/rm-for
 import { supportsPaperProInk, type NativeCamera, type NativeStroke } from "@weft/rm-ink/paper-pro";
 
 export type Scene = { strokes: NativeStroke[]; camera: NativeCamera };
-export const tools = [
-  PaperProPen.PENCIL_2,
-  PaperProPen.MECHANICAL_PENCIL_2,
-  PaperProPen.BALLPOINT_2,
-  Pen.MARKER_2,
-  Pen.FINELINER_2,
-  Pen.CALLIGRAPHY,
-  Pen.HIGHLIGHTER_2,
-  Pen.SHADER,
-  Pen.PAINTBRUSH_2,
-];
-
 // All edits are immutable. Previously interesting scenes remain usable as parents.
 export function choices(seed: number) {
   function random() {
@@ -32,6 +20,9 @@ const brushes = Array.from({ length: Pen.UNDEFINED }, (_, id) => id as Pen).flat
   const colors = palette.filter(color => supportsPaperProInk(tool, color, 0x80808080));
   return colors.length ? [{ tool, colors }] : [];
 });
+
+// Text edits and standalone ink must exercise the same saved pen IDs.
+export const tools = brushes.map(({ tool }) => tool);
 
 export function explorer(seed: number, mode: "viewport" | "fixture" = "viewport") {
   const { random, int, pick } = choices(seed);

@@ -43,7 +43,7 @@ function page({ tool, ink, range, peer }: TextScene, split: boolean) {
   createRootText(doc);
   const group = addInkGroup(doc, authorUuid);
   doc.appendLine({
-    kind: "line", tool, color: tool === Pen.HIGHLIGHTER_2 ? PenColor.YELLOW : PenColor.BLACK,
+    kind: "line", tool, color: tool === Pen.HIGHLIGHTER_1 || tool === Pen.HIGHLIGHTER_2 ? PenColor.YELLOW : PenColor.BLACK,
     thicknessScale: 1, startingLength: Math.fround(ink?.startingLength ?? 0), points: points(464, 0, ink),
     timestamp: END_MARKER, moveId: null,
   }, { authorUuid, parentId: group.nodeId });
