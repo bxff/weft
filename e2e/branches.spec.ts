@@ -1,8 +1,8 @@
-import { expect, type Page } from '@playwright/test'
+import { expect, type Page, type Route } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { colorPagesPdf } from './pdf-fixture'
 import { ebook } from '../fixtures/epub'
-import { tabletFixture } from './v3'
+import { directoryId, tabletFixture } from './v3'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
 // Invitations include credentials in the fragment. Keep even disposable
@@ -995,16 +995,44 @@ test('branch approval waits for native photos in both previews', async ({ page }
 
 async function reviewNativeChange(page: Page, origin: string, action: 'large-text-history' | 'eraser-strokes') {
     await create(page)
+    const root = directoryId(page)
     await placeLabel(page, 'Signature')
     await click(page, 'Sync')
     await click(page, 'Close')
     const tablet = await tabletFixture(page, origin)
     await tablet(action)
+    const pending = Promise.withResolvers<Route>()
+    if (action === 'eraser-strokes') await page.route(url => url.pathname.endsWith('/read') &&
+        !url.pathname.endsWith('/' + root + '/read'), route => pending.resolve(route), { times: 1 })
     await page.goto('/library')
     await openNotebook(page, notebook)
-    if (action === 'large-text-history') await expect(page.getByText(/too many text edits/)).toBeVisible()
-    await click(page, 'Branches')
+    if (action === 'large-text-history') {
+        await expect(page.getByText(/too many text edits/)).toBeVisible()
+        await click(page, 'Branches')
+    } else {
+        // Press on the cached page. Finish the native download and the
+        // subsequent last-opened batch before releasing the same button.
+        const read = await pending.promise
+        const trigger = branches(page)
+        const box = (await trigger.boundingBox())!
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+        await page.mouse.down()
+        const uninterrupted = await trigger.evaluateHandle(button => {
+            let enabled = true
+            const observer = new MutationObserver(() => { enabled = false })
+            observer.observe(button, { attributes: true, attributeFilter: ['disabled'] })
+            return () => { observer.disconnect(); return enabled && button.isConnected }
+        })
+        try {
+            const visit = page.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit'))
+            await read.continue()
+            await visit
+            expect(await uninterrupted.evaluate(done => done())).toBe(true)
+        } finally { await page.mouse.up() }
+    }
+    await expect(dialog(page)).toBeVisible()
     await click(page, draft)
+    await expect(textShape(page, 'Signature')).toBeVisible()
     await click(page, 'Branches')
     await click(page, 'Review changes')
 }

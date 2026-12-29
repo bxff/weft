@@ -547,7 +547,9 @@ test('manual sync rechecks Trash before sending a queued edit', async ({ page, b
     } finally { await peer.close() }
 })
 
-for (const fail of [false, true]) test('a peer update waits for pointer release' + (fail ? ' after a failed read' : ''), async ({ page, browser }) => {
+for (const gesture of ['canvas', 'retry', 'header']) test('a peer update waits for pointer release' +
+    (gesture === 'retry' ? ' after a failed read' : gesture === 'header' ? ' outside Branches' : ''), async ({ page, browser }) => {
+    const fail = gesture === 'retry'
     await observe(page)
     const code = await createLibrary(page)
     await createItem(page, 'Gesture')
@@ -563,7 +565,8 @@ for (const fail of [false, true]) test('a peer update waits for pointer release'
         await quiet(page)
         const before = await count(page, 'notebookChanges')
         const box = (await canvas(page).boundingBox())!
-        await page.mouse.move(box.x + 150, box.y + 340)
+        if (gesture === 'header') await button(page, 'Branches').hover()
+        else await page.mouse.move(box.x + 150, box.y + 340)
         await page.mouse.down()
         const seen = await count(page, 'pulls')
         if (fail) await page.evaluate(() => { window.weftWatch.unavailable = 'notebook' })
@@ -579,7 +582,9 @@ for (const fail of [false, true]) test('a peer update waits for pointer release'
             await page.evaluate(() => { delete window.weftWatch.unavailable })
         }
         const beforeRelease = await count(page, 'pulls')
+        if (gesture === 'header') await page.mouse.move(box.x + 150, box.y + 340)
         await page.mouse.up()
+        if (gesture === 'header') await expect(page.getByRole('dialog')).toBeHidden()
         await expect.poll(() => count(page, 'pulls'), { timeout: 1800 }).toBeGreaterThan(beforeRelease)
         await expect(text).toHaveText('After release', { timeout: 4200 })
         await expect(synced).toBeVisible()
