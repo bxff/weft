@@ -76,7 +76,7 @@ To continue with the desktop page alone, choose **Keep desktop copy**, then **Ar
 
 ## If a page won’t sync
 
-- **Send page is unavailable.** Finish **Check sync** in reMarkable and refresh the page in Weft. If Weft still can’t verify the page, the draft stays on your Mac.
+- **Send page is unavailable.** Close the notebook in reMarkable, run **Check sync**, then choose **Refresh page** in Weft. A rename or a change to the last page you opened can leave the notebook details out of date. You can still send if the original drawing and its images match the desktop index. If the drawing itself changed, Weft waits for reMarkable to finish indexing it before combining the edits. Your draft stays on your Mac.
 - **The page still says Draft on this Mac.** The drawing hasn’t reached the desktop library. If reMarkable was already closed and Weft still asked you to quit, let the draft finish saving, run `try-weft --update` in Terminal and use the new tab. Open the same page and send it again.
 - **The drawing only appears on your Mac.** Check that the notebook still [syncs through reMarkable](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
 - **The page opens read-only.** You can draw over a photo. Use reMarkable to add, move or delete the photo itself, then refresh the page in Weft. If a photo is missing, let the desktop app finish downloading it. EPUBs, older pages and pages with missing backgrounds may open read-only. Some paper templates are unavailable.

@@ -374,9 +374,14 @@ async function describe(paper: MacPaper, draft?: Saved) {
     const separate = state === 'conflict' || state === 'review'
     if (separate && draft?.sent) prior = await original(paper, draft)
     const local = draft && (separate || !draft.sent) ? overlayOf(separate ? draft.overlay : overlay) : undefined
+    // Only the original drawing qualifies when the catalogue lags behind.
+    // Require the retained ancestor, the selected sheet and all photo bindings.
+    // The first edit on an original page will retain these bytes at save time.
+    const canSend = paper.indexed || !!(paper.newerDetails && (!draft ||
+        state === 'draft' && draft.ancestor && draft.base === baseOf(paper) && prior?.equals(paper.ink)))
     return {
         focus: local && draftFocus(local),
-        state, indexed: paper.indexed, base, version: draft?.version ?? '',
+        state, indexed: paper.indexed, canSend, base, version: draft?.version ?? '',
         content: paper.content.toString('base64'), template: paper.template, pdfHash: paper.pdfHash,
         ink, overlay, merged, missingAssets: !paper.native, ambiguousTemplate: paper.ambiguousTemplate,
         other: separate ? draft?.ink : undefined,
@@ -614,8 +619,8 @@ function exchange(slot: string, file: string, replace: boolean) {
 async function prepare({ root, doc, page }: Sheet, draft: Saved, reviewedBase?: string) {
     check(!draft.sent, changed)
     const paper = await readPaper(root, doc, page)
-    check(paper.indexed, waiting)
     const view = await describe(paper, draft)
+    check(view.canSend, waiting)
     // The desktop may have synced since this tab opened. Include a
     // verified continuation of the draft's base in this very send.
     const expected = reviewedBase ?? draft.base
@@ -692,13 +697,15 @@ export async function sendSheet(sheet: Sheet, version: string, install = exchang
         check((await read(slot)).equals(ink))
         await recordHandoff(dir, record, 'prepared')
         const before = await readPaper(root, doc, page)
-        check(before.indexed, waiting)
+        check(before.indexed || before.newerDetails && paper.newerDetails, waiting)
+        if (paper.newerDetails) check(before.context === paper.context, changed)
         check(baseOf(before) === view.base, changed)
         await install(slot, target, !!paper.ink.length)
         try {
             await syncDirectory(dirname(target))
             await syncDirectory(archive)
             const after = await readPaper(root, doc, page)
+            if (paper.newerDetails) check(after.context === paper.context)
             // Only the native file may change. Filing, reading state and
             // another notebook’s index entry are independent of this send.
             check(baseOf(after, native.hash) === view.base && after.ink.equals(ink))

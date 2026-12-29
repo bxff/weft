@@ -158,8 +158,8 @@ export async function startMac(home: string, readOnly: boolean) {
         const opening = (base: string) => [profile, doc, page, base].join('/')
         if (action === 'pickup') {
             // Checking an editable canvas must never replace its contents.
-            const { version, state, indexed, base } = await openSheet(sheet, true)
-            return { version, state, indexed, base }
+            const { version, state, indexed, canSend, base } = await openSheet(sheet, true)
+            return { version, state, indexed, canSend, base }
         }
         if (action === 'page') {
             let paper!: MacPaper
