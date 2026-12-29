@@ -130,6 +130,22 @@ The same command zooms in on a marker that crosses the second tile at 2×. It th
 
 The worker uses WebAssembly for most pens. It calls the TypeScript reference code for highlighters and shaders. Some samples use only those tools. Agreement on those samples checks how the worker combines strokes. The independent reference for the pixels is the tablet capture.
 
+### Did we pick the right pen?
+
+Two strokes drawn with different tools can have the same pixels. On our first three sheets we could swap the two pencils without changing the image. We could also replace Calligraphy with Fineliner.
+
+The next three sheets put a broad stroke beside a tile boundary. The centre of the stroke stays to one side. The pen setting determines which tiles the tablet draws into, even when the saved samples give the stroke a much wider tip. The two pencils now disagree. So do Calligraphy and Fineliner. Of the 90 ways to swap one pen ID for another, only the two directions between the original and current Fineliner still match across all six sheets.
+
+The [test](pen-ids.test.ts) reads every supported pen ID from the renderer and requires a separate row for it on each sheet. It checks the saved file and the RGB digest of the tablet crop against the reference and the worker. Run the substitutions with the second command.
+
+```sh
+bun test apps/web/bench/ink-parity/pen-ids.test.ts
+WEFT_INK_SWAP_PENS=1 bun test apps/web/bench/ink-parity/pen-ids.test.ts
+python3 apps/web/bench/ink-parity/tablet.py --generated apps/web/bench/ink-parity/paper-pro/pen-ids /tmp/pens.rmdoc
+```
+
+The last command packs the six [synthetic pages](paper-pro/pen-ids) for an independent check. We collected the [digests](paper-pro/pen-ids/manifest.json) on 29 December 2026 on a Paper Pro running 3.29.1.0. We visited each three-page set in order 1, 2, 3, 2, 1, 2 and verified the returned files. The display was 2154 × 1632 in landscape at 1× with the page origin at (1074, 0). Hash the raw RGB bytes of each settled frame in row order from (160, 140) inclusive to (1990, 1632) exclusive with SHA-256. All twelve visits matched. This checks what happens to saved strokes. It cannot identify which internal function drew them or how the tablet chose their widths during writing.
+
 ### Look for new failures
 
 Run from the repository root. The first command needs only Bun and the installed dependencies. Add `--gpu` to exercise the editor in Playwright Chromium.
