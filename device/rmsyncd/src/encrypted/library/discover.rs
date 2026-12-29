@@ -737,7 +737,13 @@ impl Directory {
                         pending.failed_open = None;
                         pending.log = Some(book.journal.clone());
                         // Capture locally until the directory and first save commit together.
-                        pending.task = Some(start(book, state, registry, true));
+                        pending.task = Some(start(
+                            book,
+                            state,
+                            registry,
+                            true,
+                            relay::Priority::Backfill,
+                        ));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         failed();

@@ -16,6 +16,7 @@ import { RefResolver } from '../packages/sync-engine/src/refs'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 import { directoryId, notebookAppend } from './v3'
 import { relayLink } from './relay-link'
+import { coldReceiver } from './cold-receiver'
 import { saveThroughReader } from './page-resave'
 
 test.use({ serviceWorkers: 'block', trace: 'off', screenshot: 'off', video: 'off' })
@@ -143,12 +144,12 @@ type Delivery = {
     tree: string
     start: () => Promise<string>
     drain: (boot: number) => Promise<string[]>
-    refreshes: () => string[]
+    refreshes: (path?: string) => string[]
     heard: (path: string) => boolean
     exited: () => boolean
 }
 
-async function withTablet(page: Page, baseURL: string | undefined, relative: string, run: (device: Delivery) => Promise<void>) {
+async function withTablet(page: Page, baseURL: string | undefined, relative: string, run: (device: Delivery) => Promise<void>, receiver?: string) {
     if (!baseURL || !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseURL)) throw Error('Private relay required')
     const root = mkdtempSync(join(tmpdir(), 'weft-delivery-'))
     const native = join(root, 'xochitl')
@@ -164,8 +165,13 @@ async function withTablet(page: Page, baseURL: string | undefined, relative: str
         const profile = page.waitForEvent('download')
         await button(page, 'Save tablet profile').click()
         const data = readFileSync(await (await profile).path())
-        if (JSON.parse(data.toString()).sync.relay !== baseURL) throw Error('Unexpected relay in test profile')
-        writeFileSync(config, data, { mode: 0o600, flag: 'wx' })
+        const settings = JSON.parse(data.toString())
+        if (settings.sync.relay !== baseURL) throw Error('Unexpected relay in test profile')
+        if (receiver) {
+            if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(receiver)) throw Error('Private receiver required')
+            settings.sync.relay = receiver
+        }
+        writeFileSync(config, receiver ? JSON.stringify(settings) : data, { mode: 0o600, flag: 'wx' })
 
         bus = spawn('dbus-daemon', ['--session', '--nofork', '--print-address=1', '--address=unix:tmpdir=/tmp'])
         const address = String((await once(bus.stdout!, 'data'))[0]).trim()
@@ -179,8 +185,8 @@ async function withTablet(page: Page, baseURL: string | undefined, relative: str
         // D-Bus delivers a sender's messages in order. The service name is
         // released on exit, after its last refresh. Drain through that signal
         // before checking for a spurious refresh or a duplicate on retry.
-        const refreshes = () => notices.split(/(?=^signal )/m).filter(m =>
-            m.includes('member=documentFinished') && m.includes(relative))
+        const refreshes = (path = relative) => notices.split(/(?=^signal )/m).filter(m =>
+            m.includes('member=documentFinished') && m.includes(path))
         const drain = async (boot: number) => {
             await stop(companion)
             await expect.poll(() => [...notices.matchAll(
@@ -494,6 +500,17 @@ async function liveNotebook(page: Page, link: Link, run: (context: {
     })
 }
 
+function penDocument(doc: RmDocument) {
+    doc.appendLine({
+        kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLUE, timestamp: crdtId(0, 0), moveId: null,
+        thicknessScale: 2, startingLength: 0,
+        points: Array.from({ length: 30 }, (_, i) => ({
+            x: 240 + i * 8, y: 310 + i * 6, speed: 0, width: 20, direction: 0, pressure: 160,
+        })),
+    }, { authorUuid: crypto.randomUUID() })
+    return Buffer.from(doc.serialize())
+}
+
 timed('live latency from pen up to native reload and from tablet save to browser paint', async ({ page, link }) => {
     timed.setTimeout(100_000)
     await liveNotebook(page, link, async ({ root, file, health, canvas, index, refreshes, exited }) => {
@@ -529,15 +546,7 @@ timed('live latency from pen up to native reload and from tablet save to browser
             results.push(await reload(count, stroke, await draw(stroke)))
         }
         await delivered(health, 3)
-        const doc = RmDocument.parse(readFileSync(file))
-        doc.appendLine({
-            kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLUE, timestamp: crdtId(0, 0), moveId: null,
-            thicknessScale: 2, startingLength: 0,
-            points: Array.from({ length: 30 }, (_, i) => ({
-                x: 240 + i * 8, y: 310 + i * 6, speed: 0, width: 20, direction: 0, pressure: 160,
-            })),
-        }, { authorUuid: crypto.randomUUID() })
-        const edited = Buffer.from(doc.serialize())
+        const edited = penDocument(RmDocument.parse(readFileSync(file)))
         writeFileSync(join(root, 'pen'), edited)
         const saved = performance.now()
         renameSync(join(root, 'pen'), file)
@@ -715,3 +724,145 @@ timed('an offline edit reaches a second browser after a slow 748-shape download'
             expect(accepted).toBe(1)
         } finally { await peer.close() }
     })
+
+test('a new notebook survives unrelated cold reads, a missing native photo and restart', async ({ page, browser, baseURL }) => {
+    test.setTimeout(100_000)
+    const code = await createLibrary(page)
+    async function create(name: string) {
+        const post = page.waitForRequest('**/api/encrypted/v3/commit')
+        await createItem(page, name)
+        return (await post).postDataJSON().items.find((item: { tag: string | null }) => item.tag === null).stream as string
+    }
+    const cold = new Set<string>()
+    const documents: string[] = []
+    for (let i = 0; i < 7; i++) {
+        const name = 'Cold ' + i
+        cold.add(await create(name))
+        const href = await button(page, name).getAttribute('href')
+        const card = place(new URL(href!, page.url()).hash)
+        if (card?.kind !== 'app') throw Error('Expected notebook address')
+        documents.push(card.id)
+    }
+    const link = await coldReceiver(baseURL!, cold)
+    const a = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const placed = crypto.randomUUID(), delayed = crypto.randomUUID()
+    const source = RmDocument.empty(crypto.randomUUID())
+    for (const [i, assetUuid] of [placed, delayed].entries()) {
+        const x = i * 290
+        applyOps(source, { shapes: [] }, [{
+            type: 'insert-image', assetUuid, filename: assetUuid + '.png',
+            vertices: [x, 50, 0, 0, x + 220, 50, 1, 0, x + 220, 250, 1, 1, x, 250, 0, 1],
+        }], { authorUuid: crypto.randomUUID() })
+    }
+    const ink = penDocument(source)
+    const png = readFileSync('fixtures/test-photo.png')
+    try {
+        await withTablet(page, baseURL, a + '.content', async ({ root, native, tree, start, drain, refreshes }) => {
+            const directory = join(native, a, sheet)
+            const original = join(directory, placed + '.png')
+            const missing = join(directory, delayed + '.png')
+            mkdirSync(directory, { recursive: true })
+            writeFileSync(join(native, a + '.metadata'), JSON.stringify({ type: 'DocumentType', visibleName: 'Late photo', parent: '' }))
+            writeFileSync(join(native, a + '.content'), JSON.stringify({ fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: sheet, idx: { value: 'aa' } }] } }))
+            writeFileSync(directory + '.rm', ink)
+            writeFileSync(original, png)
+            const intact = () => {
+                expect(readFileSync(directory + '.rm')).toEqual(ink)
+                expect(readFileSync(original)).toEqual(png)
+            }
+            const health = await start()
+            const pending = async () => (await (await fetch(health)).json()).registrationPending
+            await expect.poll(pending, { timeout: 8000 }).toBe(1)
+            await expect.poll(() => link.waiting.size, { timeout: 8000 }).toBeGreaterThanOrEqual(3)
+            await page.goto('/library')
+            const { syncTimings: baseline, reloadReceipts } = await (await fetch(health)).json()
+            const startAt = performance.now()
+            const stream = await create('Foreground')
+            await openNotebook(page, 'Foreground')
+            const spot = place(new URL(page.url()).hash)
+            if (!spot?.page || spot.kind !== 'app') throw Error('Missing page address')
+            const path = spot.id + '/' + spot.page + '.rm'
+            const file = join(native, path)
+            const canvas = (await page.locator('.tl-canvas').boundingBox())!
+            await page.keyboard.press('d')
+            const x = canvas.x + canvas.width / 2, y = canvas.y + 160
+            await page.mouse.move(x, y)
+            await page.mouse.down()
+            await page.mouse.move(x + 80, y + 60, { steps: 7 })
+            await page.mouse.move(x + 120, y - 10, { steps: 4 })
+            const appended = page.waitForResponse(r => r.ok() && r.url().endsWith('/' + stream + '/append'))
+            const before = refreshes(path).length
+            const at = performance.now()
+            await page.mouse.up()
+            await appended
+            const received = performance.now()
+            const written = () => existsSync(file) && pens(readFileSync(file)).length === 1
+            let installed = 0
+            try {
+                await expect.poll(() => {
+                    if (!written()) return false
+                    installed ||= performance.now()
+                    return refreshes(path).length > before
+                }, { timeout: 6000, intervals: [5, 10, 20] }).toBe(true)
+            } finally {
+                const reads = link.reads.filter(s => s.scope === stream)
+                console.log('receiver cold', link.waiting.size, 'new to first request ms', reads[0] ? Math.round(reads[0].start - startAt) : 'waiting',
+                    'stroke to append', Math.round(received - at), 'to file', installed ? Math.round(installed - at) : 'waiting',
+                    'reload notice', installed && refreshes(path).length > before ? Math.round(performance.now() - at) : 'waiting',
+                    'receiver reads', reads.map(r => [r.op, Math.round(r.start - at), r.end && Math.round(r.end - at)]))
+            }
+            // Only this book can reload while the others are held. Count the
+            // initial blank restore as well as its separate ink notification.
+            expect(refreshes(spot.id + '.metadata')).not.toHaveLength(0)
+            await delivered(health, reloadReceipts + refreshes(spot.id).length)
+            expect(link.waiting.size).toBe(3)
+            const timing = (await (await fetch(health)).json()).syncTimings
+            const stages = ['liveQueue', 'exchange', 'replay', 'install', 'dbus']
+            console.log('receiver stage totals during new book (us)', Object.fromEntries(stages.map(stage =>
+                [stage, timing[stage].totalUs - baseline[stage].totalUs])))
+            expect(timing.liveQueue.count).toBeGreaterThan(baseline.liveQueue.count)
+            expect(await pending()).toBe(1)
+            expect(existsSync(missing)).toBe(false)
+            intact()
+            const browserInk = pens(await exported(page))
+            expect(browserInk).toHaveLength(1)
+            expect(pens(readFileSync(file))).toEqual(browserInk)
+            const edited = penDocument(RmDocument.parse(readFileSync(file)))
+            const all = pens(edited)
+            expect(all).toHaveLength(2)
+            writeFileSync(join(root, 'pen'), edited)
+            renameSync(join(root, 'pen'), file)
+            writeFileSync(tree, Buffer.concat([Buffer.from(path + '\0\0 '), digest(edited)]))
+            await expect(page.locator('.tl-shape[data-shape-type=draw]')).toHaveCount(2, { timeout })
+            expect(pens(await exported(page))).toEqual(all)
+            expect(await pending()).toBe(1)
+            intact()
+            expect(link.waiting.size).toBe(3)
+            link.release()
+            writeFileSync(missing, png)
+            await expect.poll(pending, { timeout }).toBeUndefined()
+            await expect.poll(() => documents.every(doc => existsSync(join(native, doc + '.content'))), { timeout }).toBe(true)
+            await drain(1)
+            const firstBoot = refreshes(spot.id).length
+            await cleanRestart(await start())
+            await drain(2)
+            expect(refreshes(spot.id)).toHaveLength(firstBoot)
+            expect(documents.every(doc => existsSync(join(native, doc + '.content')))).toBe(true)
+            intact()
+            expect(readFileSync(missing)).toEqual(png)
+            expect(pens(readFileSync(file))).toEqual(all)
+            const other = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
+            try {
+                await login(other)
+                await unlock(other, code)
+                await openNotebook(other, 'Foreground')
+                await expect(other.locator('.tl-shape[data-shape-type=draw]')).toHaveCount(2)
+                expect(pens(await exported(other))).toEqual(all)
+                await button(other, 'Close').click()
+                await openNotebook(other, 'Late photo')
+                await expect(other.locator('.tl-shape[data-shape-type=image]')).toHaveCount(2)
+                expect(pens(await exported(other))).toEqual(pens(ink))
+            } finally { await other.close() }
+        }, link.origin)
+    } finally { await link.close() }
+})

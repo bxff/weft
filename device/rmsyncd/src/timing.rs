@@ -57,6 +57,8 @@ stages! {
     REPLAY: "replay",
     INSTALL: "install",
     RELOAD: "dbus",
+    LIVE_QUEUE: "liveQueue",
+    COLD_QUEUE: "coldQueue",
     RELAY: "exchange",
     DEFERRED: "deferred",
 }

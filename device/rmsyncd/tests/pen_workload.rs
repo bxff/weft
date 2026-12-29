@@ -141,10 +141,18 @@ fn local_timing_probe_is_opt_in_and_only_reports_aggregates() -> io::Result<()> 
         }
         if enabled {
             let timings = &response["syncTimings"];
-            assert_eq!(timings.as_object().unwrap().len(), 6);
-            for stage in [
-                "capture", "replay", "install", "dbus", "exchange", "deferred",
-            ] {
+            let stages = [
+                "capture",
+                "replay",
+                "install",
+                "dbus",
+                "exchange",
+                "deferred",
+                "coldQueue",
+                "liveQueue",
+            ];
+            assert_eq!(timings.as_object().unwrap().len(), stages.len());
+            for stage in stages {
                 let totals = timings[stage].as_object().unwrap();
                 assert_eq!(totals.len(), 3);
                 for field in ["count", "totalUs", "maxUs"] {

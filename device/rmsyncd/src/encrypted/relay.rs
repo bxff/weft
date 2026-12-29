@@ -6,6 +6,34 @@ pub(super) use weft_revisions::relay::{Connection, Relay, StorageLimit};
 
 // Bound simultaneous downloads on startup without blocking local saves.
 pub(super) static TRANSFERS: Semaphore = Semaphore::const_new(weft_revisions::relay::MAX_TRANSFERS);
+// Cold history and maintenance must leave room for a fresh notebook or
+// an edit. Queue for that budget first: a waiter must not hold a total
+// permit while it waits on the narrower limit.
+static BACKFILL: Semaphore = Semaphore::const_new(weft_revisions::relay::MAX_TRANSFERS - 1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Priority {
+    Backfill,
+    Live,
+}
+
+type Permit = tokio::sync::SemaphorePermit<'static>;
+type Slot = (Option<Permit>, Permit);
+
+impl Priority {
+    async fn acquire(self) -> Slot {
+        let _wait = match self {
+            Self::Backfill => crate::timing::COLD_QUEUE.start(),
+            Self::Live => crate::timing::LIVE_QUEUE.start(),
+        };
+        let limited = match self {
+            Self::Backfill => Some(BACKFILL.acquire().await.unwrap()),
+            Self::Live => None,
+        };
+        (limited, TRANSFERS.acquire().await.unwrap())
+    }
+}
+
 // A checkpoint is a disposable accelerator. Only one background producer
 // can use a spare transfer slot across the library at a time.
 static BACKGROUND: Semaphore = Semaphore::const_new(1);
@@ -16,10 +44,7 @@ pub(super) fn held(log: &Journal) -> bool {
 
 // Initial downloads and key refreshes start before a book has a writer.
 // Count only the time they own a transfer slot, excluding queue and backoff.
-type Transfer = (
-    tokio::sync::SemaphorePermit<'static>,
-    tokio::sync::OwnedMutexGuard<()>,
-);
+type Transfer = (Slot, tokio::sync::OwnedMutexGuard<()>);
 
 pub(super) struct Download<T> {
     pub task: tokio::task::JoinHandle<T>,
@@ -35,7 +60,7 @@ impl<T: Send + 'static> Download<T> {
         let active = Arc::new(tokio::sync::Mutex::new(()));
         let mark = active.clone();
         let task = tokio::spawn(async move {
-            let slot = TRANSFERS.acquire().await.unwrap();
+            let slot = Priority::Backfill.acquire().await;
             work((slot, mark.lock_owned().await)).await
         });
         Self { task, active }
@@ -296,7 +321,7 @@ impl Signal {
                 let _turn = BACKGROUND.acquire().await.unwrap();
                 // Only one producer can queue behind normal transfers. A
                 // momentarily full pool must not skip the only idle check.
-                let _slot = TRANSFERS.acquire().await.unwrap();
+                let _slot = Priority::Backfill.acquire().await;
                 if !self.paused() {
                     let before = journal.lock().unwrap().disagreement();
                     let _ = relay.agreement(journal).await;
@@ -463,6 +488,7 @@ pub(super) async fn run(
     journal: Arc<Mutex<Journal>>,
     signal: Arc<Signal>,
     root: Option<Arc<Signal>>,
+    initial: Priority,
 ) {
     let mut active = signal.resume(&relay, &journal.lock().unwrap());
     let mut retry = Duration::from_secs(5);
@@ -478,7 +504,12 @@ pub(super) async fn run(
         let progress;
         let transfer;
         let result = {
-            let _slot = TRANSFERS.acquire().await.unwrap();
+            let priority = if signal.ready() {
+                Priority::Live
+            } else {
+                initial
+            };
+            let _slot = priority.acquire().await;
             if signal.paused() {
                 continue;
             }
