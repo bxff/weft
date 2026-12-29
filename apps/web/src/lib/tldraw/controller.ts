@@ -1998,6 +1998,12 @@ export class StudioController {
         return undefined
     }
 
+    isTransformingSelection(editor: Editor): boolean {
+        return !this.disposed && this.editor === editor && editor.inputs.getIsPointing() &&
+            editor.isInAny('select.translating', 'select.resizing', 'select.rotating',
+                'select.dragging_handle', 'select.pointing_arrow_label')
+    }
+
     completeNavigationGesture(): void {
         if (!this.disposed && this.editor?.inputs.getIsPointing()) this.editor.complete()
     }
@@ -2218,9 +2224,7 @@ export class StudioController {
         // Check after any font or outstanding journal wait. Keep the batch
         // together (including bound arrows), and retry even if pointer-up
         // produces no further document change.
-        if (mode === 'autosave' && this.pending.size && this.editor.inputs.getIsPointing() &&
-            this.editor.isInAny('select.translating', 'select.resizing', 'select.rotating',
-                'select.dragging_handle', 'select.pointing_arrow_label')) {
+        if (mode === 'autosave' && this.pending.size && this.isTransformingSelection(this.editor)) {
             this.schedule()
             return
         }
