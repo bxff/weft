@@ -124,23 +124,41 @@ esac`)
         if (process.platform === 'darwin') tool('sha256sum', 'exec /usr/bin/shasum -a 256 "$@"')
         else symlinkSync(Bun.which('sha256sum')!, path('sha256sum'))
         file(path('release.ts'), `
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 globalThis.fetch = async (url, options) => {
-    if (options?.credentials !== 'omit') throw Error('unexpected credentials')
+    if (options?.credentials !== 'omit' || new Headers(options.headers).has('authorization')) throw Error('unexpected credentials')
+    const mode = process.env.FAILURE
+    const limited = () => new Response(null, { status: 403, headers: {
+        'x-ratelimit-remaining': mode === 'forbidden' ? '1' : '0', 'x-ratelimit-reset': '1893456000',
+    } })
+    const metadata = data => {
+        if (!mode.startsWith('quota') && mode !== 'forbidden') return Response.json(data)
+        writeFileSync(process.env.TABLET + '/endpoint', url.slice('https://api.github.com'.length))
+        writeFileSync(process.env.TABLET + '/metadata', JSON.stringify(data))
+        return limited()
+    }
     const api = 'https://api.github.com/repos/bxff/weft/'
     const guard = '7aa37e65361bb219f579ea4926f73e7fa364fc59'
     switch (url) {
-        case api + 'releases/tags/${tag}': return Response.json({ tag_name: '${tag}', draft: false, prerelease: false })
-        case api + 'git/ref/tags/${tag}': return Response.json({ object: { type: 'commit', sha: '${commit}' } })
-        case api + 'compare/' + guard + '...${commit}?per_page=1': return Response.json({ status: 'ahead', merge_base_commit: { sha: guard } })
-        case 'https://github.com/bxff/weft/releases/download/${tag}/rmsyncd-aarch64': return new Response(readFileSync(process.env.TABLET + '/signed-daemon'))
-        case api + 'attestations/sha256:${sha}?per_page=100': return Response.json({ attestations: [{ bundle: { test: true } }] })
+        case api + 'releases/tags/${tag}': return metadata({ tag_name: '${tag}', draft: false, prerelease: false })
+        case api + 'git/ref/tags/${tag}': return metadata({ object: { type: 'commit', sha: '${commit}' } })
+        case api + 'compare/' + guard + '...${commit}?per_page=1': return metadata({ status: 'ahead', merge_base_commit: { sha: guard } })
+        case 'https://github.com/bxff/weft/releases/download/${tag}/rmsyncd-aarch64':
+            return mode === 'asset-limit' ? limited() : new Response(readFileSync(process.env.TABLET + '/signed-daemon'))
+        case api + 'attestations/sha256:${sha}?per_page=100': return metadata({ attestations: [{ bundle: { test: true } }] })
         default: throw Error('unexpected external request')
     }
 }
 `)
-        tool('gh', `test "$1 $2" = 'attestation verify' &&
-    test "$FAILURE" != unsigned &&
+        tool('gh', `if [ "$1" = api ]; then
+    echo api >> "$TABLET/api"
+    test "$*" = "api --hostname github.com --method GET $(cat "$TABLET/endpoint")" || exit 2
+    test "$GH_HOST:$GH_PROMPT_DISABLED:$GH_TOKEN" = 'github.com:1:' || exit 2
+    if [ "$FAILURE" = quota-unavailable ]; then echo '${secret}' >&2; exit 1; fi
+    exec cat "$TABLET/metadata"
+fi
+test "$1 $2" = 'attestation verify' &&
+    test "$FAILURE" != unsigned && test "$FAILURE" != quota-unsigned &&
     cmp -s "$3" "$TABLET/signed-daemon" &&
     test "$8 $9 \${10} \${11} \${12} \${13} \${14}" = '--signer-workflow bxff/weft/.github/workflows/release-tablet.yml --source-ref refs/tags/${tag} --source-digest ${commit} --deny-self-hosted-runners'`)
         tool('scp', `for arg do src=$target; target=$arg; done
@@ -199,10 +217,14 @@ case "$*" in
     *) exit 1 ;;
 esac`)
         const run = Bun.spawnSync([process.execPath, '--preload', path('release.ts'), cli, ...args], {
-            env: { PATH: temp, TABLET: temp, FAILURE: failure, RM_SSH_PASS: '' },
+            env: { PATH: temp, TABLET: temp, FAILURE: failure, RM_SSH_PASS: '', GH_HOST: 'example.invalid', GH_TOKEN: 'fixture' },
         })
         const output = run.stdout.toString() + run.stderr.toString()
-        const success = failure === 'success'
+        const success = failure === 'success' || failure === 'quota'
+        const calls = existsSync(path('api')) ? readFileSync(path('api'), 'utf8') : ''
+        const expected = failure === 'quota-unavailable' ? 1 : failure.startsWith('quota') ? 4 : 0
+        expect(calls).toBe('api\n'.repeat(expected))
+        if (failure === 'quota-unavailable') expect(output).toContain('2030-01-01T00:00:00')
         expect(output).not.toContain(secret)
         expect(run.exitCode, failure + '\n' + output).toBe(success ? 0 : 1)
         const commands = readFileSync(path('commands'), 'utf8')
@@ -214,7 +236,7 @@ esac`)
         expect(existsSync(path('checked')), failure).toBe(activated)
         expect(existsSync(path('used-enrollment'))).toBe(false)
         if (!success && activated) expect(output).toContain('previous paired service was restored')
-        if (failure === 'unsigned') expect(existsSync(path('copied'))).toBe(false)
+        if (['unsigned', 'quota-unsigned', 'forbidden', 'quota-unavailable', 'asset-limit'].includes(failure)) expect(existsSync(path('copied'))).toBe(false)
         for (const { name, data } of before) {
             if (success && name === daemon) expect(readFileSync(daemon)).toEqual(payload)
             else if (success && name === receipt) expect(readFileSync(receipt, 'utf8')).toBe(`${tag} ${commit} ${sha}\n`)
@@ -228,7 +250,7 @@ esac`)
     }
 }
 
-for (const scenario of ['success', 'unpaired', 'ambiguous', 'wrong-process', 'path', 'missing-config',
+for (const scenario of ['success', 'quota', 'quota-unsigned', 'quota-unavailable', 'forbidden', 'asset-limit', 'unpaired', 'ambiguous', 'wrong-process', 'path', 'missing-config',
     'missing-profile', 'linked-config', 'old-release', 'linked-profile', 'linked-daemon', 'linked-receipt',
     'unsigned', 'corrupt', 'locked', 'downgrade', 'changed', 'stock-enabled', 'stale-receipt',
     'invalid-profile', 'startup', 'health', 'receipt-rename', 'bus-owner']) {
