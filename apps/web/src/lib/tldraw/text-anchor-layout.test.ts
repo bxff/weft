@@ -123,6 +123,25 @@ test('a second body paragraph leaves START on the first row', () => {
     expect(groupOffset(doc)?.dy).toBe(267.59375)
 })
 
+test('a layer anchor alone never requires a font or changes the saved page', () => {
+    const doc = RmDocument.empty(sentinelAuthor)
+    createRootText(doc)
+    insertText(doc, null, 'A 𐐀 B', { authorUuid: sentinelAuthor })
+    const id = crdtIdKey(doc.defaultLayerId()!)
+    const layer = doc.blocks.find(b => b.type === 'treeNode' && crdtIdKey(b.nodeId) === id)
+    if (layer?.type !== 'treeNode') throw Error('missing layer')
+    const ts = crdtId(1, 1000)
+    layer.anchorId = lww(ts, ANCHOR_TEXT_END)
+    layer.anchorType = lww(ts, 2)
+    layer.anchorOriginX = lww(ts, -464)
+    layer.anchorThreshold = lww(ts, 35)
+    const bytes = doc.serialize()
+    const saved = RmDocument.parse(bytes)
+    expect(saved.anchoredGroups()).toHaveLength(1)
+    expect(computeAnchorOffsets(saved, () => { throw Error('no matching font') }).size).toBe(0)
+    expect(saved.serialize()).toEqual(bytes)
+})
+
 test('the tablet applies a text offset to a child, never a direct layer with identical metadata', () => {
     const doc = sentinelDocument(ANCHOR_TEXT_END, 1, 'one\ntwo')
     const layerId = crdtIdKey(doc.defaultLayerId()!)

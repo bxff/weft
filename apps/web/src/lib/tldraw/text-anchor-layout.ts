@@ -56,8 +56,8 @@ export function computeAnchorOffsets(
     measure: MeasureFn = canvasMeasure(),
 ): Map<string, { dx: number; dy: number }> {
     const out = new Map<string, { dx: number; dy: number }>()
-    const groups = doc.anchoredGroups()
-    if (!groups.length) return out
+    const anchored = doc.anchoredGroups()
+    if (!anchored.length) return out
     const tree = doc.tree()
     const text = tree.rootText
     if (!text) return out
@@ -67,6 +67,8 @@ export function computeAnchorOffsets(
     for (const [, item] of tree.root.children.entries()) {
         if (item.kind === 'group') layers.add(crdtIdKey(item.nodeId))
     }
+    const groups = anchored.filter(g => !layers.has(crdtIdKey(g.nodeId)))
+    if (!groups.length) return out
     const raw = linearizeRootText(text)
     const ps = displayParagraphs(text, raw)
     const { paras, lastLineTopInk } = layoutText(ps, text.width, measure)
@@ -88,7 +90,6 @@ export function computeAnchorOffsets(
     const pens = new Map<number, number[][]>()
     for (const g of groups) {
         const id = crdtIdKey(g.nodeId)
-        if (layers.has(id)) continue
         const start = crdtIdEquals(g.anchorId, ANCHOR_TEXT_START)
         const end = crdtIdEquals(g.anchorId, ANCHOR_TEXT_END)
         const key = crdtIdKey(g.anchorId)
