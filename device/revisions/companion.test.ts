@@ -348,6 +348,130 @@ test('the companion retains offline undo and distinct peer edits across a lost r
         expect((await book.pull()).length).toBe(5)
     }), 60_000)
 
+test('a waiting tablet receives a pen save while a neighbouring pull cannot finish', () =>
+    trial(async ({ tablet, peer, sync, intercept, cloud }) => {
+        const first = peer(), second = peer()
+        const a = crypto.randomUUID(), b = crypto.randomUUID()
+        const one = tablet.document([[a, blank(a)]])
+        const two = tablet.document([[b, blank(b)]])
+        const file = (document: string, page: string) => join(tablet.live, document, page + '.rm')
+        const encrypted = [{ ...first.key, document: one }, { ...second.key, document: two }]
+        tablet.start({ encrypted, sync })
+        await tablet.until('both signed originals', async () =>
+            (await first.pull()).length === 1 && (await second.pull()).length === 1)
+        await tablet.stop()
+
+        // Start from durable receipts. Intercept only the tablet side of
+        // the connection. The other client uses the real append endpoint.
+        let blocked = true, refusals = 0, ready = false, watching = false, witnessed = false
+        let query = 0
+        const transaction = cloud.store.transaction.bind(cloud.store)
+        cloud.store.transaction = async (auth, write, work) => {
+            const result = await transaction(auth, write, work)
+            // Observe the empty result after the read transaction commits.
+            // An immediate mismatch on arrival must not satisfy the test.
+            if (!write && auth.via === 'device' && Array.isArray(result) && !result.length) {
+                if (query === 2) ready = true
+                if (query === 1 && refusals > 0) watching = true
+            }
+            return result
+        }
+        intercept(async req => {
+            if (blocked && req.url.endsWith('/' + first.key.library + '/inventory') && ready) {
+                refusals++
+                return new Response(null, { status: 503 })
+            }
+            if (!req.url.endsWith('/changes')) return cloud.fetch(req)
+            const batch = await req.clone().json() as [string, string | null][]
+            const same = batch.some(([id, tag]) => id === second.key.library && tag === second.log.tag())
+            const healthyOnly = same && !batch.some(([id]) => id === first.key.library)
+            query = same ? batch.length : 0
+            const response = await cloud.fetch(req)
+            if (watching && healthyOnly && response.headers.get('preference-applied') === 'wait=9') {
+                const ids = await response.clone().json() as string[]
+                if (ids.includes(second.key.library)) witnessed = true
+            }
+            return response
+        })
+        tablet.start()
+        await tablet.until('waiting with both receipts', () => ready)
+        await first.publish([[a + '/ink', pen(blank(a), 10, a).ink]])
+        await tablet.until('healthy notebook still watched during backoff', () => watching, 8000)
+        await second.publish([[b + '/ink', pen(blank(b), 20, b).ink]])
+        await tablet.until('new stroke on disk', () => marks(readFileSync(file(two, b))).includes(20), 5000)
+        expect(witnessed).toBe(true)
+        expect(marks(readFileSync(file(one, a)))).toEqual([])
+        blocked = false
+        await tablet.until('original transfer recovers', () => marks(readFileSync(file(one, a))).includes(10), 25000)
+        expect(marks(readFileSync(file(two, b)))).toEqual([20])
+        // A has just recovered while B is quiet. Its next save must not
+        // sit behind an outstanding wait that only includes B.
+        await first.publish([[a + '/ink', pen(first.read(a + '/ink')!, 11, a).ink]])
+        await tablet.until('next edit on the recovered book', () => marks(readFileSync(file(one, a))).includes(11), 4000)
+        expect(marks(readFileSync(file(one, a)))).toEqual([10, 11])
+        expect(await first.pull()).toHaveLength(3)
+        expect(await second.pull()).toHaveLength(2)
+    }), 60_000)
+
+test('a tablet append waking its own change check does not restart the exchange', () =>
+    trial(async ({ tablet, peer, sync, intercept, cloud }) => {
+        const book = peer(), page = crypto.randomUUID()
+        const document = tablet.document([[page, blank(page)]])
+        const file = join(tablet.live, document, page + '.rm')
+        tablet.start({ encrypted: [{ ...book.key, document }], sync })
+        await tablet.until('initial signed page', async () => (await book.pull()).length === 1)
+        await tablet.stop()
+        const release = Promise.withResolvers<void>()
+        const original = book.log.tag()
+        const lock = join(tablet.live, document + '.lock')
+        let ready = false, echo = false, polls = 0, inventories = 0, holding = false, updated = false
+        const transaction = cloud.store.transaction.bind(cloud.store)
+        cloud.store.transaction = async (auth, write, work) => {
+            const result = await transaction(auth, write, work)
+            if (!write && auth.via === 'device' && Array.isArray(result) && !result.length) ready = true
+            return result
+        }
+        intercept(async req => {
+            if (req.url.endsWith('/changes')) {
+                const batch = await req.clone().json() as [string, string | null][]
+                updated ||= batch.some(([id, tag]) => id === book.key.library && tag !== original && tag !== null)
+            }
+            const reply = await cloud.fetch(req)
+            if (req.url.endsWith('/changes')) {
+                polls++
+                if ((await reply.clone().json() as string[]).includes(book.key.library)) echo = true
+            }
+            if (ready && req.url.endsWith('/inventory') && ++inventories === 2) {
+                holding = true
+                await release.promise
+            }
+            return reply
+        })
+        tablet.start()
+        try {
+            await tablet.until('up-to-date tablet waiting', () => ready)
+            writeFileSync(file, pen(blank(page), 71, page).ink)
+            await tablet.until('append notification during post-push pull', () => echo && holding, 6000)
+            // Span a complete retry interval. A self-echo must not make
+            // the tablet repeat its old receipt while the pull is held.
+            await Bun.sleep(1450)
+            expect(polls).toBe(1)
+            // A completed physical install legitimately wakes the worker for
+            // checkpoint and agreement checks. Hold only that install so any
+            // extra inventory here would come from the upload echo.
+            writeFileSync(lock, '', { flag: 'wx' })
+            try {
+                release.resolve()
+                await tablet.until('change check reflects the confirmed append', () => updated, 4500)
+                expect(inventories).toBe(2)
+            } finally { rmSync(lock) }
+        } finally { release.resolve() }
+        await tablet.until('peer reads the pen save', async () => (await book.pull()).length === 2)
+        await book.publish([[page + '/ink', pen(book.read(page + '/ink')!, 72, page).ink]])
+        await tablet.until('later peer save still arrives', () => marks(readFileSync(file)).includes(72), 5000)
+        expect(marks(readFileSync(file))).toEqual([71, 72])
+    }), 45_000)
+
 test('a browser batch stays one save across a lost reply, tablet echo and restart', () =>
     trial(async ({ tablet, peer, sync, intercept, cloud }) => {
         const witness = peer(), page = crypto.randomUUID(), other = crypto.randomUUID()
@@ -919,15 +1043,25 @@ test('a rejected object upload leaves the old revision live and resumes after a 
         photo.set([0xff, 0xd9], photo.length - 2)
         writeFileSync(join(path, page, filename), photo)
         writeFileSync(join(path, page + '.rm'), ink)
-        let attempts = 0, refuse = true
+        const history = join(tablet.root, 'history-' + root.key.library + '-' + sync.replica, book.key.library)
+        let staged = '', refused = '', resumed = false, refuse = true
         intercept(async request => {
-            if (request.method === 'PUT' && request.url.includes('/' + book.key.library + '/objects/') && ++attempts >= 2 && refuse) {
+            if (request.method !== 'PUT' || !request.url.includes('/' + book.key.library + '/objects/'))
+                return cloud.fetch(request)
+            if (refuse && staged && request.url !== staged) {
+                refused = request.url
                 return Response.json({ reason: 'quota' }, { status: 507 })
             }
-            return cloud.fetch(request)
+            const reply = await cloud.fetch(request)
+            if (reply.ok && !staged) staged = request.url
+            if (reply.ok && request.url === refused) resumed = true
+            return reply
         })
         tablet.start()
-        await tablet.until('second object refusal', () => attempts >= 2)
+        // Check the durable local save separately from staging this split
+        // photo. A second attempt at the same piece is not a partial upload.
+        await tablet.until('signed local photo', () => records(history) === baseline.length + 1)
+        await tablet.until('second object refusal', () => !!refused)
         await tablet.stop()
         expect(await book.pull()).toEqual(baseline)
         expect(book.log.tag()).toBe(before)
@@ -935,6 +1069,8 @@ test('a rejected object upload leaves the old revision live and resumes after a 
         tablet.start()
         await tablet.until('retried page and photo', async () => (await book.pull()).length > baseline.length)
         await tablet.stop()
+        expect(resumed).toBe(true)
+        expect(book.log.versions()).toHaveLength(baseline.length + 1)
         expect(bytes(book.read(page + '/ink'))).toEqual(bytes(ink))
         expect(bytes(book.read(page + '/' + filename))).toEqual(bytes(photo))
         expect(book.read(page + '/' + filename, baseline.at(-1))).toBeUndefined()

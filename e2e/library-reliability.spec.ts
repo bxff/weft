@@ -49,10 +49,18 @@ async function offlineText(tab: Page, text: string) {
     // Branch dialogs can restore keyboard focus to the header. Exercise
     // the visible tool and wait until this canvas owns the input.
     await button(tab, 'Text — T').click()
+    await placeLabel(tab, text)
+}
+
+async function placeLabel(tab: Page, text: string, onFocus?: () => Promise<void>) {
     const box = (await canvas(tab).boundingBox())!
     await tab.mouse.click(box.x + box.width / 2, box.y + 260)
     const label = tab.locator('.tl-shape[data-shape-type=text]')
     await expect(label.locator('[contenteditable=true]')).toBeFocused()
+    if (onFocus) {
+        await onFocus()
+        await expect(label.locator('[contenteditable=true]')).toBeFocused()
+    }
     await tab.keyboard.type(text)
     await canvas(tab).click({ position: { x: 210, y: 340 } })
     await expect(label.locator('[contenteditable=true]')).toHaveCount(0)
@@ -227,6 +235,31 @@ test('active search catches a typed column edit in another tab without reopening
     await expect(canvas(page)).toHaveCount(0)
 })
 
+// Delay the browser's next write lock after reading the sibling's
+// journal. Forward the request unchanged, including its real callback.
+function holdAdoption(tab: Page) {
+    return tab.evaluateHandle(() => {
+        const get = IDBObjectStore.prototype.get
+        const resume = Promise.withResolvers<void>(), finished = Promise.withResolvers<void>()
+        const gate = { held: false, release() { resume.resolve(); return finished.promise } }
+        IDBObjectStore.prototype.get = function (key) {
+            if (this.transaction.mode === 'readonly' && typeof key === 'string' && key.includes('/save/')) {
+                IDBObjectStore.prototype.get = get
+                navigator.locks.request = new Proxy(navigator.locks.request, {
+                    apply(request, locks, args) {
+                        if (args[0] !== 'weft-key-change') return Reflect.apply(request, locks, args)
+                        navigator.locks.request = request
+                        gate.held = true
+                        return resume.promise.then(() => Reflect.apply(request, locks, args)).finally(finished.resolve)
+                    },
+                })
+            }
+            return get.call(this, key)
+        }
+        return gate
+    })
+}
+
 for (const closed of ['first', 'second']) test(`offline edits from both canvases survive losing the ${closed} tab`,
     async ({ page, context, browser }) => {
         const code = await createLibrary(page)
@@ -238,8 +271,14 @@ for (const closed of ['first', 'second']) test(`offline edits from both canvases
         await context.setOffline(true)
 
         const labels = ['From the first tab', 'From the second tab']
+        const gate = closed === 'first' ? await holdAdoption(peer) : undefined
+        if (gate) await button(peer, 'Text — T').click()
         await offlineText(page, labels[0]!)
-        await offlineText(peer, labels[1]!)
+        if (gate) {
+            await peer.bringToFront()
+            await expect.poll(() => gate.evaluate(g => g.held)).toBe(true)
+            await placeLabel(peer, labels[1]!, () => gate.evaluate(g => g.release()))
+        } else await offlineText(peer, labels[1]!)
         const [lost, survivor] = closed === 'first' ? [page, peer] : [peer, page]
         await loseTab(lost)
         await survivor.bringToFront()

@@ -109,14 +109,34 @@ impl Connection {
 
     /// Advisory batch poll. Absence of a receipt is represented by null.
     pub async fn changed(&self, reports: &[(String, Vec<String>)]) -> io::Result<Vec<String>> {
+        self.check_changes(reports, false).await.map(|(ids, _)| ids)
+    }
+
+    /// A tablet can keep one advisory request open for the whole library.
+    /// The second result is true only when the server accepted the wait.
+    /// Older relays and multi-batch libraries keep the ordinary poll cadence.
+    pub async fn watch_changes(
+        &self,
+        reports: &[(String, Vec<String>)],
+    ) -> io::Result<(Vec<String>, bool)> {
+        self.check_changes(reports, reports.len() <= CHANGE_BATCH)
+            .await
+    }
+
+    async fn check_changes(
+        &self,
+        reports: &[(String, Vec<String>)],
+        wait: bool,
+    ) -> io::Result<(Vec<String>, bool)> {
         let Some((scope, _)) = reports.first() else {
-            return Ok(vec![]);
+            return Ok((vec![], false));
         };
+        let mut accepted = false;
         let feed = self.connect(scope, None)?.feed;
         let url = format!("{}/api/encrypted/v3/changes", origin(&self.relay)?);
         let mut unique = BTreeSet::new();
         let mut changed = Vec::new();
-        for chunk in reports.chunks(512) {
+        for chunk in reports.chunks(CHANGE_BATCH) {
             let mut sent = BTreeSet::new();
             let mut batch = Vec::new();
             for (id, tags) in chunk {
@@ -131,7 +151,15 @@ impl Connection {
                 batch.push((id, tags.first()));
             }
             let req = feed.client.post(&url).body(serde_json::to_vec(&batch)?);
-            let ids: Vec<String> = serde_json::from_slice(&feed.request(req, 32 << 10).await?)?;
+            let req = if wait {
+                req.header("prefer", CHANGE_WAIT)
+                    .timeout(Duration::from_secs(15))
+            } else {
+                req
+            };
+            let (body, flags) = feed.response(req, 32 << 10).await?;
+            accepted = wait && flags.wait;
+            let ids: Vec<String> = serde_json::from_slice(&body)?;
             for id in ids {
                 if !sent.remove(&id) {
                     return Err(invalid());
@@ -139,7 +167,7 @@ impl Connection {
                 changed.push(id);
             }
         }
-        Ok(changed)
+        Ok((changed, accepted))
     }
 
     pub fn connect(&self, library: &str, pin: Option<String>) -> io::Result<Relay> {
@@ -193,15 +221,22 @@ struct Feed {
     directory: Option<Box<dyn Fn() -> io::Result<String> + Send + Sync>>,
 }
 
-struct InventoryFlags {
+const CHANGE_BATCH: usize = 512;
+const CHANGE_WAIT: &str = "wait=9";
+
+struct ResponseFlags {
+    wait: bool,
     window: bool,
     import_retired: bool,
 }
 
-impl InventoryFlags {
+impl ResponseFlags {
     fn read(headers: &reqwest::header::HeaderMap) -> Self {
         let mut values = headers.get_all("x-weft-legacy-import").iter();
         Self {
+            wait: headers
+                .get("preference-applied")
+                .is_some_and(|v| v == CHANGE_WAIT),
             window: headers.get("x-weft-window").is_some_and(|v| v == "1"),
             import_retired: values.next().is_some_and(|v| v == "retired")
                 && values.next().is_none(),
@@ -346,7 +381,7 @@ impl Feed {
         &self,
         request: RequestBuilder,
         limit: usize,
-    ) -> io::Result<(Vec<u8>, InventoryFlags)> {
+    ) -> io::Result<(Vec<u8>, ResponseFlags)> {
         let request = request.header("accept", "application/json");
         let request = match &self.auth {
             Auth::Device(token) => request.header("x-device-token", token),
@@ -425,10 +460,10 @@ impl Feed {
             return Err(io::Error::new(kind, response.status().to_string()));
         }
         let bytes = Self::body(&mut response, limit).await?;
-        Ok((bytes, InventoryFlags::read(response.headers())))
+        Ok((bytes, ResponseFlags::read(response.headers())))
     }
 
-    async fn inventory(&self) -> io::Result<(Inventory, InventoryFlags)> {
+    async fn inventory(&self) -> io::Result<(Inventory, ResponseFlags)> {
         let request = self.client.get(format!("{}/inventory", self.url));
         let (raw, flags) = self.response(request, 4 << 20).await?;
         let inv: Inventory = serde_json::from_slice(&raw)?;
@@ -577,7 +612,7 @@ impl Feed {
         Ok(arrived)
     }
 
-    async fn pull(&self, disk: &mut Storage<'_>) -> io::Result<(Inventory, InventoryFlags)> {
+    async fn pull(&self, disk: &mut Storage<'_>) -> io::Result<(Inventory, ResponseFlags)> {
         let (inventory, flags) = self.inventory().await?;
         let mut want = disk.with(|j| {
             if j.log().scope() != self.live {
@@ -635,7 +670,7 @@ impl Feed {
         &self,
         disk: &mut Storage<'_>,
         pin: Option<&str>,
-    ) -> io::Result<(Inventory, InventoryFlags)> {
+    ) -> io::Result<(Inventory, ResponseFlags)> {
         let verified = if let Some(vault) = disk.with(|j| Ok(j.proposed()))? {
             let archive = self
                 .originals(&vault)
@@ -856,7 +891,7 @@ impl Feed {
         &self,
         mut disk: Storage<'_>,
         limit: Option<Vec<Have>>,
-    ) -> io::Result<(Inventory, InventoryFlags)> {
+    ) -> io::Result<(Inventory, ResponseFlags)> {
         let (inventory, flags) = if disk.with(|j| Ok(j.archive_pending()))? {
             self.recover(&mut disk, None).await?
         } else {
@@ -1017,7 +1052,7 @@ impl Relay {
         self.ready(log) && !log.fully_confirmed()
     }
 
-    fn observed(&mut self, (inventory, flags): (Inventory, InventoryFlags)) {
+    fn observed(&mut self, (inventory, flags): (Inventory, ResponseFlags)) {
         self.window_enabled = flags.window;
         self.checkpoint.advertised = inventory.checkpoints.into_iter().next();
     }
@@ -1218,16 +1253,16 @@ mod retirement {
     fn only_an_explicit_inventory_header_retires_import() {
         let mut headers = HeaderMap::new();
         headers.insert("x-weft-window", "1".parse().unwrap());
-        let flags = InventoryFlags::read(&headers);
+        let flags = ResponseFlags::read(&headers);
         assert!(flags.window);
         assert!(!flags.import_retired);
         let key = "x-weft-legacy-import";
         headers.insert(key, "retired".parse().unwrap());
-        assert!(InventoryFlags::read(&headers).import_retired);
+        assert!(ResponseFlags::read(&headers).import_retired);
         headers.append(key, "active".parse().unwrap());
-        assert!(!InventoryFlags::read(&headers).import_retired);
+        assert!(!ResponseFlags::read(&headers).import_retired);
         headers.insert(key, "0".parse().unwrap());
-        assert!(!InventoryFlags::read(&headers).import_retired);
+        assert!(!ResponseFlags::read(&headers).import_retired);
     }
 
     #[test]

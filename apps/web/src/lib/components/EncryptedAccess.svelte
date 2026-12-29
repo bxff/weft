@@ -494,8 +494,9 @@
                     else if (code === 409 || code === 423) {
                         if (status === 'synced') status = ''
                         if (await open?.refresh(signal) && current()) list()
-                    } else if (idle && displayed === parent) status = code === 507
-                        ? 'Waiting for storage space. Weft will retry.' : 'Sync paused. Weft will retry.'
+                    } else if (code === 507 && idle && displayed === parent) {
+                        status = 'Waiting for storage space. Weft will retry.'
+                    }
                 }
             }
             if (!current()) return
@@ -681,7 +682,8 @@
         if (mode !== 'sync' && !target) return
         if (target) verification = 'checking'
         else editor?.imagesOnline()
-        if (!editor?.idleNotebook()) {
+        const idle = editor?.idleNotebook()
+        if (!idle) {
             if (verification || status === 'saved') waitingForIdle = view
             return
         }
@@ -695,22 +697,25 @@
             const labels = await book.pageNames(target, order)
             const next = order.indexOf(page)
             const data = next < 0 ? undefined : await book.page(target, page, true)
-            const idle = editor?.idleNotebook()
-            if (!current()) return
-            if (!idle || header?.picking() || headerPointers.size) {
-                waitingForIdle = view
-                return
+            // Keep the canvas live while the browser grants the key lock.
+            // Claim input only when this exact revision can be adopted.
+            const claim = () => {
+                if (!current() || watchedBook !== book || idle.localRevision !== parent) return
+                if (editor?.idleNotebook() !== idle || header?.picking() || headerPointers.size) {
+                    waitingForIdle = view
+                    return
+                }
+                const restore = { foreground: busy, titleFocused: header?.titleFocused(), focus: editor?.captureFocus() }
+                busy = true
+                return restore
             }
-            if (idle.localRevision !== parent || repair !== book.editorRepair) return
-            const foreground = busy
-            // A background handoff also replaces the header. Keep keyboard
-            // focus after a rename unless the user moved to another control.
-            const titleFocused = header?.titleFocused()
-            const focus = editor?.captureFocus()
-            busy = true
+            let handoff: ReturnType<typeof claim>
             try {
-                const revision = await book.adoptEditor(parent, target, repair)
-                if (!access.current() || canvas !== view) return
+                const revision = await book.adoptEditor(parent, target, repair, () => {
+                    handoff = claim()
+                    return !!handoff
+                })
+                if (!revision || !access.current() || canvas !== view) return
                 if (!data || book.editorAuthor !== view.journal.authorUuid ||
                     JSON.stringify(data.source) !== JSON.stringify(view.journal.source)) await readPage()
                 else {
@@ -730,21 +735,21 @@
             } catch {
                 // Once the writer has adopted a replacement, the old
                 // sheet must never accept new strokes.
-                if (canvas === view && book.editorTip() !== parent) {
+                if (handoff && canvas === view && book.editorTip() !== parent) {
                     closeBook()
                     error = 'Couldn’t open the updated page. Reopen the document to try again.'
                 }
                 throw Error()
             } finally {
-                busy = foreground
-                if (focus || titleFocused) {
+                if (handoff) busy = handoff.foreground
+                if (handoff?.focus || handoff?.titleFocused) {
                     await tick()
                     if (access.current() && canvas === view && document.activeElement === document.body) {
-                        if (titleFocused) header?.focusTitle()
-                        else focus?.restore()
+                        if (handoff.titleFocused) header?.focusTitle()
+                        else handoff.focus?.restore()
                     }
                 }
-                address()
+                if (handoff) address()
             }
         }
         if (!held || signal.aborted || !access.current() || book !== session?.book) return

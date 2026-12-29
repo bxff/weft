@@ -3223,9 +3223,14 @@ export class Notebook {
         if(JSON.parse(log.freeze(this.displayed)).tag!==live) return live
     }
     get editorRepair(){return this.active.repairCount}
-    async adoptEditor(parent:string,target:string,prepared:number){
+    adoptEditor(parent:string,target:string,prepared:number):Promise<string>
+    adoptEditor(parent:string,target:string,prepared:number,ready:()=>boolean):Promise<string|undefined>
+    async adoptEditor(parent:string,target:string,prepared:number,ready?:()=>boolean){
         return this.edit(async()=>{
             if(prepared!==this.editorRepair || parent!==this.editorTip() || target!==this.editorUpdate()) throw Error('Page changed')
+            // A user gesture can start while waiting for the writer or
+            // key lock. Let the canvas decline before moving its tip.
+            if(ready && !ready()) return
             this.displayed=target
             this.displayedRepair=prepared
             return target

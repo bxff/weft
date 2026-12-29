@@ -254,7 +254,17 @@ test('offline siblings hand off verified edits on the open canvas without interr
     const shape = (tab: Page, text: string) => tab.locator('.tl-shape[data-shape-type=text]').filter({ hasText: text })
     await expect(shape(peer, 'Base')).toHaveText('Base')
     await expect(synced(peer)).toBeVisible()
-    await context.setOffline(true)
+    // Lose the connection during a notebook pull. Its late rejection
+    // must not leave the editor showing a network error while offline.
+    const directory = directoryId(page)
+    const inventory = (url: URL) => url.pathname.endsWith('/inventory') && !url.pathname.includes('/' + directory + '/')
+    const failed = page.waitForEvent('requestfailed', request => inventory(new URL(request.url())))
+    await page.route(inventory, async route => {
+        await context.setOffline(true)
+        await route.abort('internetdisconnected')
+    }, { times: 1 })
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await failed
     for (const tab of [page, peer]) {
         await feeds(tab, 0)
         await countOutboxWrites(tab)
