@@ -75,11 +75,35 @@ fn held_install(writer: &str, view: &View) -> bool {
 }
 
 impl Journal {
+    // A partial receipt advanced the selection, but kept each blocked
+    // page at its old pin (or missing for a first annotation). A reader
+    // upgrade can make that selection installable without another save.
+    // Only retry complete held page groups. An unrelated physical spelling
+    // or a different lifetime cannot be replaced on this evidence.
+    fn held_pages(&self, writer: &str, view: &View) -> bool {
+        !view.files.is_empty()
+            && view.id == observation(writer, &view.basis.tag)
+            && view.files.iter().all(|(key, value)| {
+                let previous = match value {
+                    Value::Missing => &[][..],
+                    Value::Pinned(pin) if pin.tag != view.basis.tag => &pin.have,
+                    _ => return false,
+                };
+                let p = page(key);
+                if !catalogue::uuid(p) {
+                    return false;
+                }
+                let ink = format!("{p}/ink");
+                view.files.contains_key(&ink) && self.log.same_lifetime(&ink, previous)
+            })
+    }
+
     pub fn needs_install(&self, writer: &str) -> bool {
         self.state.copies.get(writer).is_some_and(|copy| {
             copy.pending.is_some()
                 || copy.view.basis.tag != self.log.tag()
                 || (recovery::correcting(writer, &copy.view)
+                    || self.held_pages(writer, &copy.view)
                     || held_install(writer, &copy.view)
                         && self.log.local_markers().values().any(|&valid| valid))
                     && copy.stale.is_empty()

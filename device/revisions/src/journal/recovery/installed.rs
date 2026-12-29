@@ -461,3 +461,89 @@ fn correcting_the_old_page_preserves_unrelated_physical_metadata() -> io::Result
     assert!(j.delivery(WRITER, false)?.is_none());
     Ok(())
 }
+
+// The stock test uses an actual v0.3.18 receipt for a first annotation.
+// Exercise the other receipt type here: a pinned page and its new overlay.
+#[test]
+fn retry_only_a_held_group_in_the_same_page_lifetime() -> io::Result<()> {
+    const OVERLAY: &str = "11111111-1111-1111-1111-111111111111/overlay";
+    let overlay = br#"{"shapes":[],"tombstones":{"stale":{"ts":1,"actor":"a"}}}"#;
+    for replaced in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut j = open(dir.path())?;
+        j.receive(&previous_saves()?[0], &Objects::new())?;
+        j.attach(WRITER, Provenance::Editor, Some(&j.inventory().tag))?;
+        let old = j.read("", INK)?.unwrap();
+        if replaced {
+            let mut remove = Batch::default();
+            remove.put(INK.into(), Some(old.clone()), None).unwrap();
+            j.publish("edit", remove)?;
+        }
+        let mut batch = Batch::default();
+        batch
+            .put(INK.into(), j.read("", INK)?, Some(with_pen(old.clone())))
+            .unwrap();
+        batch
+            .put(OVERLAY.into(), None, Some(overlay.to_vec()))
+            .unwrap();
+        j.publish("edit", batch)?;
+        j.confirm(&j.inventory())?;
+        let tag = j.inventory().tag;
+        // Model the old reader's dependency verdict. Keep the receipt,
+        // signing, restart and delivery code on the production path.
+        j.pending_keys.set(BTreeSet::from([INK.into()])).unwrap();
+        let d = j.delivery(WRITER, false)?.unwrap();
+        assert_eq!(d.held, BTreeSet::from([INK.into(), OVERLAY.into()]));
+        j.stage_delivery(&d)?;
+        j.finish_delivery(&d, || Ok(()))?;
+        assert!(!j.needs_install(WRITER));
+        drop(j);
+        let mut j = open(dir.path())?;
+        assert!(j.pending_keys().is_empty());
+        assert!(j.verify_entry(&j.head(WRITER).unwrap(), INK, &old)?);
+        if replaced {
+            assert!(j.delivery(WRITER, false)?.is_none());
+            continue;
+        }
+        let prior = j.state.copies[WRITER].view.clone();
+        assert!(matches!(prior.files[INK], Value::Pinned(_)));
+        assert!(matches!(prior.files[OVERLAY], Value::Missing));
+        for value in [
+            Value::Exact(vec![]),
+            Value::Legacy(vec![], vec![]),
+            Value::Pinned(prior.basis.clone()),
+        ] {
+            j.state
+                .copies
+                .get_mut(WRITER)
+                .unwrap()
+                .view
+                .files
+                .insert(INK.into(), value);
+            assert!(j.delivery(WRITER, false)?.is_none());
+        }
+        j.state.copies.get_mut(WRITER).unwrap().view = prior;
+        j.state
+            .copies
+            .get_mut(WRITER)
+            .unwrap()
+            .stale
+            .insert(INK.into());
+        assert!(j.delivery(WRITER, false)?.is_none());
+        j.state.copies.get_mut(WRITER).unwrap().stale.clear();
+        j.unverified_v2
+            .insert(WRITER.into(), BTreeSet::from([INK.into()]));
+        assert!(j.delivery(WRITER, false)?.is_none());
+        j.unverified_v2.clear();
+        let d = j.delivery(WRITER, false)?.unwrap();
+        assert_eq!(d.keys, [INK, OVERLAY]);
+        j.stage_delivery(&d)?;
+        drop(j);
+        let mut j = open(dir.path())?;
+        assert!(j.delivery(WRITER, true)?.as_ref() == Some(&d));
+        j.finish_delivery(&d, || Ok(()))?;
+        assert_eq!(j.inventory().tag, tag);
+        assert!(!j.needs_install(WRITER));
+    }
+    Ok(())
+}
