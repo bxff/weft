@@ -29,9 +29,9 @@ You need an internet connection to install or update `try-weft`. The download in
 
 ## Send a page back to your tablet
 
-When you see **Draft on this Mac**, only Weft has your edits. **Check sync** in reMarkable can’t see that draft. Choose **Send page** in Weft first.
+When you see **Draft on this Mac**, your edits are saved locally. **Check sync** in reMarkable can’t see that draft. Choose **Send page** in Weft first.
 
-Weft updates the drawing on the same page in your desktop library. If you drew on a PDF, the PDF itself stays unchanged.
+**Send page** updates the drawing on the same page on your Mac. The underlying PDF stays unchanged. The desktop app can then sync the page to your tablet through reMarkable Cloud using your existing reMarkable account.
 
 1. Quit the reMarkable desktop app with **⌘Q**. If you just close the window, the app can still save over your edit.
 2. In Weft, choose **Send page**. Check the notebook name and page number, then confirm. Weft keeps the original drawing on your Mac.
