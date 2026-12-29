@@ -106,9 +106,11 @@ function checkSave(save: Save) {
  * the wrapping key shared by a notebook and its private draft lineage.
  * The log engine verifies signatures and object digests before receipt. */
 export class LocalLog {
-    static dropScriptCache(store: MemoryStorage) {
+    static dropScriptCache(store: MemoryStorage, directory?: string) {
+        const root = directory && 'v3/' + directory + '/'
         // A caller with an outstanding local edit still owns its journal.
-        store.retain(k => /^v3\/(?:[a-f0-9]{32}\/writer|native\/[a-f0-9]{32})$/.test(k), k => k.startsWith(queue))
+        store.retain(k => !!root && k.startsWith(root) ||
+            /^v3\/(?:[a-f0-9]{32}\/writer|native\/[a-f0-9]{32})$/.test(k), k => k.startsWith(queue))
     }
 
     private readonly root: string

@@ -66,12 +66,8 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         tools.push(defineTool(name, description, check ? schema.check(check) : schema, mutation, async (input, signal) => {
             if (!access) throw new InputError('Missing API key.')
             const document = input && typeof input === 'object' && 'document' in input && typeof input.document === 'string'
-                ? input.document : name === 'create_notebook' || name === 'create_folder' ? 'new' : ''
-            return session.use(document, async store => {
-                const lib = await access(store, signal)
-                try { return await handle(lib, input) }
-                finally { lib.close() }
-            })
+                ? input.document : name === 'create_notebook' || name === 'create_folder' || name === 'move_items' ? 'new' : ''
+            return session.useLibrary(document, access, signal, lib => handle(lib, input))
         }))
     }
 
@@ -197,21 +193,22 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
 
     if (!scope) {
         const stale = () => new InputError('Item or folder changed. Check list_documents and try again.')
-        function current(lib: Library, input: { document: string; from: string; directoryRevision: string }) {
-            const item = lib.list(true).find(i => i.document === input.document)
+        const index = (lib: Library) => new Map(lib.list(true).map(item => [item.document, item]))
+        type Location = { from: string; directoryRevision: string }
+        function current(lib: Library, input: Location, document: string, items = index(lib)) {
+            const item = items.get(document)
             if (!item) throw new InputError('Unknown item. Check list_documents.')
             if (input.directoryRevision !== lib.directoryRevision || item.metadata.parent !== input.from) throw stale()
             if (item.availability) throw new InputError('Open this item on your tablet to sync it before moving.')
             return item
         }
-        function destination(lib: Library, parent: string, moving?: string) {
+        function destination(items: ReturnType<typeof index>, parent: string, moving?: Set<string>) {
             if (!parent) return
-            const items = new Map(lib.list(true).map(item => [item.document, item]))
             const ancestors = new Set<string>()
             for (let id = parent; id;) {
                 const folder = items.get(id)
                 if (!folder || folder.kind !== 'folder') throw new InputError('Choose a folder from list_documents.')
-                if (id === moving || ancestors.has(id))
+                if (moving?.has(id) || ancestors.has(id))
                     throw new InputError('Cannot move a folder into itself or a child folder.')
                 ancestors.add(id)
                 id = folder.metadata.parent
@@ -260,7 +257,7 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
             return async (lib: Library, input: Creation) => {
                 const { parent = '', directoryRevision } = input
                 if (directoryRevision !== undefined && lib.directoryRevision !== directoryRevision) throw stale()
-                destination(lib, parent)
+                if (parent) destination(index(lib), parent)
                 const document = await changeDirectory(lib.createItem(kind, input.name, parent, undefined, directoryRevision))
                 if (!visible(lib).some(i => i.document === document && i.metadata.parent === parent)) throw stale()
                 return { document }
@@ -270,18 +267,30 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         add('create_notebook', 'Create a blank synced notebook.' + where, create, make('notebook'), true, reviewedParent)
         add('create_folder', 'Create a folder.' + where, create, make('folder'), true, reviewedParent)
 
+        async function move(lib: Library, input: Location & { parent: string }, documents: readonly string[]) {
+            const ids = new Set(documents)
+            if (ids.size !== documents.length) throw new InputError('Choose each item only once.')
+            const items = index(lib)
+            const selected = documents.map(id => current(lib, input, id, items))
+            destination(items, input.parent, ids)
+            if (input.from !== input.parent)
+                await changeDirectory(lib.moveItems(selected, input.from, input.parent, input.directoryRevision))
+        }
         const source = { ...selection, from: folderParent }
         add('move_item', 'Move an item from its current folder to parent. Use the current parent as from and the directoryRevision returned by list_documents. Use an empty folder ID for the root. Check the listing after a lost reply.',
             { ...source, parent: folderParent }, async (lib, input) => {
-                const item = current(lib, input)
-                destination(lib, input.parent, item.document)
-                if (input.from !== input.parent)
-                    await changeDirectory(lib.moveItems([item], input.from, input.parent, input.directoryRevision))
+                await move(lib, input, [input.document])
                 return { document: input.document, parent: input.parent }
+            }, true)
+        add('move_items', 'Move 1–127 items from one folder to another in one Weft transaction. Prefer this over repeated move_item calls. Use distinct IDs and directoryRevision from list_documents, and an empty folder ID for the root. Recheck the listing after a lost reply.',
+            { documents: S.Array(uuid).check(S.isBetweenLength(1, 127)), from: folderParent, parent: folderParent, directoryRevision: revision },
+            async (lib, input) => {
+                await move(lib, input, input.documents)
+                return { documents: input.documents, parent: input.parent }
             }, true)
         add('move_to_trash', 'Move one item to Weft Trash. Folders hide their contents. Keeps history and tablet originals. Use the current parent as from and the directoryRevision from list_documents. Check list_trash after a lost reply.',
             source, async (lib, input) => {
-                const { document } = current(lib, input)
+                const { document } = current(lib, input, input.document)
                 await changeDirectory(lib.trashItem(document, input.directoryRevision))
                 return { document, trashed: true }
             }, true)

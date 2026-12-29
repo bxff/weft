@@ -116,14 +116,14 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         expect(plan).not.toContain(profile.sync.token)
         loaded.close()
         writeFileSync(file, key + '\n', { mode: 0o600 })
-        const libraryTools = ['create_notebook', 'create_folder', 'move_item', 'rename_item', 'set_pinned',
+        const libraryTools = ['create_notebook', 'create_folder', 'move_item', 'move_items', 'rename_item', 'set_pinned',
             'move_to_trash', 'list_trash', 'restore_item']
         const pageTools = ['apply_ops', 'apply_preview', 'restore_page', 'replace_text', 'add_page', 'move_page', 'rename_page']
         const reader = await connect(false)
         expect(reader.names).toHaveLength(8)
         expect(reader.names).toContain('preview_ops')
         const writer = await connect(true)
-        expect(writer.names).toHaveLength(23)
+        expect(writer.names).toHaveLength(24)
         for (const name of [...libraryTools, ...pageTools]) {
             expect(reader.names).not.toContain(name)
             expect(writer.names).toContain(name)
@@ -562,7 +562,62 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
             expect((await writer.call(action, args, true)).error).toBe('Only notebooks support adding or moving pages.')
         }
         expect(await writer.call('list_pages', { document: pdf })).toEqual(beforePdf)
+        // Switch notebooks in a nontrivial directory over actual MCP stdio.
+        // A full encrypted directory replay per move used to dominate the run.
+        const group: string[] = [pdf]
+        for (let i = 1; i < 30; i++) group.push(await library.createItem('notebook', 'Batch ' + i))
+        const destination = await library.createItem('folder', 'Batch destination')
+        const beforeReview = link.receivedBytes()
+        const groupRevision = await reviewedDirectory()
+        const directoryBytes = link.receivedBytes() - beforeReview
+        expect(directoryBytes).toBeGreaterThan(30_000)
+        const together = (documents: string[], directoryRevision: string, fail = false) =>
+            writer.call('move_items', { documents, from: '', parent: destination, directoryRevision }, fail)
+        await together([], groupRevision, true)
+        await together(Array.from({ length: 128 }, () => crypto.randomUUID()), groupRevision, true)
+        expect(await together([pdf, pdf], groupRevision, true)).toEqual({ error: 'Choose each item only once.' })
+        expect(await together([...group, destination], groupRevision, true)).toEqual({
+            error: 'Cannot move a folder into itself or a child folder.',
+        })
+        expect(await together([...group, crypto.randomUUID()], groupRevision, true)).toEqual(unknown)
+        expect(await reviewedDirectory()).toBe(groupRevision)
+        const transferred = link.receivedBytes()
+        await move(group[1]!, '', destination, groupRevision)
+        const next = await reviewedDirectory()
+        await move(group[2]!, '', destination, next)
+        const warmBytes = link.receivedBytes() - transferred
+        expect(warmBytes).toBeGreaterThan(0)
+        expect(warmBytes).toBeLessThan(directoryBytes)
+        expect(await together(group, groupRevision, true)).toEqual(stale)
+        expect(await together(group, await reviewedDirectory(), true)).toEqual(stale)
+        await library.refresh()
+        const parents = () => new Map(library.list(true).map(item => [item.document, item.metadata.parent]))
+        const partial = parents()
+        expect(group.map(id => partial.get(id))).toEqual(group.map((_, i) => i === 1 || i === 2 ? destination : ''))
+        // A separate CLI process moves the pair back. An old MCP view cannot
+        // apply the group against that changed directory, even on a cache hit.
+        const reviewedBeforeCLI = await reviewedDirectory()
+        await tool('move_items', { documents: group.slice(1, 3), from: destination, parent: '', directoryRevision: reviewedBeforeCLI }, env, true)
+        expect(await together(group, reviewedBeforeCLI, true)).toEqual(stale)
+        const reviewed = await reviewedDirectory()
+        const began = performance.now()
+        link.shape(20, 5000)
+        try {
+            expect(await together(group, reviewed)).toEqual({ documents: group, parent: destination })
+            await library.refresh()
+            const confirmed = parents()
+            for (const id of group) expect(confirmed.get(id)).toBe(destination)
+            console.log('MCP 30 items to independent library', Math.round(performance.now() - began), 'ms',
+                'two warm moves', warmBytes, 'bytes vs directory', directoryBytes)
+        } finally { link.shape(0, Infinity) }
+        expect(await together(group, reviewed, true)).toEqual(stale)
+        expect((await writer.call('list_pages', { document: pdf })).items).toEqual(beforePdf.items)
+        const upToDate = await reviewedDirectory()
+        const noChange = { documents: group, from: destination, parent: destination, directoryRevision: upToDate }
+        expect(await writer.call('move_items', noChange)).toEqual({ documents: group, parent: destination })
         await relay.store.revoke('u', 'apikey', account.id)
+        await writer.call('list_documents', {}, true)
+        await writer.call('move_items', noChange, true)
         await call('list_documents', {}, true)
     } finally {
         await Promise.all(clients.map(c => c.close()))

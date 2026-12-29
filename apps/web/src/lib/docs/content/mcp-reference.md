@@ -3,7 +3,7 @@ title: MCP reference
 description: Inputs, output and access modes for every Weft MCP tool, native ink operation and tldraw command.
 ---
 
-See [all 23 tools and their access requirements](/docs/mcp#available-tools) or [connect an agent](/docs/mcp#connect-your-client). The examples use Weft CLI 0.1.19.
+See [all 24 tools and their access requirements](/docs/mcp#available-tools) or [connect an agent](/docs/mcp#connect-your-client). The examples use Weft CLI 0.1.22.
 
 For an MCP client, use the [agent guide](/mcp/agent.md), [tool schemas](/mcp/tools.json) and [brush settings](/mcp/brushes.json). The schemas show the tools available with write access to the whole library. Call `tools/list` to see which ones your connection offers.
 
@@ -28,6 +28,7 @@ Add a tool name to either `weft tool` command to call it with JSON on stdin. Use
 - **`rename_item`** takes `document`, `directoryRevision` and a trimmed `name` of 1–128 UTF-16 code units.
 - **`set_pinned`** takes `document`, `directoryRevision` and `pinned` (true or false). Check the current `pinned` value in `list_documents`. Get a fresh listing after each change.
 - **`move_item`** takes `document`, `from`, `parent` and `directoryRevision`. Pass the item's current parent as `from` and the existing destination folder as `parent`. Use `""` for the root. You can move a notebook, PDF or folder. You can’t move a folder into itself or one of its subfolders. Get a fresh listing between moves.
+- **`move_items`** moves up to 127 items from the same folder in one transaction. Pass an array of distinct IDs as `documents` together with `from`, `parent` and `directoryRevision`. If one item has moved since you checked, Weft rejects the whole batch. Refresh the listing before you retry.
 
 - **`move_to_trash`** takes `document`, its current parent as `from`, and `directoryRevision` from `list_documents`. A folder hides its contents. Weft keeps the history and leaves the originals on the tablet.
 - **`list_trash`** takes optional `offset` and `limit`. Returns the top-level items in Weft Trash, their `restorable` flags and the current `directoryRevision`. Restorable items include their original `parent`. Check it when two files have the same name. Restore a folder before looking for items you trashed separately inside it.
@@ -43,6 +44,10 @@ For example, find the test notebook and its destination with `list_documents`. I
   "directoryRevision": "DIRECTORY_REVISION"
 }
 ```
+
+For several files, call `move_items` once. Replace `"document": "TEST_NOTEBOOK_UUID"` with `"documents": ["FIRST_UUID", "SECOND_UUID"]` and keep the same folder fields.
+
+A successful move confirms the new folder in Weft. The tablet still has to receive it. If you also use the reMarkable desktop app, it gets changes through reMarkable Cloud. Check the individual file’s sync status there if the folders differ.
 
 ## Organise pages
 
