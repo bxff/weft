@@ -19,6 +19,8 @@ If a large PDF has no preview yet, Weft avoids downloading the whole file just t
 
 Open the destination folder and choose **Import files** while online. You can select several files or drop them on an empty part of the Library.
 
+You can import a file without installing Weft on your tablet. Keep the original export. The new copy has its own history and won’t follow later edits to the original notebook. If you already use paired sync, check for the notebook in your library before importing it again.
+
 - A PDF can be up to 128 MiB and 650 pages. Remove any password before importing it.
 - An unprotected EPUB can be up to 128 MiB. Your browser lays it out once, then saves the original and a PDF of the pages. The PDF must fit the same limits. Choose **Download original EPUB** in the book’s menu for the untouched file.
 - A reMarkable export (`.rmdoc`, up to 128 MiB) becomes a new notebook with its pages, ink and photos. For annotated books, include the original file and the PDF the tablet used for the page backgrounds.
