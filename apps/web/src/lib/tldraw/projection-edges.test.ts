@@ -88,6 +88,75 @@ function brush(style: string, segments: object[], isComplete = true) {
     return { ...base, type: highlight ? 'highlight' : 'draw', props: { ...props, isComplete, segments } } as TLShape
 }
 
+test('only autosaves wait for a live transform, including one begun while a font was loading', async () => {
+    const p = page()
+    const c = p.controller
+    try {
+        let tool = 'select.idle', pointing = true, retries = 0
+        const busy: boolean[] = []
+        c.editor.inputs.getIsPointing = () => pointing
+        c.editor.isInAny = (...paths: string[]) => paths.includes(tool)
+        c.opts.notebook.pendingShapes = (pending: boolean) => busy.push(pending)
+        c.schedule = () => { retries++ }
+        const place = (x: number) => {
+            const line = { ...brush('solid', [{ type: 'free', path }]), x }
+            const before = p.store.get(line.id)
+            p.store.put([line])
+            c.noteChange(line, before)
+        }
+        place(1)
+        c.missingProjectionFonts = () => new Set(['sans'])
+        c.ensureFont = async () => { tool = 'select.translating' }
+        await c.flush('autosave')
+        expect(c.hasUnsavedEdits).toBe(true)
+        expect(busy).toEqual([])
+        expect(retries).toBe(1)
+        expect(p.overlay.shapes).toHaveLength(0)
+        delete c.missingProjectionFonts
+        delete c.ensureFont
+
+        // Retain the latest pose and the scheduled retry even if the SDK
+        // never sends another shape event after the pointer lifts.
+        place(2)
+        pointing = false
+        await c.flush('autosave')
+        expect(p.overlay.shapes[0]?.x).toBe(2)
+        expect(c.hasUnsavedEdits).toBe(false)
+        expect(busy).toEqual([false])
+        pointing = true
+        tool = 'select.brushing'
+        place(3)
+        await c.flush('autosave')
+        expect(p.overlay.shapes[0]?.x).toBe(3)
+        tool = 'select.resizing'
+        place(4)
+        await c.flush()
+        expect(p.overlay.shapes[0]?.x).toBe(4)
+        expect(retries).toBe(1)
+    } finally { p.store.dispose() }
+})
+
+test('an earlier failed save cannot swallow the autosave for the next completed gesture', async () => {
+    const p = page()
+    const c = p.controller
+    try {
+        const shape = brush('solid', [{ type: 'free', path }])
+        p.store.put([shape])
+        c.noteChange(shape)
+        let retries = 0
+        c.schedule = () => { retries++ }
+        c.flushing = Promise.reject(Error('earlier write failed'))
+        await expect(c.flush('autosave')).rejects.toThrow('earlier write failed')
+        expect(retries).toBe(1)
+        expect(c.pending.has(shape.id)).toBe(true)
+        c.flushing = null
+        await c.flush('autosave')
+        expect(c.hasUnsavedEdits).toBe(false)
+        expect(p.overlay.shapes[0]?.shapeId).toBe(shape.id)
+        expect(retries).toBe(1)
+    } finally { p.store.dispose() }
+})
+
 test('a completed empty brush replaces previous ink with the SDK blank or origin dot and keeps its segments', async () => {
     for (const style of [...DefaultDashStyle.values, 'highlight'])
     for (const segments of [[], [{ type: 'free', path: '' }, { type: 'straight', path: '' }]]) {
