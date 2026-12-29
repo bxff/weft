@@ -327,7 +327,7 @@ impl<'a> Context<'a> {
 pub(super) fn join(
     sources: &[Source],
     usage: RangeUse,
-) -> Option<(Records, MoveEvidence, Vec<u8>)> {
+) -> Option<(Records, MoveEvidence, Vec<u8>, bool)> {
     compose(sources, usage, false)
 }
 
@@ -340,7 +340,7 @@ fn compose(
     sources: &[Source],
     mut usage: RangeUse,
     prior_format: bool,
-) -> Option<(Records, MoveEvidence, Vec<u8>)> {
+) -> Option<(Records, MoveEvidence, Vec<u8>, bool)> {
     let winner = sources
         .iter()
         .map(|s| s.migration)
@@ -360,6 +360,7 @@ fn compose(
     let mut items = items::ItemsById::default();
     let mut text = Vec::new();
     let mut witnessed_text = true;
+    let mut witnessed_marks = BTreeSet::new();
     let mut projection = text::Projection::default();
     let mut registries = Vec::new();
     for source in sources {
@@ -461,6 +462,9 @@ fn compose(
                     .count()
                     == 1;
             witnessed_text &= complete;
+            if !source.checkpoint || source.chronological {
+                t.witnessed_marks(&table, complete, &mut witnessed_marks);
+            }
             if !source.omitted.is_empty() {
                 let id = t.reinstate(source.omitted, &slots)?;
                 require(slots.1.get() <= source.records.evidence.clock)?;
@@ -508,6 +512,17 @@ fn compose(
             .is_some_and(|i| i.value != Value::Empty)
     });
     result.verify_placements()?;
+    let chronological = !witnessed_marks.is_empty()
+        && evidence.text == text::TextOrder::default()
+        && result.text.as_ref().is_some_and(|t| {
+            t.future_marks().next().is_some()
+                && t.future_marks().all(|id| witnessed_marks.contains(&id))
+        });
     let bytes = context.emit(result, &table, usage)?;
-    Some((Records { bytes, evidence }, hidden, projection.omitted))
+    Some((
+        Records { bytes, evidence },
+        hidden,
+        projection.omitted,
+        chronological,
+    ))
 }

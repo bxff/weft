@@ -61,7 +61,17 @@ WEFT_HISTORY_SEED=0 WEFT_HISTORY_CASES=256 cargo test --locked --manifest-path d
   -p weft-revisions --lib format_boundary_histories
 ```
 
-Each block of 64 seeds varies the side of the opener or closer, writer, style and destination. Destinations include missing positions, visible letters, erased letters and equal counters on different writers. The surrounding text, photographs, anchored ink and layout vary across blocks. The existing external reader keeps its original seed mapping.
+Each seed tests a range inside a word and a range covering the whole word. Each block of 64 seeds varies the side of the opener or closer, writer, style and destination. Destinations include missing positions, visible letters, erased letters and equal counters on different writers. The surrounding text, photographs, anchored ink and layout vary across blocks. The existing external reader keeps its original seed mapping.
+
+### Why a pen stroke used to make a letter bold
+
+In [this one-letter example](../fixtures/format-origin-chronological.rm), the tablet reads the letter before it sees the bold commands. The opening command names a position that does not exist yet, so the letter stays plain. When Weft added an unrelated pen stroke, it could save the opening command before the letter. That order tells the reader the page is a snapshot with the letter already in bold.
+
+Weft keeps the order recorded by the writer when a new range depends on a future position. For existing histories it can restore the chronological order only when observing the result against the signed page reproduces the complete checkpoint, including past erasures and moves. A genuine stored snapshot retains its order. An old edit that only saved the two commands can lack the evidence to tell those cases apart.
+
+The [browser tests](../device/revisions/scene.test.ts) compare 272 synthetic columns against characters and font styles recorded from Paper Pro exports. They also add independent strokes, exchange signed edits both ways and reopen the checkpoint. The [upgrade tests](../device/revisions/src/journal/recovery/installed.rs) cover an interrupted installation, a stale index, and a later save containing an unknown record.
+
+To reproduce the ambiguous case, start with [just the letter](../fixtures/format-origin-letter.rm) and apply the [235-byte edit recorded by 0.3.21](../fixtures/format-origin-sparse-v21.postcard). The older writer produced identical edits for both orders. The [regression test](../device/revisions/src/ink/native/changes/reference.rs) checks the original checkpoint digest and leaves that file alone. New saves include the complete text column when they add this kind of command. A summary keeps the evidence for those pages so a restart can reach the same decision.
 
 ## Print one history
 

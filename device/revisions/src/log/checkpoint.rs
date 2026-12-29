@@ -189,7 +189,12 @@ impl Log {
                 && !name
                     .strip_suffix("/ink")
                     .is_some_and(|x| self.paths.contains_key(&format!("{x}/overlay")));
-            if reduce {
+            // Replaying the observed column is the only way older readers
+            // can independently reconstruct the position of a future mark.
+            let reduced = reduce.then(|| self.view(name, None)).transpose()?;
+            if let Some(value) =
+                reduced.filter(|v| !matches!(v, Cached::Page(p) if p.retain_column()))
+            {
                 let start = path
                     .first_key_value()
                     .map(|(r, _)| r)
@@ -199,7 +204,7 @@ impl Log {
                     .ok_or(INVALID)?;
                 prefix.first.insert(name.clone(), start.clone());
                 prefix.last.insert(name.clone(), last.clone());
-                prefix.values.insert(name.clone(), self.view(name, None)?);
+                prefix.values.insert(name.clone(), value);
             } else {
                 if self.base(name).is_some() {
                     return Err(HISTORY);

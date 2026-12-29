@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn sparse_style_commands_do_not_prove_the_older_letter_order() {
+    // 0.3.21 saved exactly the same 235 bytes when adding [open,A,close]
+    // and [A,open,close] to a page that already contained A.
+    let letter = include_bytes!("../../../../../../fixtures/format-origin-letter.rm");
+    let plain = include_bytes!("../../../../../../fixtures/format-origin-chronological.rm");
+    let sparse: NativeChange = postcard::from_bytes(include_bytes!(
+        "../../../../../../fixtures/format-origin-sparse-v21.postcard"
+    ))
+    .unwrap();
+    let initial = native_changes(None, letter).unwrap();
+    let observed = native_changes(Some(letter), plain).unwrap();
+    let old = native_apply(None, &[initial.clone(), sparse.clone()]).unwrap();
+    // Hash of the previous release's reduced checkpoint.
+    assert_eq!(
+        hex::encode(Sha256::digest(postcard::to_allocvec(&old).unwrap())),
+        "f591c69b81065627e2cf4c7004a33294f90002a38ca6e513a4926fd0f4c777be"
+    );
+    assert!(old.needs_original_replay());
+    assert!(old.physical_order().is_none());
+    assert_eq!(old.delivery_bytes().as_ref(), old.page());
+    let current = native_apply(None, &[initial, observed.clone()]).unwrap();
+    assert_ne!(sparse, observed);
+    assert_eq!(current.normalized_hash(), old.normalized_hash());
+    assert_eq!(current.page(), old.page());
+    assert!(current.physical_order().is_some());
+    assert!(!current.needs_original_replay());
+    let restored = postcard::from_bytes(&postcard::to_allocvec(&current).unwrap()).unwrap();
+    assert_eq!(current, restored);
+    assert_eq!(native_apply(Some(&restored), &[]), Some(current));
+}
+
 // Frozen independent ARM64 results. Paper Pro 3.29.1.0, executable SHA-256
 // 35e940d8acb3de0dfaf61f1a421d450e61dbaa915f885c818a2a3cc5c94c8ecd.
 // Synthetic records, native UUID lookup, real comparator (0xe0f660) and

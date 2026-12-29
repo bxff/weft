@@ -271,7 +271,7 @@ impl Log {
         let view = self.view(key, selected.as_deref())?;
         match &view {
             Cached::Absent => return Ok(false),
-            Cached::Page(page) => emit(page.page())?,
+            Cached::Page(page) => emit(&page.delivery_bytes())?,
             Cached::Original(bytes, _) => emit(bytes)?,
             Cached::File(file) | Cached::Opaque(file) => match file {
                 File::Inline(bytes) => emit(bytes)?,

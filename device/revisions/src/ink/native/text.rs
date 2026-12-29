@@ -548,6 +548,48 @@ pub(super) struct Text<'a> {
 }
 
 impl<'a> Text<'a> {
+    // Only a complete observed column can show where the author placed
+    // a new command relative to unchanged letters. Sending the command
+    // alone loses the distinction between a snapshot and a later edit.
+    pub(super) fn introduces_format(&self, old: &Self) -> bool {
+        self.future_marks().any(|id| !old.runs.0.contains_key(&id))
+    }
+
+    pub(super) fn future_marks(&self) -> impl Iterator<Item = Key> + '_ {
+        self.runs.0.values().filter_map(|r| {
+            let Links {
+                id, left, right, ..
+            } = r.links;
+            (matches!(r.format, Some(1..=4)) && (left.1 >= id.1 || right.1 >= id.1)).then_some(id)
+        })
+    }
+
+    // A previous writer could send [open, close] for both [open, A, close]
+    // and [A, open, close]. A sparse change proves the original order only
+    // with the literal that one of the two commands actually surrounds.
+    pub(super) fn witnessed_marks(&self, table: &Table, complete: bool, marks: &mut BTreeSet<Key>) {
+        if complete {
+            marks.extend(self.future_marks());
+            return;
+        }
+        if self.future_marks().next().is_none() || self.runs.stored(table) {
+            return;
+        }
+        let spans = self.spans().collect();
+        for id in self.future_marks() {
+            let run = &self.runs.0[&id];
+            let origins = [run.links.left, run.links.right];
+            if origins.into_iter().any(|origin| {
+                origin != END
+                    && origin.1 < id.1
+                    && covering(&spans, origin)
+                        .is_some_and(|body| !self.runs.0[&body].value.is_empty())
+            }) {
+                marks.insert(id);
+            }
+        }
+    }
+
     // A first pen save can split runs at existing insertions and write the
     // previously implicit default width. Check the characters and origins.
     pub(super) fn reflow_of(&self, old: &Self) -> bool {

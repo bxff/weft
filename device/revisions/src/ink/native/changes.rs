@@ -188,6 +188,9 @@ enum CheckpointRules {
     // that one row per conversion outside the installable bytes.
     // Earlier tags keep their original encoding.
     Formatting(Vec<MoveEvidence>, Vec<serde_bytes::ByteBuf>),
+    // Every future format command was seen in chronological order with
+    // its original column. Older reduced views can lack that evidence.
+    Chronological(Vec<MoveEvidence>),
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -224,6 +227,38 @@ pub struct NativeCheckpoint {
 impl NativeCheckpoint {
     pub fn page(&self) -> &[u8] {
         &self.view.bytes
+    }
+
+    // Old signatures include the canonical frame order. A different
+    // spelling on disk must reproduce this entire checkpoint on capture,
+    // including evidence that is invisible in the exported .rm.
+    fn physical_order(&self) -> Option<Vec<u8>> {
+        require(matches!(self.rules, CheckpointRules::Chronological(_)))?;
+        let bytes = self.view.evidence.text.chronology(self.page())?;
+        let observation = native_changes(Some(self.page()), &bytes)?;
+        require(native_apply(Some(self), &[observation])?.eq(self))?;
+        Some(bytes)
+    }
+
+    pub(crate) fn matches_delivery_digest(&self, digest: &[u8]) -> bool {
+        Sha256::digest(self.page()).as_slice() == digest
+            || self
+                .physical_order()
+                .is_some_and(|bytes| Sha256::digest(bytes).as_slice() == digest)
+    }
+
+    // Keep the signed text inputs in the log summary for these rare pages.
+    // Without them an older summary cannot prove either physical order.
+    pub(crate) fn retain_column(&self) -> bool {
+        matches!(self.rules, CheckpointRules::Chronological(_))
+            || self.conversions.is_empty()
+                && !self.has_omitted_format()
+                && self.view.evidence.text.chronology(self.page()).is_some()
+    }
+
+    pub(crate) fn delivery_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        self.physical_order()
+            .map_or_else(|| self.page().into(), Into::into)
     }
 
     // Empty rows generated for hidden rivals or split from a compact
@@ -287,7 +322,7 @@ impl NativeCheckpoint {
         // genuine scene choice should raise a notice in History.
         let mut chosen = None;
         for record in &self.conversions {
-            let Some(source) = Source::read(record, true, Some((&NO_MOVES, &[]))) else {
+            let Some(source) = Source::read(record, true, Some((&NO_MOVES, &[], false))) else {
                 return true;
             };
             let migration = source.migration;
@@ -315,7 +350,9 @@ impl NativeCheckpoint {
                 require(records.iter().all(|r| r.evidence.winners.is_empty()))?;
                 (None, None)
             }
-            CheckpointRules::Moves(groups) => (Some(groups), None),
+            CheckpointRules::Moves(groups) | CheckpointRules::Chronological(groups) => {
+                (Some(groups), None)
+            }
             CheckpointRules::Formatting(groups, rows) => {
                 require(rows.len() == records.len() && rows.iter().any(|row| !row.is_empty()))?;
                 (Some(groups), Some(rows))
@@ -325,7 +362,15 @@ impl NativeCheckpoint {
         Some(records.iter().enumerate().map(move |(i, r)| {
             let m = moves.map_or(&NO_MOVES, |groups| &groups[i]);
             let row = omitted.map_or(&[][..], |rows| rows[i].as_ref());
-            (r, true, Some((m, row)))
+            (
+                r,
+                true,
+                Some((
+                    m,
+                    row,
+                    matches!(self.rules, CheckpointRules::Chronological(_)),
+                )),
+            )
         }))
     }
 
@@ -334,7 +379,11 @@ impl NativeCheckpoint {
     // This spelling is never an alternative history or agreement hash.
     #[cfg(unix)]
     pub(crate) fn prior_projection(&self) -> Option<Vec<u8>> {
-        require(self.has_omitted_format() && native_apply(Some(self), &[]).as_ref() == Some(self))?;
+        if !self.has_omitted_format() {
+            self.physical_order()?;
+            return Some(self.page().to_vec());
+        }
+        require(native_apply(Some(self), &[]).as_ref() == Some(self))?;
         let sources = self
             .inputs()?
             .map(|(r, initial, frames)| Source::read(r, initial, frames))
@@ -352,7 +401,7 @@ impl NativeCheckpoint {
     // idle-work hint, never permission to accept or replace a page.
     #[cfg(any(target_arch = "wasm32", all(unix, feature = "relay")))]
     pub(crate) fn extended_evidence(&self) -> bool {
-        matches!(self.rules, CheckpointRules::Moves(_) | CheckpointRules::Formatting(..))
+        matches!(self.rules, CheckpointRules::Moves(_) | CheckpointRules::Formatting(..) | CheckpointRules::Chronological(_))
             // A subsequent edit may have supplied the missing origin.
             // The split survives even though the omitted row is live again.
             || self.view.evidence.text.has_split()
@@ -378,6 +427,9 @@ impl NativeCheckpoint {
             return true;
         };
         let original = matches!(self.rules, CheckpointRules::Original);
+        if self.retain_column() && !matches!(self.rules, CheckpointRules::Chronological(_)) {
+            return true;
+        }
         inputs.any(|(r, _, _)| {
             original && without_erased_placements(&r.bytes).is_none()
                 || r.evidence.text.check_cached_text(&r.bytes).is_none()
@@ -517,7 +569,7 @@ enum Include {
 
 // The last component is absent for a signed edit and present for a
 // checkpoint, even when that checkpoint contains no hidden movements.
-type Witnesses<'a> = (&'a MoveEvidence, &'a [u8]);
+type Witnesses<'a> = (&'a MoveEvidence, &'a [u8], bool);
 type Input<'a> = (&'a Records, bool, Option<Witnesses<'a>>);
 
 struct Source<'a> {
@@ -526,6 +578,7 @@ struct Source<'a> {
     migration: Migration,
     initial: bool,
     checkpoint: bool,
+    chronological: bool,
     moves: &'a MoveEvidence,
     omitted: &'a [u8],
 }
@@ -533,7 +586,7 @@ struct Source<'a> {
 impl<'a> Source<'a> {
     fn read(records: &'a Records, initial: bool, frames: Option<Witnesses<'a>>) -> Option<Self> {
         let checkpoint = frames.is_some();
-        let (moves, omitted) = frames.unwrap_or((&NO_MOVES, &[]));
+        let (moves, omitted, chronological) = frames.unwrap_or((&NO_MOVES, &[], false));
         let names = authors(&records.bytes)?;
         let mut data = records.bytes.strip_prefix(HEADER)?;
         let mut migration = None;
@@ -564,6 +617,7 @@ impl<'a> Source<'a> {
             migration: migration.unwrap_or_default(),
             initial,
             checkpoint,
+            chronological,
             moves,
             omitted,
         })
@@ -1153,6 +1207,11 @@ fn observe(
             let mut any = false;
             let images_changed = page.images != old.images;
             let mut emitted_text = false;
+            let full_text = page.text.as_ref().is_some_and(|t| {
+                old.text
+                    .as_ref()
+                    .is_none_or(|prior| t.introduces_format(prior))
+            });
             for &record in &page.order {
                 let before = data;
                 let frame = read_block(&mut data)?;
@@ -1171,8 +1230,8 @@ fn observe(
                         let mut writer = Writer::default();
                         let text = page.text.as_ref()?;
                         match &old.text {
-                            Some(prior) => text.difference(prior).write(&mut writer),
-                            None => text.write(&mut writer),
+                            Some(prior) if !full_text => text.difference(prior).write(&mut writer),
+                            _ => text.write(&mut writer),
                         }
                         bytes.extend(writer.data);
                         emitted_text = true;
@@ -1199,7 +1258,7 @@ fn observe(
                     add_authors(&mut bytes, extra)?;
                 }
                 items::witness(&old, &page, &table, evidence)?;
-                if old.text.is_none() {
+                if full_text {
                     if let Some(t) = &page.text {
                         evidence.text.observe(t, &table);
                     }
@@ -1304,8 +1363,8 @@ fn combine<'a>(
         require(seen.len() <= MAX_RECORDS)?;
         budget = budget
             .checked_sub(records.bytes.len())?
-            .checked_sub(checkpoint.map_or(0, |(m, _)| m.hidden.len()))?;
-        if let Some((m, row)) = checkpoint {
+            .checked_sub(checkpoint.map_or(0, |(m, _, _)| m.hidden.len()))?;
+        if let Some((m, row, _)) = checkpoint {
             // Three bounded IDs, one deletion length and one format field.
             require(row.len() <= 64)?;
             budget = budget.checked_sub(row.len())?;
@@ -1325,9 +1384,11 @@ fn combine<'a>(
     let mut conversions = Vec::new();
     let mut frames = Vec::new();
     let mut omitted = Vec::new();
+    let mut chronological = false;
     for sources in groups.into_values() {
         require(sources.iter().any(|s| s.initial))?;
-        let (page, hidden, row) = materialize::join(&sources, usage)?;
+        let (page, hidden, row, observed) = materialize::join(&sources, usage)?;
+        chronological |= observed;
         omitted.push(serde_bytes::ByteBuf::from(row));
         conversions.push(page);
         frames.push(hidden);
@@ -1339,13 +1400,15 @@ fn combine<'a>(
             .iter()
             .zip(&frames)
             .zip(&omitted)
-            .map(|((r, hidden), row)| Source::read(r, true, Some((hidden, row))))
+            .map(|((r, hidden), row)| Source::read(r, true, Some((hidden, row, false))))
             .collect::<Option<Vec<_>>>()?;
         materialize::join(&sources, usage)?.0
     };
     Some(NativeCheckpoint {
         rules: if omitted.iter().any(|row| !row.is_empty()) {
             CheckpointRules::Formatting(frames, omitted)
+        } else if chronological && conversions.is_empty() {
+            CheckpointRules::Chronological(frames)
         } else if frames.iter().any(|m| m.plain.is_some())
             || !view.evidence.winners.is_empty()
             || conversions.iter().any(|r| !r.evidence.winners.is_empty())

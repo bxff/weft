@@ -46,7 +46,11 @@ fn install(dir: &Path, provenance: Provenance, interrupted: bool) -> io::Result<
 
 // Append a one-sample v6 pen at (77, 2) on layer 0:11, with a fresh
 // item and timestamp in the existing second writer's dictionary.
-fn with_pen(mut page: Vec<u8>) -> Vec<u8> {
+fn with_pen(page: Vec<u8>) -> Vec<u8> {
+    add_pen(page, 2, 402)
+}
+
+fn add_pen(mut page: Vec<u8>, actor: u8, clock: u64) -> Vec<u8> {
     let mut point = Vec::new();
     point.extend(77f32.to_le_bytes());
     point.extend(2f32.to_le_bytes());
@@ -56,10 +60,10 @@ fn with_pen(mut page: Vec<u8>) -> Vec<u8> {
     pen.extend([0x44, 0, 0, 0, 0, 0x5c]);
     pen.extend((point.len() as u32).to_le_bytes());
     pen.extend(point);
-    pen.extend([0x6f, 2]);
-    crate::codec::write_var(&mut pen, 402);
-    let mut row = vec![0x1f, 0, 11, 0x2f, 2];
-    crate::codec::write_var(&mut row, 402);
+    pen.extend([0x6f, actor]);
+    crate::codec::write_var(&mut pen, clock);
+    let mut row = vec![0x1f, 0, 11, 0x2f, actor];
+    crate::codec::write_var(&mut row, clock);
     row.extend([0x3f, 0, 0, 0x4f, 0, 0, 0x54, 0, 0, 0, 0, 0x6c]);
     row.extend((pen.len() as u32).to_le_bytes());
     row.extend(pen);
@@ -67,6 +71,176 @@ fn with_pen(mut page: Vec<u8>) -> Vec<u8> {
     page.extend([0, 0, 2, 5]);
     page.extend(row);
     page
+}
+
+#[test]
+fn chronological_text_keeps_both_authenticated_page_digests() -> io::Result<()> {
+    const LIVE: &str = "3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d"; // Vault scope in open().
+    const DOC: &str = "11111111-1111-1111-1111-000000000012";
+    let raw = include_bytes!("../../../../../fixtures/format-origin-chronological.rm");
+    let content = br#"{"fileType":"notebook","pages":["11111111-1111-1111-1111-111111111111"]}"#;
+    let dir = tempfile::tempdir()?;
+    let mut j = open(dir.path())?;
+    j.capture(
+        LIVE,
+        [
+            Ok(("document".into(), DOC.as_bytes().to_vec())),
+            Ok(("content".into(), content.to_vec())),
+            Ok((INK.into(), raw.to_vec())),
+        ],
+        || Ok(()),
+    )?;
+    j.capture(
+        LIVE,
+        [Ok((INK.into(), add_pen(raw.to_vec(), 1, 1201)))],
+        || Ok(()),
+    )?;
+    j.confirm(&j.inventory())?;
+    let basis = j.read("", INK)?.unwrap();
+    let prior = j.log.archived_ink("", INK).unwrap().page().to_vec();
+    assert!(basis != prior);
+    j.attach(WRITER, Provenance::Editor, Some(&j.head(LIVE).unwrap()))?;
+    // The editor wrote the pen before its text frame. Its exact file
+    // differs from the materialized save, but the index predates both.
+    let mut observed = add_pen(basis.clone(), 1, 1202);
+    let mut rest = basis.strip_prefix(crate::codec::HEADER).unwrap();
+    loop {
+        let offset = basis.len() - rest.len();
+        if crate::codec::read_frame(&mut rest).unwrap().header[3] == 7 {
+            observed[offset..].rotate_left(basis.len() - offset);
+            break;
+        }
+    }
+    j.capture(WRITER, [Ok((INK.into(), observed))], || Ok(()))?;
+    assert!(matches!(
+        j.state.copies[WRITER].view.files.get(INK),
+        Some(Value::Exact(_))
+    ));
+    j.capture(
+        LIVE,
+        [Ok((INK.into(), add_pen(basis.clone(), 1, 1203)))],
+        || Ok(()),
+    )?;
+    j.confirm(&j.inventory())?;
+    let d = j.delivery(WRITER, false)?.unwrap();
+    j.stage_delivery(&d)?;
+    let matches = |file: &[u8]| {
+        j.matches_earlier_index(&d, DOC, INK, &Sha256::digest(file), file.len() as u64)
+    };
+    assert!(matches(&prior));
+    assert!(matches(&basis));
+    assert!(!matches(raw));
+    Ok(())
+}
+
+#[test]
+fn chronological_text_keeps_later_unrecognized_records() -> io::Result<()> {
+    for previous in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut j = open(dir.path())?;
+        let raw = include_bytes!("../../../../../fixtures/format-origin-chronological.rm");
+        let mut put = |before, after| -> io::Result<()> {
+            let mut batch = Batch::default();
+            batch.put(INK.into(), before, Some(after)).unwrap();
+            j.publish("edit", batch)?;
+            Ok(())
+        };
+        put(None, raw.to_vec())?;
+        put(Some(raw.to_vec()), add_pen(raw.to_vec(), 1, 1201))?;
+        let prior = j.log.archived_ink("", INK).unwrap().page().to_vec();
+        let basis = j.read("", INK)?.unwrap();
+        assert!(basis != prior);
+        let before = if previous { prior } else { basis };
+        let mut after = before.clone();
+        after.extend([1, 0, 0, 0, 0, 1, 1, 255, 42]);
+        let mut next = Batch::default();
+        next.put(INK.into(), Some(before), Some(after.clone()))
+            .unwrap();
+        j.publish("edit", next)?;
+        drop(j);
+        let j = open(dir.path())?;
+        assert!(j.pending_keys().contains(INK));
+        assert_eq!(j.read("", INK)?, Some(after));
+    }
+    Ok(())
+}
+
+#[test]
+fn reordering_a_style_during_a_pen_save_is_not_a_user_edit() -> io::Result<()> {
+    let raw = include_bytes!("../../../../../fixtures/format-origin-chronological.rm");
+    for (provenance, interrupted) in [
+        (Provenance::Editor, false),
+        (Provenance::Stock, false),
+        (Provenance::Editor, true),
+        (Provenance::Stock, true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut j = open(dir.path())?;
+        let mut first = Batch::default();
+        first.put(INK.into(), None, Some(raw.to_vec())).unwrap();
+        j.publish("edit", first)?;
+        j.confirm(&j.inventory())?;
+        j.attach(WRITER, provenance, Some(&j.inventory().tag))?;
+        let mut second = Batch::default();
+        second
+            .put(
+                INK.into(),
+                Some(raw.to_vec()),
+                Some(add_pen(raw.to_vec(), 1, 1201)),
+            )
+            .unwrap();
+        j.publish("edit", second)?;
+        j.confirm(&j.inventory())?;
+        let versions = j.log.versions();
+        let signed = j.log.archived_ink("", INK).unwrap();
+        let prior = signed.page().to_vec();
+        let corrected = j.read("", INK)?.unwrap();
+        assert_eq!(prior.len(), corrected.len());
+        assert!(prior != corrected);
+        let capture =
+            |b: &[u8]| ink::native_apply(None, &[ink::native_changes(None, b).unwrap()]).unwrap();
+        assert_eq!(capture(&corrected), signed);
+        // Same bytes with an actual snapshot on input must retain their style.
+        let snapshot = capture(&prior);
+        assert_ne!(snapshot.normalized_hash(), signed.normalized_hash());
+        assert_eq!(snapshot.delivery_bytes().as_ref(), prior);
+        let d = j.delivery(WRITER, false)?.unwrap();
+        assert_eq!(d.keys, [INK]);
+        j.stage_delivery(&d)?;
+        if interrupted {
+            let added = add_pen(corrected.clone(), 1, 1202);
+            if provenance == Provenance::Editor {
+                assert!(j.continued_ink(&d, INK, &added)?);
+            } else {
+                assert!(j.original_ink(&d, INK, &added).is_err());
+            }
+            let proof = j.original_ink(&d, INK, &prior)?;
+            j.finish_install(&d, Some(proof), || Ok(()))?;
+        } else {
+            j.finish_delivery(&d, || Ok(()))?;
+        }
+        drop(j);
+        let mut j = open(dir.path())?;
+        j.capture(WRITER, [Ok((INK.into(), prior.clone()))], || Ok(()))?;
+        assert_eq!(j.log.versions(), versions);
+        assert!(j.needs_install(WRITER));
+        let d = j.delivery(WRITER, false)?.unwrap();
+        assert_eq!(d.keys, [INK]);
+        assert_eq!(j.read(&d.parent, INK)?.unwrap(), prior);
+        assert_eq!(j.read(&d.source, INK)?.unwrap(), corrected);
+        j.stage_delivery(&d)?;
+        j.finish_delivery(&d, || Ok(()))?;
+        drop(j);
+        let mut j = open(dir.path())?;
+        j.capture(WRITER, [Ok((INK.into(), corrected.clone()))], || Ok(()))?;
+        assert!(!j.needs_install(WRITER));
+        assert_eq!(j.log.versions(), versions);
+        let next = add_pen(corrected, 1, 1202);
+        j.capture(WRITER, [Ok((INK.into(), next.clone()))], || Ok(()))?;
+        assert_eq!(j.ids().len(), 3);
+        assert_eq!(j.log.archived_ink("", INK).unwrap(), capture(&next));
+    }
+    Ok(())
 }
 
 #[test]
@@ -541,6 +715,179 @@ fn retry_only_a_held_group_in_the_same_page_lifetime() -> io::Result<()> {
         drop(j);
         let mut j = open(dir.path())?;
         assert!(j.delivery(WRITER, true)?.as_ref() == Some(&d));
+        j.finish_delivery(&d, || Ok(()))?;
+        assert_eq!(j.inventory().tag, tag);
+        assert!(!j.needs_install(WRITER));
+    }
+    Ok(())
+}
+
+fn chronological_install(
+    j: &mut Journal,
+    provenance: Provenance,
+    blank: bool,
+) -> io::Result<Vec<u8>> {
+    let raw = include_bytes!("../../../../../fixtures/format-origin-chronological.rm");
+    let mut first = Batch::default();
+    first
+        .put(
+            "content".into(),
+            None,
+            Some(
+                br#"{"fileType":"notebook","pages":["11111111-1111-1111-1111-111111111111"]}"#
+                    .to_vec(),
+            ),
+        )
+        .unwrap();
+    j.publish("edit", first)?;
+    if blank {
+        j.confirm(&j.inventory())?;
+        j.attach(WRITER, provenance, Some(&j.inventory().tag))?;
+    }
+    let mut text = Batch::default();
+    text.put(INK.into(), None, Some(raw.to_vec())).unwrap();
+    j.publish("edit", text)?;
+    let mut pen = Batch::default();
+    pen.put(
+        INK.into(),
+        Some(raw.to_vec()),
+        Some(add_pen(raw.to_vec(), 1, 1201)),
+    )
+    .unwrap();
+    j.publish("edit", pen)?;
+    j.confirm(&j.inventory())?;
+    if !blank {
+        j.attach(WRITER, provenance, Some(&j.inventory().tag))?;
+    }
+    let prior = j.log.archived_ink("", INK).unwrap().page().to_vec();
+    assert_ne!(j.read("", INK)?.unwrap(), prior);
+    Ok(prior)
+}
+
+#[test]
+fn prior_format_first_annotation_after_interrupted_rename() -> io::Result<()> {
+    for (provenance, missing) in [
+        (Provenance::Editor, false),
+        (Provenance::Stock, false),
+        (Provenance::Editor, true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut j = open(dir.path())?;
+        let prior = chronological_install(&mut j, provenance, true)?;
+        if missing {
+            // A local override is not proof that the signed parent was blank.
+            j.state
+                .copies
+                .get_mut(WRITER)
+                .unwrap()
+                .view
+                .files
+                .insert(INK.into(), Value::Missing);
+        }
+        let tag = j.inventory().tag;
+        let d = j.delivery(WRITER, false)?.unwrap();
+        assert_eq!(d.keys, [INK]);
+        assert_eq!(j.read(&d.parent, INK)?, None);
+        j.stage_delivery(&d)?;
+        drop(j);
+        let mut j = open(dir.path())?;
+        let d = j.delivery(WRITER, true)?.unwrap();
+        let corrected = j.read(&d.source, INK)?.unwrap();
+        assert!(j.continued_ink(&d, INK, &prior).is_err());
+        assert!(j
+            .original_ink(&d, INK, &add_pen(prior.clone(), 1, 1202))
+            .is_err());
+        assert!(j.original_ink(&d, INK, &prior[1..]).is_err());
+        if missing {
+            assert!(j.original_ink(&d, INK, &prior).is_err());
+            continue;
+        }
+        let proof = j.original_ink(&d, INK, &prior)?;
+        assert_eq!(proof.index_hashes(), [hex::encode(Sha256::digest(&prior))]);
+        j.finish_install(&d, Some(proof), || Ok(()))?;
+        drop(j);
+        let mut j = open(dir.path())?;
+        j.capture(WRITER, [Ok((INK.into(), prior.clone()))], || Ok(()))?;
+        let d = j.delivery(WRITER, false)?.unwrap();
+        assert_eq!(d.keys, [INK]);
+        assert_eq!(j.read(&d.parent, INK)?.unwrap(), prior);
+        assert_eq!(j.read(&d.source, INK)?.unwrap(), corrected);
+        j.stage_delivery(&d)?;
+        j.finish_delivery(&d, || Ok(()))?;
+        assert_eq!(j.inventory().tag, tag);
+        assert!(!j.needs_install(WRITER));
+    }
+    Ok(())
+}
+
+#[test]
+fn prior_format_held_page_keeps_its_older_physical_parent_on_capture() -> io::Result<()> {
+    const OVERLAY: &str = "11111111-1111-1111-1111-111111111111/overlay";
+    let overlay = br#"{"shapes":[],"tombstones":{"stale":{"actor":"a","ts":1}}}"#;
+    for (provenance, replaced) in [
+        (Provenance::Editor, false),
+        (Provenance::Stock, false),
+        (Provenance::Editor, true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut j = open(dir.path())?;
+        let prior = chronological_install(&mut j, provenance, false)?;
+        let old = j.read("", INK)?.unwrap();
+        if replaced {
+            let mut remove = Batch::default();
+            remove.put(INK.into(), Some(old.clone()), None).unwrap();
+            j.publish("edit", remove)?;
+        }
+        let mut batch = Batch::default();
+        batch
+            .put(INK.into(), j.read("", INK)?, Some(add_pen(old, 1, 1202)))
+            .unwrap();
+        batch
+            .put(OVERLAY.into(), None, Some(overlay.to_vec()))
+            .unwrap();
+        j.publish("edit", batch)?;
+        j.confirm(&j.inventory())?;
+        let tag = j.inventory().tag;
+        let target = j.read("", INK)?.unwrap();
+        j.pending_keys.set(BTreeSet::from([INK.into()])).unwrap();
+        let d = j.delivery(WRITER, false)?.unwrap();
+        assert_eq!(d.held, BTreeSet::from([INK.into(), OVERLAY.into()]));
+        j.stage_delivery(&d)?;
+        j.finish_delivery(&d, || Ok(()))?;
+        drop(j);
+        let mut j = open(dir.path())?;
+        assert_eq!(j.needs_install(WRITER), !replaced);
+        j.capture(WRITER, [Ok((INK.into(), prior.clone()))], || Ok(()))?;
+        drop(j);
+        let mut j = open(dir.path())?;
+        assert_eq!(j.inventory().tag, tag);
+        if replaced {
+            assert!(j.delivery(WRITER, false)?.is_none());
+            assert!(j.verify_entry(&j.head(WRITER).unwrap(), INK, &prior)?);
+            continue;
+        }
+        let verified = j.state.copies[WRITER].view.clone();
+        // A different physical observation cannot inherit this permission.
+        j.state
+            .copies
+            .get_mut(WRITER)
+            .unwrap()
+            .view
+            .files
+            .insert(INK.into(), Value::Exact(vec![]));
+        assert!(j.delivery(WRITER, false)?.is_none());
+        j.state.copies.get_mut(WRITER).unwrap().view = verified;
+        let d = j.delivery(WRITER, false)?.unwrap();
+        assert_eq!(d.keys, [INK, OVERLAY]);
+        assert_eq!(j.read(&d.parent, INK)?.unwrap(), prior);
+        assert_eq!(j.read(&d.parent, OVERLAY)?, None);
+        assert_eq!(j.read(&d.source, INK)?.unwrap(), target);
+        assert_eq!(j.read(&d.source, OVERLAY)?.unwrap(), overlay);
+        j.stage_delivery(&d)?;
+        drop(j);
+        let mut j = open(dir.path())?;
+        assert!(j.delivery(WRITER, true)?.as_ref() == Some(&d));
+        assert_eq!(j.read(&d.parent, INK)?.unwrap(), prior);
         j.finish_delivery(&d, || Ok(()))?;
         assert_eq!(j.inventory().tag, tag);
         assert!(!j.needs_install(WRITER));
