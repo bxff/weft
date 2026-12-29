@@ -145,6 +145,26 @@ After a real erase, a checkpoint drops the coordinates but remembers whether the
 
 The signed checkpoint covers those extra bytes. The state hash used by prior saves still covers the projected page and its original move evidence. That hash alone can't tell whether two hidden coordinate sets match. [Replay the returned pages](history-batches.md#two-moves-of-the-same-stroke) to check the difference.
 
+## When both readers agree and the tablet disagrees
+
+An edit that changes only ink can leave the same wrong text in every browser. We check the saved records and the displayed letters separately. Run both commands from the repository root after building the revision bindings.
+
+```sh
+bun test device/revisions/scene.test.ts -t 'neighbouring text runs|either side of an archived'
+bun scripts/compare-format-exports.ts
+```
+
+The first command checks ink, original text, author identity, neighbours and erasures through both save orders, checkpoint restart, the Mac merge and the tablet handoff. It also compares the original 272 formatting examples with the tablet exports before and after drawing.
+
+The second command compares **all 312** original pages with archived Paper Pro output. It prints each discrepancy and exits unsuccessfully if any remain. The fixtures contain synthetic page bytes and the exported characters. The low two bits after a character represent bold and italic.
+
+At the time of the investigation, 18 of the [40 additional pages](../fixtures/format-neighbours.json.gz) disagreed before anyone added ink. The references came from two exports of pages 121–160. Both exports showed the same letters and styles.
+
+* On 14 pages a literal refers to a later clock. For example, the tablet exported C while Weft displayed BC. Dropping every such character can hide text. The original Weft writer could merge A with ABC and produce a B that points to C. Dropping B would leave AC.
+* On four pages, a formatting boundary falls inside two adjacent runs. Page 131 shows bold BC on the tablet and only bold B in the browser. Joining the letters at open fixed the first view in an experiment. After a pen save the style changed again. A correction must survive the saved order and the guest projection too.
+
+The normal replay test requires all 40 pages to keep their original records, displayed text and both pen strokes. It cannot establish visual parity. Keep the comparison against the exports when changing how the reader interprets these files.
+
 ## Run the checks
 
 Start with the [SDK setup](../device/revisions/README.md#try-it-locally). Use disposable databases and browser profiles. For the browser tests, build the site with `bun run --cwd apps/web build` and install Chromium with `bunx playwright install chromium`. Put `dbus-daemon` and `dbus-monitor` on the path. Run from the repository root.
