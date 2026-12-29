@@ -511,6 +511,57 @@ function penDocument(doc: RmDocument) {
     return Buffer.from(doc.serialize())
 }
 
+timed('a fresh pen stroke reaches the receiver with a directory read still outstanding', async ({ page, link }) => {
+    await liveNotebook(page, link, async ({ file, canvas, refreshes }) => {
+        const directory = directoryId(page)
+        const synced = page.getByText('Synced with Weft.', { exact: true })
+        const stroke = async (offset: number) => {
+            const x = canvas.x + canvas.width / 2, y = canvas.y + offset
+            await page.mouse.move(x, y)
+            await page.mouse.down()
+            await page.mouse.move(x + 90, y + 30, { steps: 5 })
+            await page.mouse.up()
+        }
+        // Establish an online, verified parent with a normal acknowledgement.
+        const initial = refreshes().length
+        await page.keyboard.press('d')
+        await stroke(160)
+        await expect.poll(() => pens(readFileSync(file)).length).toBe(1)
+        await expect.poll(() => refreshes().length).toBeGreaterThan(initial)
+        await expect(synced).toBeVisible()
+        const count = refreshes().length
+        const uploads: Record<string, string>[] = []
+        page.on('request', request => {
+            if (notebookAppend(request, directory)) uploads.push(request.headers())
+        })
+        let release!: () => void, blocked = false
+        const paused = new Promise<void>(resolve => { release = resolve })
+        const inventory = '**/api/encrypted/v3/' + directory + '/inventory'
+        await page.route(inventory, async route => {
+            blocked = true
+            await paused
+            await route.continue()
+        })
+        try {
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+            await expect.poll(() => blocked).toBe(true)
+            await stroke(240)
+            await expect.poll(() => pens(readFileSync(file)).length).toBe(2)
+            await expect.poll(() => refreshes().length).toBeGreaterThan(count)
+            expect(uploads).toHaveLength(1)
+            expect(uploads[0]!['if-match']).toMatch(/^[0-9a-f]{64}$/)
+            expect(uploads[0]!['x-weft-directory']).toMatch(new RegExp('^' + directory + '/[0-9a-f]{64}$'))
+            await expect(synced).toBeHidden()
+        } finally {
+            release()
+            await page.unrouteAll({ behavior: 'wait' })
+        }
+        await expect(synced).toBeVisible()
+        expect(uploads).toHaveLength(1)
+        expect(pens(await exported(page))).toEqual(pens(readFileSync(file)))
+    })
+})
+
 timed('live latency from pen up to native reload and from tablet save to browser paint', async ({ page, link }) => {
     timed.setTimeout(100_000)
     await liveNotebook(page, link, async ({ root, file, health, canvas, index, refreshes, exited }) => {

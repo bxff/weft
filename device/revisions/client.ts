@@ -1083,9 +1083,9 @@ export class Library {
         return this.#refreshListing(signal, undefined, editor && this.foregroundRead(editor, signal))
     }
 
-    // Pin the original registration when scheduling the read. Both a
-    // directory race and a slow sibling can outlive a policy change.
-    foregroundRead(editor: ActiveEditor & { onRead(changed: boolean): Promise<void> }, signal?: AbortSignal) {
+    // Pin the original registration. Directory races and slow sibling
+    // exchanges can both outlive a policy change.
+    #foreground(editor: ActiveEditor, signal?: AbortSignal) {
         const session = this.#current
         const { book, document } = editor
         const original = session.entries.find(item => item.document === document)
@@ -1102,6 +1102,27 @@ export class Library {
                 book.main.relay === session.key.relay && book.main.matches(registration.key) &&
                 book.generation === session.root.generation) return entry
         }
+        return { eligible, session }
+    }
+
+    // Submit only an edit from this open Main editor. A changed policy or
+    // unknown outcome leaves exactly the same durable save for normal sync.
+    async publishEditor(editor: ActiveEditor, revision: string, signal: AbortSignal) {
+        const { eligible, session } = this.#foreground(editor, signal)
+        const { book, document } = editor
+        const tip = session.tip
+        await book.main.publishFresh(revision, () => {
+            const entry = eligible()
+            if (entry?.book && session.tip === tip && session.root.directoryHead(tip) === tip &&
+                session.root.main.tag === tip && book.coversProof(session.proof) &&
+                book.covers(entry.book.revision, entry.indexed ?? entry.book.revision))
+                return this.#guard(document)
+        }, signal)
+    }
+
+    foregroundRead(editor: ActiveEditor & { onRead(changed: boolean): Promise<void> }, signal?: AbortSignal) {
+        const { eligible, session } = this.#foreground(editor, signal)
+        const { book } = editor
         return async () => {
             if (!eligible()) return
             // Inventory, saves and objects each check current relay access and

@@ -279,6 +279,9 @@ export class Stream {
     // only its position so a retry can fetch it again, without pinning a PDF.
     private readonly unsaved = new Map<string, Pick<Save,'writer'|'seq'>>()
     private verifiedEpoch: Uint8Array | null | undefined
+    private verifiedView?: Inventory
+    private fresh?: { commitment: string; parent: Inventory; encoded: string }
+    private publishing = false
     private listingBase?: { tag: string; epoch: Uint8Array }
     private loading?: Promise<void>
     private generation_: number | undefined
@@ -352,7 +355,7 @@ export class Stream {
         this.vault.free()
     }
 
-    async request(path: string, init: RequestInit = {}) {
+    async request(path: string, init: RequestInit = {}, onceIf?: () => Promise<boolean>) {
         const target = new URL(path, this.relay)
         if (target.origin !== this.relay || !target.pathname.startsWith('/api/')) throw Error('Invalid relay path')
         if (this.connection.guest && !target.pathname.startsWith(this.path) && target.pathname !== '/api/shares/access')
@@ -367,10 +370,13 @@ export class Stream {
         const send = () => network(() => fetch(target, {
             ...init, headers, signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store',
         }), signal)
+        // A fresh foreground append can become ineligible while signing in.
+        // Retry it only through ordinary sync with a fresh policy check.
+        if (onceIf && !await onceIf()) throw stale()
         signal.throwIfAborted()
         let response = await send()
         const wait = Number(response.headers.get('retry-after'))
-        if (!budget && response.status === 429 && wait > 0 && wait <= 3) {
+        if (!budget && !onceIf && response.status === 429 && wait > 0 && wait <= 3) {
             await response.body?.cancel()
             await pause(signal, wait * 1000)
             signal.throwIfAborted()
@@ -976,6 +982,45 @@ export class Stream {
         })
     }
 
+    // A single sealed local edit can be submitted against both previously
+    // verified inventories. The relay checks them in the append transaction.
+    // Even a successful HTTP response leaves the outbox intact for sync(),
+    // which alone checks the resulting signed history and marks it delivered.
+    async publishFresh(commitment: string, directory: () => string | undefined, signal: AbortSignal) {
+        const candidate = this.fresh
+        if (!candidate || candidate.commitment !== commitment || this.publishing) return
+        this.publishing = true
+        try {
+            await this.guard(async () => {
+                if (this.last !== candidate.parent || signal.aborted || !directory()) return
+                await this.local()
+                // A local editor replay can advance this.epoch during an
+                // authentication prompt. Pin the outbox we actually read.
+                const before = this.epoch
+                const pending = await this.cache.pending()
+                const save = pending[0]
+                const selection = directory()
+                if (!selection || signal.aborted || pending.length !== 1 || !save || save.commitment !== commitment ||
+                    string(save) !== candidate.encoded || save.generation !== candidate.parent.generation || this.mismatch ||
+                    this.needsRefill || this.unsaved.size || this.log.held() || this.log.needs_originals() ||
+                    !this.log.receipt(save.writer, BigInt(save.seq), save.commitment, save.signature)) return
+                const request = post({ saves: [save] }, signal)
+                const headers = new Headers(request.headers)
+                headers.set('if-match', candidate.parent.tag)
+                headers.set('x-weft-directory', selection)
+                const current = async () => {
+                    const [epoch, held] = await this.store.getPair(this.epochKey, this.cache.holdKey)
+                    return !held && !!before && sameBytes(before, epoch) && this.fresh === candidate &&
+                        this.last === candidate.parent && directory() === selection
+                }
+                await json(await this.request(this.path + 'append', { ...request, headers }, current))
+            })
+        } finally {
+            if (this.fresh === candidate) delete this.fresh
+            this.publishing = false
+        }
+    }
+
     async send(rows: Save[], signal?: AbortSignal) {
         for (let at = 0; at < rows.length;) {
             let size = 0
@@ -1034,6 +1079,14 @@ export class Stream {
     }
 
     private async confirmLocal(view: Inventory, signal?: AbortSignal) {
+        // fetchPages advances last before the retained receipts are checked.
+        // Only the exact inventory that passed that check can be a parent.
+        const confirmed = await this.checkReceipts(view, signal)
+        this.verifiedView = confirmed
+        return confirmed
+    }
+
+    private async checkReceipts(view: Inventory, signal?: AbortSignal) {
         // An evicted body leaves behind a signed receipt. Even if two empty
         // histories agree, a fresh tab must check those retained receipts.
         if (this.log.needs_originals()) await this.expand(signal)
@@ -1091,8 +1144,20 @@ export class Stream {
     }
 
     async append(build: (a: Allocation) => Tx, kind = 'edit', basis = this.version(), active?: () => boolean) {
+        // Inline inventory is only advertised by relays that already enforce
+        // the two conditional write headers. Never accelerate a replay.
+        const c = this.connection
+        const parent = this.inlineReads && c.editor && !c.guest && !c.shared && !c.lineage && !c.budget &&
+            this.verifiedEpoch !== undefined && this.last && this.last === this.verifiedView &&
+            this.last.tag === this.log.tag() ? this.last : undefined
+        delete this.fresh
         const sealed = await this.allocate(build, kind, basis, 'outbox', active)
         await this.accept(sealed.save, sealed.objects)
+        // A directory race can invalidate a conditional request in flight.
+        // Keep large pastes on the normal path so a stale hint does not
+        // cost a second upload of the entire drawing.
+        if (parent && !sealed.save.objects.length && sealed.save.header.length + sealed.save.body.length <= (64 << 10))
+            this.fresh = { commitment: sealed.save.commitment, parent, encoded: string(sealed.save) }
         return sealed.save.commitment
     }
 

@@ -30,6 +30,8 @@ async function writers(db: Awaited<ReturnType<typeof testDatabase>>) {
     const requests: string[] = []
     const conflicts: string[] = []
     let before: ((path: string) => Promise<void>) | undefined
+    let after: ((path: string, response: Response) => Promise<void>) | undefined
+    let legacy = false
     const original = fetch
     const send = async (input: RequestInfo | URL, options?: RequestInit) => {
         if (new Headers(options?.headers).get('authorization') !== 'Bearer ' + browser.key) return original(input, options)
@@ -37,13 +39,21 @@ async function writers(db: Awaited<ReturnType<typeof testDatabase>>) {
         requests.push(path)
         await before?.(path)
         const response = await original(input, options)
+        await after?.(path, response)
         if (response.status === 409) conflicts.push((await response.clone().json()).error)
+        if (legacy && path.endsWith('/inventory')) {
+            const headers = new Headers(response.headers)
+            headers.delete('x-weft-inline')
+            return new Response(response.body, { headers, status: response.status })
+        }
         return response
     }
     const spy = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(send, { preconnect: original.preconnect }))
     return {
         get library() { return library }, first, second, active, peer, requests, conflicts, disk,
         intercept(callback?: typeof before) { before = callback },
+        reply(callback?: typeof after) { after = callback },
+        legacy() { legacy = true },
         revoke: () => relay.store.revoke('u', 'apikey', browser.id),
         async authorize() { browser = await relay.store.mintApiKey('u', 'reconnected browser') },
         async restart() {
@@ -60,6 +70,202 @@ async function writers(db: Awaited<ReturnType<typeof testDatabase>>) {
         },
     }
 }
+
+test('a large inline edit waits for normal sync and uploads once', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const text = Array.from({ length: 32_768 }, (_, n) => String.fromCharCode(0x4e00 + (n * 7919) % 20_993)).join('')
+    const id = await book.saveText(tip, page, text)
+    const [save] = await book.main.cache.pending()
+    expect(save!.objects).toHaveLength(0)
+    expect(save!.body.length).toBeGreaterThan(64 << 10)
+    f.requests.length = 0
+    await f.library.publishEditor(f.active, id, AbortSignal.timeout(5000))
+    expect(f.requests).toEqual([])
+    expect(await book.pending()).toEqual([id])
+    await book.sync()
+    expect(f.requests.filter(path => path.endsWith('/append'))).toHaveLength(1)
+    const recovered = await f.peer.open(f.first)
+    try { expect(await recovered.book.text(recovered.tip, page)).toBe(text) }
+    finally { recovered.book.close() }
+})
+
+test('a replaced outbox body cannot be sent speculatively under the original receipt', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const id = await book.saveText(tip, page, 'Small')
+    const [save] = await book.main.cache.pending()
+    const damaged = spyOn(book.main.cache, 'pending').mockResolvedValueOnce([{ ...save!, body: 'A'.repeat(80_000) }])
+    f.requests.length = 0
+    try { await f.library.publishEditor(f.active, id, AbortSignal.timeout(5000)) }
+    finally { damaged.mockRestore() }
+    expect(f.requests).toEqual([])
+    expect(await book.pending()).toEqual([id])
+})
+
+test('a lost conditional reply leaves one signed edit for verified recovery after restart', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const id = await book.saveText(tip, page, 'Lost reply')
+    const send = () => f.library.publishEditor(f.active, id, AbortSignal.timeout(5000))
+    f.reply(async (path, response) => {
+        if (!path.endsWith(library + '/append')) return
+        expect(response.status).toBe(200)
+        await response.body?.cancel()
+        throw Error('Lost response')
+    })
+    f.requests.length = 0
+    await expect(send()).rejects.toThrow()
+    await send()
+    expect(f.requests).toEqual(['/api/encrypted/v3/' + library + '/append'])
+    expect(await book.pending()).toEqual([id])
+    f.reply()
+    await f.restart()
+    expect(await f.library.resumeEdits(AbortSignal.timeout(5000))).toBe(0)
+    const recovered = await f.peer.open(f.first)
+    try {
+        expect(await recovered.book.text(recovered.tip, page)).toBe('Lost reply')
+        expect(recovered.book.trace().filter(row => row.revision === id && row.confirmed)).toHaveLength(1)
+    } finally { recovered.book.close() }
+    expect(f.requests.filter(path => path.endsWith('/append'))).toHaveLength(1)
+})
+
+for (const [race, status] of [['pause', 409], ['peer', 412], ['hold', 423], ['revoked', 401]] as const) {
+    test('a foreground upload still obeys a concurrent ' + race, async () => {
+        await using db = await testDatabase()
+        await using f = await writers(db)
+        const { book, tip, library } = f.active
+        const page = (await book.pages(tip))[0]!
+        await book.editorPage(page)
+        const id = await book.saveText(tip, page, 'Local')
+        f.intercept(async path => {
+            if (!path.endsWith(library + '/append')) return
+            f.intercept()
+            if (race === 'pause') await f.peer.setSync(f.first, false)
+            if (race === 'peer') {
+                const other = await f.peer.open(f.first)
+                try { await other.book.updatePageName(other.tip, page, 'Concurrent') }
+                finally { other.book.close() }
+            }
+            if (race === 'hold')
+                await db.sql`UPDATE sync_window SET state='tablet' WHERE user_id='u' AND library=${library}`
+            if (race === 'revoked') await f.revoke()
+        })
+        await expect(f.library.publishEditor(f.active, id, AbortSignal.timeout(5000))).rejects.toMatchObject({ status })
+        expect(await book.pending()).toEqual([id])
+        if (race === 'hold')
+            await db.sql`UPDATE sync_window SET state='online' WHERE user_id='u' AND library=${library}`
+        if (race === 'revoked') await f.authorize()
+        if (race === 'pause') await f.peer.setSync(f.first, true)
+        const other = await f.peer.open(f.first)
+        try {
+            await other.book.editorPage(page)
+            expect(other.book.trace().some(row => row.revision === id)).toBe(false)
+            await f.library.refresh()
+            await book.exchangeEditor()
+            expect(await book.pending()).toEqual([])
+            await other.book.exchangeEditor()
+            const target = other.book.editorUpdate()!
+            expect(await other.book.text(target, page)).toBe('Local')
+            if (race === 'peer') expect(await other.book.pageNames(target)).toEqual({ [page]: 'Concurrent' })
+        } finally { other.book.close() }
+    })
+}
+
+for (const sibling of [false, true]) test('a second edit during authentication defers the whole outbox to sync ' +
+    (sibling ? 'from another tab' : 'in the same tab'), async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const peer = sibling ? await f.library.open(f.first) : undefined
+    await peer?.book.editorPage(page)
+    const one = await book.saveText(tip, page, 'One')
+    const { connection } = book.main, token = connection.token
+    let two = ''
+    f.requests.length = 0
+    const delayed = spyOn(connection, 'token').mockImplementationOnce(async signal => {
+        if (peer) {
+            two = await peer.book.saveText(peer.tip, page, 'Two')
+            await book.replayEditor()
+        } else two = await book.saveText(one, page, 'Two')
+        return token(signal)
+    })
+    try {
+        await expect(f.library.publishEditor(f.active, one, AbortSignal.timeout(5000))).rejects.toMatchObject({ status: 412 })
+    } finally {
+        delayed.mockRestore()
+        peer?.book.close()
+    }
+    expect(f.requests).toEqual([])
+    expect(await book.pending()).toEqual([one, two])
+    await book.exchangeEditor()
+    expect(await book.pending()).toEqual([])
+})
+
+test('fetching an inventory without checking retained receipts cannot authorize a fresh upload', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const other = await f.peer.open(f.first)
+    try { await other.book.updatePageName(other.tip, page, 'New name') }
+    finally { other.book.close() }
+    const failed = spyOn(book.main.cache, 'receipts').mockRejectedValueOnce(Error('Interrupted receipt check'))
+    try { await expect(book.pull()).rejects.toThrow('Interrupted receipt check') }
+    finally { failed.mockRestore() }
+    f.requests.length = 0
+    const one = await book.saveText(tip, page, 'Before verification')
+    await f.library.publishEditor(f.active, one, AbortSignal.timeout(5000))
+    expect(f.requests).toEqual([])
+    expect(await book.pending()).toEqual([one])
+    await book.sync()
+    const two = await book.saveText(book.editorTip(), page, 'After verification')
+    f.requests.length = 0
+    await f.library.publishEditor(f.active, two, AbortSignal.timeout(5000))
+    expect(f.requests).toEqual(['/api/encrypted/v3/' + f.active.library + '/append'])
+    expect(await book.pending()).toEqual([two])
+    await book.sync()
+    expect(await book.pending()).toEqual([])
+})
+
+test('old relays and queued or unregistered edits use only the normal exchange', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const signal = AbortSignal.timeout(5000)
+    const one = await book.saveText(tip, page, 'One')
+    f.requests.length = 0
+    await f.library.publishEditor({ document: f.second, book }, one, signal)
+    const two = await book.saveText(one, page, 'Two')
+    await f.library.publishEditor(f.active, one, signal)
+    await f.library.publishEditor(f.active, two, signal)
+    expect(f.requests).toEqual([])
+    expect(await book.pending()).toEqual([one, two])
+    f.legacy()
+    await book.exchangeEditor()
+    expect(await book.pending()).toEqual([])
+    const three = await book.saveText(two, page, 'Three')
+    f.requests.length = 0
+    await f.library.publishEditor(f.active, three, signal)
+    expect(f.requests).toEqual([])
+    expect(await book.pending()).toEqual([three])
+    await book.exchangeEditor()
+    expect(await book.pending()).toEqual([])
+})
 
 test('a moving directory admits one verified foreground read per poll, never an unapproved upload', async () => {
     await using db = await testDatabase()
