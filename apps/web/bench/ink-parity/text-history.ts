@@ -366,7 +366,11 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
         (line.checkbox && line.checkbox.checked !== m.checkbox?.checked) ||
         (line.marker && m.marker?.glyph !== "#" && line.marker.text !== m.marker?.glyph))
         return { mode: "list marker", row, marker: line.marker, checkbox: line.checkbox };
-      if (line.runs.map(r => r.text).join("") !== str.slice(from, to).replace(/\u00ad$/, "-"))
+      // The tablet exposes the dash before spaces dropped at the right
+      // edge, while retaining the original UTF-16 positions for anchors.
+      const trimsSpaces = to < str.length || line.source.penEnd > width - DEVICE_TEXT_RIGHT_MARGIN_INK;
+      const dash = trimsSpaces ? /\u00ad(?= *$)/ : /\u00ad$/;
+      if (line.runs.map(r => r.text).join("") !== str.slice(from, to).replace(dash, "-"))
         return { mode: "glyphs", row };
       if (source.spans.length === 1 && /^[A-Za-z0-9 ]*[A-Za-z0-9\u00ad]$/.test(str.slice(from, to))) {
         // The fallback SVG pen can omit kerning against the next row's first
@@ -402,6 +406,10 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
     if (paint) {
       if (paint.textOrigin.x !== text.posX || paint.textOrigin.y !== text.posY)
         return { mode: "paint origin", expected: origin, actual: paint.textOrigin };
+      // A measured missing-glyph rendering is still absent font coverage.
+      if (lines.some(l => l.shaped?.scriptBoxes?.length || l.shaped?.glyphs.some(g => g.stockNotdef !== undefined)) ||
+          paint.boxes.some(b => b.scriptBox !== undefined) || paint.glyphs.some(g => g.stockNotdef !== undefined))
+        return { mode: "stock glyph absence" };
       if (lines.some(l => l.shaped && !l.shaped.glyphs.length &&
           l.runs.some(r => /(?!\p{Default_Ignorable_Code_Point})[\p{L}\p{N}]/u.test(r.text))))
         return { mode: "empty shaped row" };
@@ -472,8 +480,9 @@ function frame(doc: RmDocument, saved: RmDocument, scale: number, check: Check, 
     if (p.x + dx !== q.x || p.y + dy !== q.y)
       return { mode: "attachment", expected: [p.x + dx, p.y + dy], actual: [q.x, q.y] };
   }
-  const pencil = s.tool === 13 || s.tool === 14;
-  if (!same(s.grainOrigin, pencil && (dx || dy) ? { dx, dy } : undefined)) return { mode: "grain" };
+  // A placed legacy stroke selects its texture in the original page coordinates.
+  const localPattern = [0, 1, 2, 3, 7, 13, 14].includes(s.tool);
+  if (!same(s.grainOrigin, localPattern && (dx || dy) ? { dx, dy } : undefined)) return { mode: "grain" };
   const p = s.points[0]!;
   const camera = { scale, rasterScale: scale, width: 61, height: 53,
     x: 21 - Math.round(p.x * scale), y: 18 - Math.round(p.y * scale) };

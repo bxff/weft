@@ -159,7 +159,11 @@ bun run bench:ink:explore --seed 4 --runs 1000 --out /tmp/ink.json --coverage /t
 bun run bench:ink:explore --gpu --seed 35 --runs 1000 --out /tmp/ink.json
 ```
 
-The explorer varies pen samples, colour, order and zoom. It draws from all 154 pen and colour pairs supported by the renderer. The text explorer uses the same eleven pen IDs, including the older Fineliner and Highlighter. It tries single samples, repeated coordinates and points on either side of a tile edge. A drawing becomes a parent when it enters a new function, takes a new branch or reaches a new visit count range (1, 2–3, 4–7, …).
+The explorer varies pen samples, colour, order and zoom. It tries single samples, repeated coordinates and points on either side of a tile edge. A drawing becomes a parent when it enters a new function, takes a new branch or reaches a new visit count range (1, 2–3, 4–7, …).
+
+Both explorers draw from 16 saved pen IDs. The ink test checks that it actually generates each of the 272 pen and colour pairs. The list is independent of the renderer. Otherwise removing support for a pen would also remove it from the test.
+
+Three older pens can switch from solid ink to a texture halfway through a stroke. The public tests keep the original Paintbrush at speed 80 or below, Ballpoint at pressure 204 or above and Marker at speed 40 or below with pressure at least 230. The textured segments and both first-generation pencils require the device’s patterns. They are tested separately with local resources. The recorded tablet sheets retain their original pen choices.
 
 `--coverage` records file, line and column for each instrumented function and decision. The `functions` list shows which bodies ran after setup. `locations` lists the outcomes taken and missed for conditions, loop tests, short circuits and switch cases, including fallthrough. For example, a missed `nullish` outcome means every sample supplied the value to the left of `??`. Try omitting that value in the generator.
 
@@ -254,7 +258,7 @@ Start with `AB`, a newline and `Z`. Anchor a stroke to B. Insert `Testing ` at t
 WEFT_INK_ALL_ORDERS=1 bun test apps/web/bench/ink-parity/text-history.test.ts -t 'independent edits'
 ```
 
-This runs all 720 orders for each of nine pens. Within each set we compare the final samples, grain origin, viewport and ink pixels. We check both edit histories at every step and rasterise only the final frame. The ordinary unit test fixes the insertion and deletion first and tries all 24 orders of the other four edits.
+This runs all 720 orders for each of the 16 pens. Within each set we compare the final samples, grain origin, viewport and ink pixels. We check both edit histories at every step and rasterise only the final frame. The ordinary unit test fixes the insertion and deletion first and tries all 24 orders of the other four edits.
 
 #### Limits of the comparison
 

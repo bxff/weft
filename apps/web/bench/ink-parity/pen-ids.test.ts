@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { END_MARKER, Pen, PenColor, RmDocument } from "@weft/rm-format";
+import { DataStream, END_MARKER, Pen, PenColor, RmDocument, TagType } from "@weft/rm-format";
 import { rasterizePaperProInk, supportsPaperProInk, type NativeStroke } from "@weft/rm-ink/paper-pro";
 import { compiledInk } from "@weft/rm-ink/paper-pro/compiled";
 import pages from "./paper-pro/pen-ids/manifest.json";
@@ -48,10 +48,10 @@ function band({ line }: NativeStroke) {
 }
 
 test("every supported pen has a tablet row or a separate native tile check", () => {
-  // ID 5 is the older square-cap highlighter. The six live sheets predate
-  // its discovery, so the independent tile checks below cover it separately.
-  const pens = supported.filter((id) => id !== Pen.HIGHLIGHTER_1);
-  expect(supported).toContain(Pen.HIGHLIGHTER_1);
+  // These IDs have native tile controls below, separate from the six live sheets.
+  const tiles = [Pen.HIGHLIGHTER_1, Pen.SOLID_PEN, Pen.RESERVED_PEN];
+  const pens = supported.filter((id) => !tiles.includes(id));
+  for (const id of tiles) expect(supported).toContain(id);
   expect(pens).toHaveLength(10);
   expect(pages.length).toBe(6);
   const distinguish = process.env.WEFT_INK_SWAP_PENS === "1";
@@ -159,3 +159,62 @@ for (const { name, color, scale, points, square, flat } of caps) {
     }
   });
 }
+
+// One digest per saved ID. In palette order, hash the 17 binary SHA-256
+// digests of opaque RGBA tiles from the 3.29.1.0 drawing routines. Slot 9
+// uses a partial alpha. Every trial starts again on white paper.
+const paletteTiles = [
+  [4, "208611c9b96a67d4797ef4068684781a4e96269f113650472707badc274eac7a"],
+  [5, "cd8c43eb999f2bdadd4886a92d6d53f060f17a3d36fcdea3d0ee032a4af2312d"],
+  [12, "d8d061a816cb8485e6ef088dcf281df1dcc26126ac295fd39485926533ad5e2e"],
+  [13, "84da0a022d245c73af9173d16169a8db0a699c10bf93ed983e9cda85ee4641af"],
+  [14, "84da0a022d245c73af9173d16169a8db0a699c10bf93ed983e9cda85ee4641af"],
+  [15, "b0cf455ff7ac0b0df7017670cd9b3a57dd0a00f6b5f03d8d526a5b9bc4197b02"],
+  [16, "4ce79937b0f02189acacc235201644abd5c27a20dc6ff11d81ddb80e5560b7db"],
+  [17, "208611c9b96a67d4797ef4068684781a4e96269f113650472707badc274eac7a"],
+  [18, "ac4f7676ff83646c23283e374d1002184d92e581fdaad1f4bdb09a89de2697c4"],
+  [19, "208611c9b96a67d4797ef4068684781a4e96269f113650472707badc274eac7a"],
+  [20, "208611c9b96a67d4797ef4068684781a4e96269f113650472707badc274eac7a"],
+  [21, "208611c9b96a67d4797ef4068684781a4e96269f113650472707badc274eac7a"],
+  [23, "f94c4baa055f226bf5862fc24189ea521be5af7013dce51533be023bcfd913de"],
+] as const;
+
+test("saved palette slots survive a file round trip and select the native brush", () => {
+  expect(supported).toEqual(paletteTiles.map(([tool]) => tool));
+  const view = { width: 97, height: 81, x: 0, y: 0, scale: 1, shaderGrid: { x: 0, y: 0, width: 97, height: 81 } };
+  const points = [
+    { x: 16.625, y: 38, speed: 8, direction: 153, width: 43, pressure: 127 },
+    { x: 39.125, y: 39, speed: 39, direction: 185, width: 70, pressure: 254 },
+    { x: 51.5, y: 41.5, speed: 60, direction: 217, width: 99, pressure: 8 },
+    { x: 64, y: 44, speed: 360, direction: 249, width: 38, pressure: 128 },
+    { x: 84.5, y: 44.25, speed: 7, direction: 25, width: 39, pressure: 255 },
+  ];
+  const authorUuid = "3613d8fe-efa4-4d6d-9169-3ab7426b0ee2";
+  for (const [tool, expected] of paletteTiles) {
+    const hashes = createHash("sha256");
+    for (let color = 0; color < PenColor.LAST_COLOR; color++) {
+      const doc = RmDocument.empty(authorUuid);
+      doc.appendLine({
+        kind: "line", tool, color, startingLength: 72.5, thicknessScale: 2, timestamp: END_MARKER, moveId: null, points,
+      }, { authorUuid });
+      if (color === PenColor.HIGHLIGHT) {
+        const block = doc.blocks.find(b => b.type === "sceneLineItem")!;
+        const data = new DataStream();
+        data.writeTag(8, TagType.Byte4);
+        data.writeUint32(0x8a9476c3);
+        block.extraValueData = data.getBytes();
+      }
+      const strokes = strokesFor(RmDocument.parse(doc.serialize()));
+      expect(strokes).toHaveLength(1);
+      const saved = strokes[0]!;
+      expect([saved.line.tool, saved.line.color]).toEqual([tool, color]);
+      expect(supportsPaperProInk(tool, color, saved.argb)).toBe(true);
+      const reference = digest(rasterizePaperProInk(strokes, view));
+      const worker = paint(strokes, view);
+      if (!worker) throw Error(`Worker declined pen ${tool} and palette slot ${color}`);
+      expect(digest(worker)).toBe(reference);
+      hashes.update(Buffer.from(reference, "hex"));
+    }
+    expect(hashes.digest("hex")).toBe(expected);
+  }
+}, 15_000);

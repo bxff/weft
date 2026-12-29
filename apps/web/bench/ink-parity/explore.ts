@@ -100,9 +100,9 @@ if (values.replay === undefined) instrument(textMode);
 const { Pen } = await import("@weft/rm-format");
 const { canRetainStroke } = await import("../../src/lib/tldraw/retained-pens");
 const { explorer, shrink } = await import("./scenes");
-const { paperProTileSize, rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProInk } = await import("@weft/rm-ink/paper-pro");
+const { paperProTileSize, rasterizePaperProInk, progressivePaperProInk, retainPaperProInk, supportsPaperProStroke } = await import("@weft/rm-ink/paper-pro");
 const { paintReturnedInk, returnSurface } = await import("../../src/lib/tldraw/return-ink");
-if (replay?.strokes.some(({ line, argb }) => !supportsPaperProInk(line.tool, line.color, argb)))
+if (replay?.strokes.some(({ line, argb }) => !supportsPaperProStroke(line, argb)))
   throw Error("Unsupported replay stroke");
 const { compiledInk } = await import("@weft/rm-ink/paper-pro/compiled");
 const paint = compiledInk(

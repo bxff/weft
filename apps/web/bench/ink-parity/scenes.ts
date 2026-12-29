@@ -1,5 +1,5 @@
 import { END_MARKER, PaperProPen, Pen, PenColor, type Point } from "@weft/rm-format";
-import { supportsPaperProInk, type NativeCamera, type NativeStroke } from "@weft/rm-ink/paper-pro";
+import type { NativeCamera, NativeStroke } from "@weft/rm-ink/paper-pro";
 
 export type Scene = { strokes: NativeStroke[]; camera: NativeCamera; pan?: { x: number; y: number } };
 // All edits are immutable. Previously interesting scenes remain usable as parents.
@@ -13,19 +13,35 @@ export function choices(seed: number) {
   return { random, int, pick };
 }
 
-// Include legacy pen aliases accepted by the renderer. Some palette
-// entries are legal only on glyph highlights, never on ink strokes.
-const palette = Array.from({ length: PenColor.LAST_COLOR }, (_, color) => color as PenColor);
-const brushes = Array.from({ length: Pen.UNDEFINED }, (_, id) => id as Pen).flatMap(tool => {
-  const colors = palette.filter(color => supportsPaperProInk(tool, color, 0x80808080));
-  return colors.length ? [{ tool, colors }] : [];
-});
+// Pin the original disposable sheets. Changing a choice count shifts the
+// entire sequence, including all coordinates after the first custom colour.
+const fixturePens = [
+  Pen.FINELINER_1, Pen.HIGHLIGHTER_1, Pen.PAINTBRUSH_2, PaperProPen.MECHANICAL_PENCIL_2,
+  PaperProPen.PENCIL_2, PaperProPen.BALLPOINT_2, Pen.MARKER_2, Pen.FINELINER_2,
+  Pen.HIGHLIGHTER_2, Pen.CALLIGRAPHY, Pen.SHADER,
+];
 
-// Text edits and standalone ink must exercise the same saved pen IDs.
-export const tools = brushes.map(({ tool }) => tool);
+// Use the saved pen and palette domains independently of the renderer.
+// Filtering by its capability check would hide exactly the missing cases.
+export const tools: Pen[] = [
+  ...fixturePens, Pen.SOLID_PEN, Pen.RESERVED_PEN, Pen.PAINTBRUSH_1, Pen.BALLPOINT_1, Pen.MARKER_1,
+];
+
+// The public profile has no device textures. Exercise the solid side of
+// each legacy nib, including the exact speed and pressure thresholds.
+export function solidNib<T extends Pick<Point, "speed" | "pressure">>(tool: Pen, p: T): T {
+  switch (tool) {
+    case Pen.PAINTBRUSH_1: return { ...p, speed: Math.min(80, p.speed) };
+    case Pen.BALLPOINT_1: return { ...p, pressure: Math.max(204, p.pressure) };
+    case Pen.MARKER_1: return { ...p, speed: Math.min(40, p.speed), pressure: Math.max(230, p.pressure) };
+    default: return p;
+  }
+}
 
 export function explorer(seed: number, mode: "viewport" | "fixture" = "viewport") {
   const { random, int, pick } = choices(seed);
+  const brushes = mode === "fixture" ? fixturePens : tools;
+  const colors = mode === "fixture" ? PenColor.YELLOW_2 + 1 : PenColor.LAST_COLOR;
   const zoom = () => pick([0.5, 0.75, 45 / 52, 1, 1, 1.375, 1.5, 2, 3, 5, 0.4 + random() * 3]);
   const phase = () => {
     // Keep the on-device fixture stream stable. In new searches also sample
@@ -47,8 +63,8 @@ export function explorer(seed: number, mode: "viewport" | "fixture" = "viewport"
   }
 
   function stroke({ x, y, width, height, scale }: NativeCamera): NativeStroke {
-    const { tool, colors } = pick(brushes);
-    const color = pick(colors);
+    const tool = pick(brushes);
+    const color = int(colors) as PenColor;
     const cx = width >> 1,
       cy = height >> 1;
     const a = sample(
@@ -179,9 +195,41 @@ export function explorer(seed: number, mode: "viewport" | "fixture" = "viewport"
   if (mode === "fixture") return draw;
   const view = choices(seed ^ 0x7f4a7c15);
   const offset = () => view.pick([0, -0.5, -0.25, -0.125, 0.125, 0.25, 0.5, view.random() - 0.5]);
+  const overlay = choices(seed ^ 0x5ef5ec11);
+  let iteration = 0;
+
+  // Scattered strokes often miss each other completely. At a regular
+  // interval exercise every ordered pair on a shared, translucent base.
+  // Vary the nib and colour independently of the retained parent queue.
+  function crossing(camera: NativeCamera, index: number): NativeStroke[] {
+    const n = tools.length, a = index % n;
+    const under = tools[(a + (seed >>> 0)) % n]!;
+    const over = tools[(a + Math.floor(index / n)) % n]!;
+    return [under, over].map((tool, layer) => {
+      const pressure = overlay.pick([127, 200, 255]);
+      const points = [-15, -5, 0, 5, 15].map(d => ({
+        x: Math.fround(((camera.width >> 1) - camera.x + (layer ? d / 4 : d)) / camera.scale),
+        y: Math.fround(((camera.height >> 1) - camera.y + (layer ? d : -d / 4)) / camera.scale),
+        pressure, speed: overlay.int(80), direction: overlay.int(256), width: 24 + overlay.int(48),
+      }));
+      const line = {
+        kind: "line" as const, tool, points, startingLength: 0, thicknessScale: 1,
+        color: layer ? overlay.pick([PenColor.RED, PenColor.BLUE, PenColor.BLACK]) : PenColor.HIGHLIGHT,
+        timestamp: END_MARKER, moveId: null,
+      };
+      return layer ? { line } : { line, argb: (1 + overlay.int(254)) * 2 ** 24 + overlay.int(2 ** 24) };
+    });
+  }
   return (corpus: readonly Scene[]): Scene => {
     const scene = draw(corpus);
-    return { ...scene, pan: { x: offset(), y: offset() } };
+    const turn = iteration++;
+    const input = turn % 4 === 3 ? crossing(scene.camera, turn >> 2) : scene.strokes;
+    const strokes = input.map(s => {
+      const { line } = s;
+      const points = line.points.map(p => solidNib(line.tool, p));
+      return { ...s, line: { ...line, points } };
+    });
+    return { ...scene, strokes, pan: { x: offset(), y: offset() } };
   };
 }
 

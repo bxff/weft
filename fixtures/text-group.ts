@@ -2,8 +2,7 @@ import { END_MARKER, crdtId, lww, type RmDocument, type TreeNodeBlock } from '..
 
 /** A group under a layer, as in the tablet's text-attached ink. Set the
  * anchor on this node, and use its nodeId as the stroke's parentId. */
-export function addInkGroup(doc: RmDocument, authorUuid: string): TreeNodeBlock {
-    const parentId = doc.defaultLayerId()!
+export function addInkGroup(doc: RmDocument, authorUuid: string, parentId = doc.defaultLayerId()!): TreeNodeBlock {
     const nodeId = doc.nextId(authorUuid, 2)
     const header = { version: { min: 1, current: 1 }, extraData: new Uint8Array() }
     const group: TreeNodeBlock = {

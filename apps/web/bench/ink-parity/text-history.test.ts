@@ -8,7 +8,7 @@ import { rasterizePaperProInk } from "@weft/rm-ink/paper-pro";
 import { StudioController } from "../../src/lib/tldraw/controller";
 import { inspectHistory } from "./text-history";
 import { textExplorer, reduceText, validateTextScene, type Edit, type TextScene } from "./text-scenes";
-import { tools, type Scene } from "./scenes";
+import { solidNib, tools, type Scene } from "./scenes";
 import { rowProvider } from "../../src/lib/tldraw/native-row-provider";
 
 test("shaped anchors use paragraph carets even when removing a prefix changes the next form", () => {
@@ -491,7 +491,7 @@ for (const [i, tool] of tools.entries()) {
         return { points, grainOrigin, camera, pixels: rasterizePaperProInk(strokes, camera) };
       }
       for (const order of orders(edits)) {
-        const scene = { tool, scale, history: [...setup, ...order] };
+        const scene = { tool, scale, ink: solidNib(tool, { speed: 60, pressure: 120 }), history: [...setup, ...order] };
         let last: Scene | undefined, frames = 0;
         const issue = inspectHistory(scene, frame => { frames++; last = frame; return undefined });
         expect(issue, JSON.stringify(scene)).toBeUndefined();

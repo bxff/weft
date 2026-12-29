@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Pen, PenColor, RmDocument } from "@weft/rm-format";
-import { supportsPaperProInk } from "@weft/rm-ink/paper-pro";
-import { explorer, shrink, type Scene } from "./scenes";
+import { supportsPaperProStroke } from "@weft/rm-ink/paper-pro";
+import { explorer, shrink, tools, type Scene } from "./scenes";
 import { mixed } from "./fuzz";
 import { strokesFor } from "./strokes";
 
@@ -27,7 +27,7 @@ test("seeded mutations reuse parents without changing them", () => {
     Object.freeze(scene.camera);
     parents.push(scene);
   }
-  expect(pens.size).toBe(11);
+  expect(pens).toEqual(new Set(tools));
 });
 
 test("fresh scenes reach every supported pen and colour, including taps and coincident samples", () => {
@@ -35,8 +35,9 @@ test("fresh scenes reach every supported pen and colour, including taps and coin
   const pairs = new Set<string>(), taps = new Set<Pen>(), repeats = new Set<Pen>();
   let transparent = false;
   for (let i = 0; i < 2000; i++) {
-    for (const { line: { tool, color, points }, argb } of draw([]).strokes) {
-      expect(supportsPaperProInk(tool, color, argb)).toBe(true);
+    for (const { line, argb } of draw([]).strokes) {
+      const { tool, color, points } = line;
+      expect(supportsPaperProStroke(line, argb)).toBe(true);
       expect(argb !== undefined).toBe(color === PenColor.HIGHLIGHT);
       if (argb === 0) transparent = true;
       pairs.add([tool, color].join("/"));
@@ -46,18 +47,29 @@ test("fresh scenes reach every supported pen and colour, including taps and coin
     }
   }
   const expected = new Set<string>(), pens = new Set<Pen>();
-  for (let pen = 0; pen < Pen.UNDEFINED; pen++) {
+  for (const pen of [0, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23]) {
     for (let color = 0; color < PenColor.LAST_COLOR; color++) {
-      if (!supportsPaperProInk(pen, color, color === PenColor.HIGHLIGHT ? 0 : undefined)) continue;
       expected.add([pen, color].join("/"));
       pens.add(pen);
     }
   }
-  expect(expected.size).toBe(154);
+  expect(expected.size).toBe(16 * 17);
   expect(pairs).toEqual(expected);
   expect(taps).toEqual(pens);
   expect(repeats).toEqual(pens);
   expect(transparent).toBe(true);
+});
+
+test("every tool paints over a translucent stroke of every tool", () => {
+  const draw = explorer(189);
+  const seen = new Set<string>();
+  for (let i = 0; i < 4 * tools.length ** 2; ++i) {
+    const [under, over] = draw([]).strokes;
+    if (under?.argb === undefined || !over || [0, 255].includes(under.argb >>> 24)) continue;
+    const a = under.line.points[2], b = over.line.points[2];
+    if (a && b && a.x === b.x && a.y === b.y) seen.add(under.line.tool + "/" + over.line.tool);
+  }
+  expect(seen.size).toBe(tools.length ** 2);
 });
 
 test("both tile grids receive closures with independently sampled nib widths", () => {

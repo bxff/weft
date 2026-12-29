@@ -1,4 +1,4 @@
-import { choices, tools } from "./scenes";
+import { choices, solidNib, tools } from "./scenes";
 
 // Clamp positions after mutation or reduction. Count negative positions from the end.
 export type Edit =
@@ -31,6 +31,13 @@ export function textExplorer(seed: number) {
     speed: pen.pick([0, 12, 20, 120, 201, 401]),
     pressure: pen.pick([0, 120, 178, 179, 255]),
   } };
+  const brush = () => {
+    const tool = pick(tools);
+    const initial = ink().ink;
+    const sample = { speed: 60, pressure: 120, ...initial };
+    const solid = solidNib(tool, sample);
+    return solid === sample && !initial ? { tool } : { tool, ink: solid };
+  };
   const token = () => pick([
     "A", "We", "office", "AV", "water", "window", "1.", "notebook", "ooo", "Type", "W".repeat(9),
     " ", "  ", "-", "a-b", "!", "é", "e\u0301", "🐈", "👩‍💻", "日", "\n", "\n\n",
@@ -79,7 +86,7 @@ export function textExplorer(seed: number) {
       if (int(6) === 0) {
         const run = token().repeat(1 + int(7));
         return {
-          tool: pick(tools), scale: pick([1, 1.375, 45 / 52]), ...ink(),
+          ...brush(), scale: pick([1, 1.375, 45 / 52]),
           history: [
             { op: "type", at: 0, text: run }, style(), { op: "fit", at: 0, delta: 0 },
             { op: "type", at: -1, text: run.repeat(2 + int(4)) }, anchor(), edit(),
@@ -89,13 +96,13 @@ export function textExplorer(seed: number) {
       if (!int(8)) {
         const word = pick(["AB", "ABC", "letter", "pencil", "window"]);
         return {
-          tool: pick(tools), scale: pick([1, 1.375, 2]), ...ink(),
+          ...brush(), scale: pick([1, 1.375, 2]),
           peer: { word, at: 1 + int(word.length - 1), right: pick(["next", "end", "absent"]) },
           history: [anchor(), { op: "erase", at: at(), count: 1 + int(3) }, type(), style(), column(), edit()],
         };
       }
       return {
-        tool: pick(tools), scale: pick([1, 1, 0.75, 1.375, 2, 45 / 52]), ...ink(),
+        ...brush(), scale: pick([1, 1, 0.75, 1.375, 2, 45 / 52]),
         history: [type(), anchor(), style(), column(), ...Array.from({ length: 2 + int(7) }, edit)],
         // Only earlier origins are editable. Future links are read-only codec controls.
         ...(int(6) === 0 && { range: {

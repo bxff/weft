@@ -139,4 +139,23 @@ assert(!sameNotesPaint(paint, prepareNotesTextPaint(shape(6), config)));
 assert(!sameNotesPaint(paint, { ...paint, glyphs: [{ ...paint.glyphs[0]!, glyphId: 38 }] }));
 const list = prepareNotesTextPaint(shape(5), config)!;
 assert.deepEqual(list.glyphs.map(g => [g.ch, g.y]), [["◦", 34], ["fi", 40]]);
+// Only an explicitly enabled profile can issue verified absence commands.
+const enabled = { ...config, missingGlyphs: "stock-sdk-diagnostic-v1" as const };
+const absent = { glyphId: 0, font: "test", ch: "𐐀", x: 4, dy: 0, stockNotdef: "no-cmap" as const };
+const box = { x: 4, dy: 0 };
+const qualifiedRow = rowProvider.rows!;
+rowProvider.rows = (p, m, width) => qualifiedRow(p, m, width)!.map(r =>
+  ({ ...r, glyphs: [absent], scriptBoxes: [box] }));
+assert.equal(prepareNotesTextPaint(shape(1), enabled), undefined);
+rowProvider.confirmsAbsence = g => g === absent || g === box;
+assert.equal(prepareNotesTextPaint(shape(1), config), undefined);
+const diagnostic = prepareNotesTextPaint(shape(1), enabled)!;
+assert.equal(diagnostic.glyphs[0]!.stockNotdef, "no-cmap");
+assert.equal(diagnostic.glyphs[0]!.glyphId, 0);
+assert.equal(diagnostic.boxes[0]!.scriptBox, true);
+assert(!sameNotesPaint(diagnostic, { ...diagnostic, boxes: [] }));
+for (const glyph of [{ ...absent }, { ...absent, glyphId: 1 }, { ...absent, stockNotdef: undefined }]) {
+  rowProvider.rows = (p, m, width) => qualifiedRow(p, m, width)!.map(r => ({ ...r, glyphs: [glyph] }));
+  assert.equal(prepareNotesTextPaint(shape(1), enabled), undefined);
+}
 process.exit(0);
