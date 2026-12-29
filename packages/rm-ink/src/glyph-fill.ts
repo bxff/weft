@@ -273,9 +273,75 @@ function rowMasks(rows: Row[], reach: number) {
     }
 }
 
+/** Thin edge sweeps are often broken into hundreds of short pieces by the
+ * broad pass they refine. A gap in that sweep is safe to cross only if the
+ * original shape contains the full round pen all the way across. Never
+ * mix widths or connect two independent dashed/patterned marks here. */
+function joinPasses(paths: Xy[][], limits: Edge[], radius: number, pitch: number) {
+    if (paths.length < 2 || paths.length > 8192 || !limits.length) return paths
+    // A path owns endpoints 2i and 2i+1. Each open chain tracks its two
+    // free ends, so linking two chains never requires copying their points.
+    const ends = paths.flatMap(path => [path[0]!, path.at(-1)!])
+    const free = ends.map((_, i) => i ^ 1)
+    const links = new Int32Array(ends.length).fill(-1)
+    const count = ends.map((_, i) => paths[i >> 1]!.length)
+    let budget = 2_000_000
+    function pass(indices: number[], reach: number, neighbors: number) {
+        const candidates: [number, number, number][] = []
+        indices.sort((i, j) => ends[i]!.y - ends[j]!.y || ends[i]!.x - ends[j]!.x)
+        for (const [k, i] of indices.entries()) {
+            const a = ends[i]!
+            for (let l = k + 1; l < indices.length && l <= k + neighbors; l++) {
+                const j = indices[l]!, b = ends[j]!
+                if (b.y - a.y > reach) break
+                if (j === free[i]) continue
+                const d = (a.x - b.x) ** 2 + (a.y - b.y) ** 2
+                if (d <= reach * reach) candidates.push([d, i, j])
+            }
+        }
+        candidates.sort((a, b) => a[0] - b[0])
+        for (const [, i, j] of candidates) {
+            if (links[i] !== -1 || links[j] !== -1 || free[i] === j) continue
+            const n = count[i]! + count[j]!
+            if (n > 8192) continue
+            // A tangled or huge shape can keep the separate, already safe
+            // passes if proving further joins would be too expensive.
+            if ((budget -= limits.length) < 0) return
+            if (!safeJoin(ends[i]!, ends[j]!, limits, radius)) continue
+            const a = free[i]!, b = free[j]!
+            links[i] = j
+            links[j] = i
+            free[a] = b
+            free[b] = a
+            count[a] = count[b] = n
+        }
+    }
+    pass(ends.map((_, i) => i), 8 * pitch, 12)
+    // A few fine chains can still meet across the interior. Their joins
+    // go beneath the solid pass. Never add a long broad turn here, since
+    // its feather can tint pixels in an otherwise flat interior.
+    const open = free.flatMap((_, i) => links[i] === -1 ? [i] : [])
+    if (radius < pitch && open.length > 2 && open.length <= 64 && budget > 0)
+        pass(open, 256 * pitch, 64)
+    const out: Xy[][] = []
+    for (const start of open) {
+        if (links[start] !== -1 || start > free[start]!) continue
+        const line: Xy[] = []
+        for (let i = start; i !== -1; i = links[i ^ 1]!) {
+            const path = paths[i >> 1]!
+            if (i & 1) for (let j = path.length - 1; j >= 0; j--) line.push(path[j]!)
+            else for (const p of path) line.push(p)
+        }
+        out.push(line)
+    }
+    return out
+}
+
 /** Scan-convert a shape in its own axes. Spans and turns are inset by
  * the actual encoded nib radius. This also protects holes in the path. */
-export function insetContourFill(contours: Xy[][], radius: number, fine: number, rule: FillRule, minimum?: number) {
+export function insetContourFill(contours: Xy[][], radius: number, fine: number, rule: FillRule, minimum?: number,
+    compact?: { keepDetail: (path: Xy[]) => boolean },
+): { paths: Xy[][]; details: Xy[][]; tips: Xy[][]; joinedDetails?: boolean } {
     const edges = edgesOf(contours)
     let lo = Infinity, hi = -Infinity
     for (const [p] of edges) {
@@ -297,11 +363,23 @@ export function insetContourFill(contours: Xy[][], radius: number, fine: number,
     const details = fine < radius ? fill(edges, lo, hi, fine, {
         rule, limits, exclude: rowMasks(rows, radius + fine), ...(finer ? { record: detailRows } : {}),
     }) : []
-    if (!finer) return { paths, details, tips: [] }
+    function result(tips: Xy[][] = []) {
+        if (!compact) return { paths, details, tips }
+        const visible = details.filter(compact.keepDetail)
+        const ends = tips.filter(compact.keepDetail)
+        const linked = joinPasses(visible, limits, fine, radius)
+        const linkedEnds = joinPasses(ends, limits, minimum ?? fine, radius)
+        return {
+            paths: joinPasses(paths, limits, radius, radius),
+            details: linked, tips: linkedEnds,
+            joinedDetails: linked.length < visible.length || linkedEnds.length < ends.length,
+        }
+    }
+    if (!finer) return result()
     const broad = rowMasks(rows, radius + minimum)
     const narrow = rowMasks(detailRows, fine + minimum)
     const tips = fill(edges, lo, hi, minimum, { rule, limits, refinement: true, exclude: y => broad(y).concat(narrow(y)) })
-    return { paths, details, tips }
+    return result(tips)
 }
 
 /** Horizontal segments that can accommodate a round nib at a given y.

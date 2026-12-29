@@ -388,3 +388,40 @@ test('pre-grid rectangular fills require exact old samples and stay editable acr
         expect(write({ type: 'delete_shape', shapeId }).strokes).toHaveLength(0)
     }
 })
+
+test('an accepted solid with separate edge passes survives a fresh read and compacts on edit', () => {
+    for (const text of ['', 'Bio']) {
+        const { read, write, overlay, doc } = sheet()
+        const layer = read().layers[0]!.id
+        write({ type: 'create_shape', kind: 'geo', geo: 'diamond', fill: 'fill', dash: 'solid',
+            color: 'blue', layer, w: 200, h: 200, x: 0, y: 0, text })
+        const current = overlay.shapes[0]!
+        const { shapeId, x, y, rotation } = current
+        const props = current.props as object
+        const legacy = projectionRevision('geo', Mat.Translate(x, y), props, undefined, 'separate')
+        expect(legacy).not.toBe(current.renderRevision)
+        const projected = projectObject({ type: 'geo', id: shapeId, props, x, y, rotation }, legacy)
+        const shape = { ...current, renderRevision: legacy, version: { actor: authorUuid, ts: current.version.ts + 1 } }
+        applyOps(doc, overlay, [{ type: 'upsert-shape', shape, parts: projected.parts }], { authorUuid })
+        const old = read().shapes[0]!
+        expect(old.editable).toBe(true)
+        expect(old.strokeIds.length).toBe(166 + (text ? 4 : 0))
+        expect(read().shapes[0]!.strokeIds).toEqual(old.strokeIds)
+        overlay.shapes[0]!.renderRevision = current.renderRevision
+        expect(read().shapes[0]!.editable).toBe(false)
+        overlay.shapes[0]!.renderRevision = legacy
+        // Native coordinates are immutable. A position edit uses fresh
+        // compact lines at the requested offset, including for an old page.
+        const moved = write({ type: 'update_shape', shapeId, x: 10 }).shapes[0]!
+        expect(moved.x).toBeCloseTo(old.x + 10, 4)
+        expect(moved.bounds!.left).toBeCloseTo(old.bounds!.left + 10, 2)
+        expect(moved.strokeIds).toHaveLength(text ? 7 : 3)
+        expect(moved.strokeIds.every(id => !old.strokeIds.includes(id))).toBe(true)
+        expect(read().shapes[0]!.strokeIds).toEqual(moved.strokeIds)
+        const result = write({ type: 'update_shape', shapeId, color: 'red' })
+        expect(result.shapes[0]!.editable).toBe(true)
+        expect(result.shapes[0]!.strokeIds.length).toBeLessThan(10)
+        expect(read().shapes[0]!.strokeIds).toEqual(result.shapes[0]!.strokeIds)
+        expect(write({ type: 'delete_shape', shapeId }).strokes).toHaveLength(0)
+    }
+})

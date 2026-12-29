@@ -144,8 +144,16 @@ test('an edit adds tip coverage and retains the accepted sweeps of both earlier 
     expect(project(triangle, 'unknown')).toEqual(current)
     const props = { ...triangle.props, geo: 'star', w: 2.25 }
     const star = project({ ...triangle, props })
-    expect(star.parts.slice(0, 2).map(p => hashStrokes(p.strokes))).toEqual(['2:86e0bcd8', '2:13f5bac8'])
-    expect(star.parts[2]!.strokes.every(s => s.points[0]!.width === 1)).toBe(true)
+    const separate = project({ ...triangle, props }, 'e977d0f5')
+    expect(separate.renderRevision).toBe('e977d0f5')
+    expect(separate.parts.map(p => hashStrokes(p.strokes))).toEqual(['2:86e0bcd8', '2:13f5bac8', '2:f1b1b75f'])
+    expect(separate.parts[2]!.strokes.every(s => s.points[0]!.width === 1)).toBe(true)
+    expect(star.parts.map(p => p.strokes.length)).toEqual([1, 1, 1])
+    expect(star.parts[1]!.strokes[0]!.points.every(p => p.width === 1)).toBe(true)
+    expect(star.parts[2]!.strokes).toEqual(separate.parts[0]!.strokes)
+    const samples = (value: typeof star) => value.parts.flatMap(p =>
+        p.strokes.flatMap(s => s.points.map(pt => [pt.width, pt.x, pt.y].join('/')))).sort()
+    expect(samples(star)).toEqual(samples(separate))
     const box = project({ ...triangle, props: { ...triangle.props, geo: 'rectangle' } })
     expect(box.renderRevision).toBe('1236073d')
     expect(box.parts).toHaveLength(1)
@@ -153,7 +161,12 @@ test('an edit adds tip coverage and retains the accepted sweeps of both earlier 
 
 test('the additional sweep respects the scan limit without rejecting an already representable fill', () => {
     const long = (h: number) => ({ ...triangle, props: { ...triangle.props, w: 6, h } })
-    const { parts } = project(long(7000))
-    expect(parts.map(p => p.strokes.reduce((n, s) => n + s.points.length, 0))).toEqual([7380, 21390])
+    const separate = project(long(7000), '79e61fbb')
+    expect(separate.renderRevision).toBe('79e61fbb')
+    const counts = ({ parts }: typeof separate) => parts.map(p => p.strokes.reduce((n, s) => n + s.points.length, 0))
+    expect(counts(separate)).toEqual([7380, 21390])
+    const current = project(long(7000))
+    expect(counts(current)).toEqual([21390, 7380])
+    expect(current.parts.map(p => p.strokes.length)).toEqual([3, 1])
     expect(() => project(long(100000))).toThrow(/too complex/)
 })

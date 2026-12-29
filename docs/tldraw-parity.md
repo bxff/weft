@@ -345,6 +345,39 @@ All 13 names occur in the schema. A particular shape or picker may expose fewer.
 | Legacy and tablet edits | Keep the accepted tool and palette on open and on a pure reorder. An explicit content edit can use the new paint. An altered projection may detach. The comparison dialog uses the actual surviving and proposed native tools and colors. | Only a confirmed reattachment replaces surviving marks. CLI edits require a validated source, matching native lines and supported payloads. |
 | Object opacity | Retained as a separately merged browser property. Native pen alpha is a distinct field. | A half-transparent object cannot be simulated by making each of its overlapping passes half-transparent. Even a single retraced line can compound. Do not use browser opacity to redact material. |
 
+### How many native marks does a fill need?
+
+One continuous Fineliner can cover several rows of the same opaque paint. The writer keeps each row and the original nib size. A new connector must fit inside the contour for its full length and width, including at a hole or an inward corner. A closed freehand stroke uses the visible nonzero boundary. Only its backing can join. The original pen path, pressure, separate colors, pattern dashes, label and arrowhead outlines remain separate. Erasing one connected line can now remove a larger part of an interior.
+
+The [65-case inventory](../apps/web/bench/compact-fills.ts) uses the installed shape defaults and measures each strict native file separately, including its header. Shapes below have no label. A placement change can affect rounding, so these counts differ slightly from a multi-shape page.
+
+| Case | Previous lines | Connected lines | Samples retained | Previous bytes | New bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All 20 borderless 200 × 200 geos, separate documents | 1,726 | 61 | 12,678 | 303,002 | 186,921 |
+| Diamond | 261 | 2 | 978 | 32,402 | 14,091 |
+| Ellipse | 163 | 4 | 838 | 23,386 | 12,269 |
+| Star | 180 | 5 | 962 | 26,346 | 14,074 |
+| Arrow with two filled triangles | 21 | 7 | 158 | 3,922 | 2,956 |
+| Closed 501-sample freehand path with an opaque fill | 317 | 7 | 2,101 | 52,156 | 30,158 |
+| Same path with a pattern | 4,293 | 3,983 | 10,053 | 449,756 | 427,436 |
+| Patterned 200 × 200 rectangle | 1,876 | 1,876 | 4,062 | 191,858 | 191,858 |
+| Plain note paper | 1 | 1 | 312 | 4,698 | 4,698 |
+
+**Editor export and sync.** The [fixed-ID page](../e2e/compact-fills.spec.ts) draws all 20 borderless geos, downloads through File, syncs with an isolated encrypted relay, recolors the last shape in a new profile and downloads in a third profile. Chromium, Firefox and WebKit each wrote **60 lines and 12,660 samples in 181,665 bytes**. The pre-change Chromium page had 1,735 lines, the same sample count and 302,102 bytes. The edit kept all 55 unrelated marks with their original author UUID, clock and ink. The new file had 65 line records including five retired ones, down from 1,893 including 158 retired. An offline stock 3.29.1-1831 ARM reader and writer preserved all 720 live lines, IDs and custom colors in the 12 new downloads. These are repeated snapshots.
+
+The original Chromium crop and the new editor PNG were byte-identical. Dark-pixel intersection over union against the local Paper Pro model rose from 98.83% to 98.85% at 0.7× zoom. Every cell reached 97.55% or better on each browser. Across 457,380 Chromium pixels, 254,557 matched in all RGB channels, up from 254,552. The model still differs around edges. This comparison does not establish physical-screen equality. In a local alternating run of the same 20-shape projection and serialization, 17 timed iterations per version took a median 46.6 ms before and 55.6 ms after. This is a file-size and object-count improvement with an additional geometry cost.
+
+**Limits and old pages.** Safety is measured before storage. Native x and y round to hundredths and then float32. In three rotated or translated diamond controls below 2,048 native units per axis, all saved nib disks stayed within 0.0072 native units of the ideal boundary. A 7,000-unit triangle retains its long existing passes. Additional connections stop at 8,192 points per chain, 8,192 candidate paths per nib or two million edge visits per nib. Existing row and page limits still apply.
+
+Revision 21 distinguishes eligible filled geometry. Verification accepts the previous separate passes and lettering, including the older scan rows. Reading an unchanged page keeps the old IDs. Moving a shape is an edit. The native coordinates are immutable, so a move writes the current projection and retires old records. A CLI diamond moved by 10 native units kept its offset and went from 166 live marks to three. All 169 records remained in the file. Older lettering may also change when reprojected. No history is discarded.
+
+```sh
+bun --no-env-file apps/web/bench/compact-fills.ts
+bun --no-env-file test packages/rm-ink/test/compact-fill.test.ts apps/web/src/lib/tldraw/native-paint.test.ts apps/cli/test/shapes.test.ts
+bun run --cwd apps/web build
+node node_modules/@playwright/test/cli.js test e2e/compact-fills.spec.ts --browser=all --workers=1
+```
+
 ### Browser opacity and native alpha
 
 **A shape at 0% opacity can still be visible on the tablet and in a .rm download.** Weft omits opacity from the style panel and command palette. Existing and imported shapes keep their saved values. The following cases describe how the SDK handles those records. The File menu warns before downloading a page with a partial or zero opacity source. The warning includes hidden layers and excludes detached source records. Hiding a layer and covering content with another object are also unsafe ways to remove sensitive material.

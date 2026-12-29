@@ -146,10 +146,21 @@ test('only fine passes that coincide on the wire disappear, with exact historica
     const visible = old.parts[1]!.strokes.filter(({ points }) =>
         points.some(p => wire(p.x) !== wire(points[0]!.x) || wire(p.y) !== wire(points[0]!.y)))
     expect(visible).toHaveLength(18)
-    expect(current.parts[1]!.strokes).toEqual(visible)
-    expect(current.parts[0]).toEqual(old.parts[0])
+    const separate = project(ellipse, 'd9b76e92')
+    expect(separate.renderRevision).toBe('d9b76e92')
+    expect(separate.parts[1]!.strokes).toEqual(visible)
+    expect(separate.parts[0]).toEqual(old.parts[0])
+    expect(current.parts[1]!.strokes).toEqual(old.parts[0]!.strokes)
     expect(current.parts[2]).toEqual(old.parts[2])
+    const samples = (strokes: typeof visible) => strokes.flatMap(s =>
+        s.points.map(p => [wire(p.x), wire(p.y), p.width].join('/'))).sort()
+    expect(current.parts[0]!.strokes).toHaveLength(1)
+    expect(samples(current.parts[0]!.strokes)).toEqual(samples(visible))
     // A 0.0062 native-unit shift straddles a rounding boundary for all four slivers.
-    const moved = project({ ...ellipse, x: 0.0062 * RM_SCALE })
-    expect(moved.parts[1]!.strokes).toHaveLength(22)
+    const shifted = { ...ellipse, x: 0.0062 * RM_SCALE }
+    const prior = project(shifted, 'd38bb507')
+    expect(prior.renderRevision).toBe('d38bb507')
+    expect(prior.parts[1]!.strokes).toHaveLength(22)
+    const moved = project(shifted)
+    expect(samples(moved.parts[0]!.strokes)).toEqual(samples(prior.parts[1]!.strokes))
 })

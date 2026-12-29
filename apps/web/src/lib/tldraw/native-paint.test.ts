@@ -170,7 +170,15 @@ test('pressure caps follow sharp input turns while earlier open and filled revis
             const right = Math.max(...saved([line])[0]!.line.points.map(p => p.x)) * RM_SCALE
             if (y === 60) expect(right).toBeLessThan(40)
             else expect(right).toBeCloseTo(100, 2)
-            if (y === 59) expect(current.parts.slice(0, -1)).toEqual(old.parts.slice(0, -1))
+            if (y === 59 && closed) {
+                const separate = project(hook(y, true), 'f7250563')
+                expect(separate.renderRevision).toBe('f7250563')
+                expect(separate.parts.slice(0, -1)).toEqual(old.parts.slice(0, -1))
+                expect(separate.parts.at(-1)).toEqual(line)
+                expect(separate.parts.flatMap(p => p.strokes)).toHaveLength(32)
+                expect(current.parts.flatMap(p => p.strokes)).toHaveLength(3)
+            }
+            if (y === 59 && !closed) expect(current.parts).toEqual([line])
         }
     }
 })
@@ -387,5 +395,35 @@ test('a fractional tangent cannot tint the opposite edge of its own pass', () =>
             distinct.add(image[at]! << 16 | image[at + 1]! << 8 | image[at + 2]!)
         }
         expect([...distinct]).toEqual([0xdce1f8])
+    }
+})
+
+test('serialized diamond turns stay inside the boundary to native coordinate precision', () => {
+    const rim = [{ x: 100, y: 0 }, { x: 200, y: 100 }, { x: 100, y: 200 }, { x: 0, y: 100 }]
+    for (const [x, y, angle] of [[0, 0, 0], [-31.07, 100.79, -0.63], [400.21, -673.33, 1.2]] as const) {
+        const t = Mat.Translate(x, y).rotate(angle)
+        const inv = Mat.Inverse(t)
+        const toRm = (p: { x: number; y: number }) => {
+            const q = Mat.applyToPoint(t, p)
+            return { x: q.x / RM_SCALE, y: q.y / RM_SCALE }
+        }
+        const page = (compact: boolean) => saved(shapeFill([rim], 'fill', 'black', 1, toRm, 'evenodd', undefined, false, compact))
+        const before = page(false), after = page(true)
+        const samples = (lines: typeof after) => lines.flatMap(({ line }) =>
+            line.points.map(p => [p.width, p.x, p.y].join('/'))).sort()
+        expect(samples(after)).toEqual(samples(before))
+        expect(after).toHaveLength(2)
+        // A convex diamond eroded by the nib radius is convex too, so
+        // checking both caps bounds the entire segment, even long joins.
+        // Native coords here are < 2048. Each rounds by at most 0.005,
+        // then by half one float32 step before reaching the stock reader.
+        const tolerance = Math.SQRT2 * (0.005 + 2 ** -14)
+        let worst = -Infinity
+        for (const { line } of after) for (const p of line.points) {
+            const q = Mat.applyToPoint(inv, { x: p.x * RM_SCALE, y: p.y * RM_SCALE })
+            const clearance = (100 - Math.abs(q.x - 100) - Math.abs(q.y - 100)) / (Math.SQRT2 * RM_SCALE)
+            worst = Math.max(worst, p.width / 8 - clearance)
+        }
+        expect(worst).toBeLessThanOrEqual(tolerance)
     }
 })
