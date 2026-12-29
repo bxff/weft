@@ -13,8 +13,9 @@ pub(super) struct Progress {
     inspected: usize,
     pending_bytes: u64,
     latest: Option<String>,
-    // An inventory ID is only a hint to check an existing summary at idle.
-    pub(super) advertised: Option<String>,
+    // A confirmed journal can restart without an exchange. An unseen
+    // inventory is different from a known empty list of checkpoints.
+    head_checked: bool,
     failed: Option<(String, Instant)>,
 }
 
@@ -27,12 +28,13 @@ impl Progress {
         })
     }
 
+    pub(super) fn observe(&mut self, head: Option<&String>) {
+        self.head_checked = head.is_none() || head == self.latest.as_ref();
+    }
+
     fn due(&self, j: &Journal) -> bool {
         j.log().can_checkpoint()
-            && (self.interval_due(j)
-                || self.advertised.is_some()
-                    && self.advertised != self.latest
-                    && j.log().revised_projection())
+            && (self.interval_due(j) || !self.head_checked && j.log().revised_projection())
     }
 
     fn interval_due(&self, j: &Journal) -> bool {
@@ -42,7 +44,7 @@ impl Progress {
     }
 
     fn record(&mut self, id: String, count: usize, inspected: usize, pending_bytes: u64) {
-        self.advertised = None;
+        self.head_checked = true;
         self.latest = Some(id);
         self.count = count;
         self.inspected = inspected;
@@ -155,7 +157,7 @@ impl Relay {
         }
         // After a restart, or after a browser publishes, verify the most
         // recent checkpoint before deciding how many saves still need one.
-        self.checkpoint.advertised = inventory.checkpoints.first().cloned();
+        self.checkpoint.observe(inventory.checkpoints.first());
         let mut refused = None;
         for id in inventory.checkpoints.iter().take(2) {
             if Some(id) == self.checkpoint.latest.as_ref() {
@@ -203,7 +205,7 @@ impl Relay {
             // small book needs a new checkpoint. Only a verified refusal
             // may advance the normal count/size schedule.
             if refused.is_none() && !self.checkpoint.interval_due(&j) {
-                self.checkpoint.advertised = None;
+                self.checkpoint.head_checked = true;
                 return Ok(());
             }
             j.log().clone()
@@ -248,6 +250,48 @@ impl Relay {
 mod tests {
     use super::*;
     use crate::log::Batch;
+
+    #[test]
+    fn restart_without_an_exchange_checks_the_peers_format_checkpoint() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || Journal::open(dir.path(), Vault::new(&[61; 16], &[62; 32]).unwrap());
+        #[derive(Deserialize)]
+        struct Fixture {
+            saves: Vec<Save>,
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../../previous-format.fixture.json"))?;
+        let mut j = open()?;
+        for save in fixture.saves {
+            j.receive(&save, &Objects::new())?;
+        }
+        j.confirm(&j.inventory())?;
+        drop(j);
+
+        // The relay is allowed to replace its manifest without adding a save.
+        // Reopening a confirmed journal doesn't require another save exchange.
+        let j = open()?;
+        assert!(j.fully_confirmed());
+        assert!(j.pending_keys().is_empty());
+        assert!(j.log().revised_projection());
+        let mut progress = Progress::default();
+        assert!(!progress.interval_due(&j));
+        assert!(progress.due(&j));
+        // Nothing to check on an explicitly empty inventory or after
+        // verifying this manifest. A new manifest must rearm the check.
+        progress.observe(None);
+        assert!(!progress.due(&j));
+        let winner = String::from("winner");
+        progress.observe(Some(&winner));
+        assert!(progress.due(&j));
+        progress.record(winner.clone(), 2, 2, 0);
+        assert!(!progress.due(&j));
+        progress.observe(Some(&winner));
+        assert!(!progress.due(&j));
+        progress.observe(Some(&String::from("different")));
+        assert!(progress.due(&j));
+        Ok(())
+    }
 
     #[test]
     fn a_checkpoint_failure_backs_off_only_the_same_confirmed_selection() {
