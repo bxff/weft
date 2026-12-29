@@ -3,7 +3,7 @@ title: MCP reference
 description: Inputs, output and access modes for every Weft MCP tool, native ink operation and tldraw command.
 ---
 
-See [all 23 tools and their access requirements](/docs/mcp#available-tools) or [connect an agent](/docs/mcp#connect-your-client). The examples use Weft CLI 0.1.17.
+See [all 23 tools and their access requirements](/docs/mcp#available-tools) or [connect an agent](/docs/mcp#connect-your-client). The examples use Weft CLI 0.1.18.
 
 For an MCP client, use the [agent guide](/mcp/agent.md), [tool schemas](/mcp/tools.json) and [brush settings](/mcp/brushes.json). The schemas show the tools available with write access to the whole library. Call `tools/list` to see which ones your connection offers.
 
