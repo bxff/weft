@@ -374,8 +374,11 @@ impl Notebook {
                 ));
             }
         }
-        owned(&folder, &marker, pin)?;
-        state.store.check_local_lock(doc)?;
+        delivery::confirm_reload(state.dbus.is_some(), || {
+            owned(&folder, &marker, pin)?;
+            state.store.check_local_lock(doc)
+        })
+        .await?;
         fs::remove_file(folder.join(marker))?;
         sync_directory(&folder)?;
         if state.dbus.is_some() {

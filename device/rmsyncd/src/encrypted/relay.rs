@@ -372,8 +372,18 @@ fn observe(
     confirmed
 }
 
+// A broken long poll tells us nothing about edits that arrived during the
+// wait. Ask for the current heads without another server-side wait. Back
+// off repeated transport failures, keeping the normal ceiling when offline.
+fn retry_change_check(failures: &mut u32) -> Duration {
+    let delay = Duration::from_millis(250 << (*failures).min(6));
+    *failures = failures.saturating_add(1);
+    delay.min(POLL_INTERVAL)
+}
+
 pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
     let mut refresh = false;
+    let mut failures = 0;
     loop {
         let revised = registry.recheck.notified();
         let now = Instant::now();
@@ -411,8 +421,10 @@ pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
             }
         };
         let mut delay = POLL_INTERVAL;
+        let mut catch_up = false;
         match result {
             Ok((changed, watching)) => {
+                failures = 0;
                 let changed = changed.into_iter().collect();
                 let checked = observe(
                     &registry,
@@ -429,12 +441,15 @@ pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
             Err(e) => {
                 use io::ErrorKind::{ConnectionAborted, PermissionDenied, WouldBlock};
                 eprintln!("Encrypted change check pending: {}", e.kind());
-                if !matches!(e.kind(), ConnectionAborted | PermissionDenied | WouldBlock) {
+                if e.kind() == ConnectionAborted {
+                    delay = retry_change_check(&mut failures);
+                    catch_up = true;
+                } else if !matches!(e.kind(), PermissionDenied | WouldBlock) {
                     observe(&registry, &sent, &reports, None, false);
                 }
             }
         }
-        refresh = false;
+        refresh = catch_up;
         tokio::time::sleep(delay).await;
     }
 }
@@ -601,5 +616,70 @@ async fn change_hints_follow_the_submitted_writer_receipt_and_transfer() -> io::
     assert!(signal.report(&log));
     hint(&changed, true);
     assert!(signal.wake.notified().now_or_never().is_none());
+    Ok(())
+}
+
+#[test]
+fn dropped_watch_recovers_fast_and_limits_offline_retries() {
+    let mut failures = 0;
+    for ms in [250, 500, 1000, 2000, 4000, 8000, 10000, 10000] {
+        assert_eq!(retry_change_check(&mut failures), Duration::from_millis(ms));
+    }
+    failures = u32::MAX;
+    assert_eq!(retry_change_check(&mut failures), POLL_INTERVAL);
+}
+
+#[tokio::test]
+async fn failed_watch_fetches_heads_before_the_next_long_poll() -> io::Result<()> {
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json, Router,
+    };
+    let dir = tempfile::tempdir()?;
+    let log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let scope = "01".repeat(16);
+    let registry = Registry::default();
+    let signal = Signal::watch(&log, registry.recheck.clone());
+    registry
+        .lock()
+        .unwrap()
+        .insert("doc".into(), (scope.clone(), signal.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let connection: Connection = serde_json::from_value(serde_json::json!({
+        "relay":format!("http://{}", listener.local_addr()?),
+        "token":format!("che_{}", "1".repeat(64)), "replica":"02".repeat(16),
+    }))?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/api/encrypted/v3/changes",
+        post(move |headers: HeaderMap| {
+            let tx = tx.clone();
+            let scope = scope.clone();
+            async move {
+                let wait = headers.contains_key("prefer");
+                tx.send(wait).unwrap();
+                if wait {
+                    (StatusCode::BAD_GATEWAY, Json(Vec::new()))
+                } else {
+                    (StatusCode::OK, Json(vec![scope]))
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = tokio::spawn(poll(Arc::new(connection), registry));
+    let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+        assert_eq!(rx.recv().await, Some(true));
+        assert_eq!(rx.recv().await, Some(false));
+        signal.wake.notified().await;
+        // Complete the woken notebook's transfer to rearm its watch.
+        signal.finish_transfer(signal.mark_transfer().await, true);
+        assert_eq!(rx.recv().await, Some(true));
+    })
+    .await;
+    client.abort();
+    server.abort();
+    outcome?;
     Ok(())
 }

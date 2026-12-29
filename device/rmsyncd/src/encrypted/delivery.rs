@@ -14,6 +14,26 @@ use weft_revisions::{
     Delivery,
 };
 
+// Xochitl can take its document lock in response to documentFinished.
+// Retry only the read-only proof after that handoff. Replaying the signal
+// would make the editor take the same lock again on every attempt.
+pub(super) async fn confirm_reload<T>(
+    signalled: bool,
+    mut verify: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut result = verify();
+    if signalled {
+        for ms in [16, 32, 64, 128, 256, 512] {
+            if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            result = verify();
+        }
+    }
+    result
+}
+
 // Only the isolated test subprocess arms a stop. Exit without unwinding
 // the worker or running the journal's cleanup.
 #[cfg(test)]
@@ -886,11 +906,20 @@ impl Notebook {
             #[cfg(test)]
             exit_after("reload");
         }
-        #[cfg(target_os = "linux")]
-        let _lock = store.lock_editor_page(doc)?;
-        if check(complete)? != catalogue {
-            return Err(invalid());
-        }
+        let signalled = state.dbus.is_some() && !paths.is_empty();
+        let _lock = confirm_reload(signalled, || {
+            local.verify_document(doc)?;
+            #[cfg(target_os = "linux")]
+            let lock = store.lock_editor_page(doc)?;
+            #[cfg(not(target_os = "linux"))]
+            let lock = ();
+            if check(complete)? != catalogue {
+                return Err(invalid());
+            }
+            local.verify_document(doc)?;
+            Ok(lock)
+        })
+        .await?;
         // The stopped library needs an exact inventory for handoff. Take
         // each output stamp before checking its bytes. A resumed delivery
         // goes through capture again before the library can be released.
@@ -919,7 +948,7 @@ impl Notebook {
             return Ok(false);
         }
         self.finish(local, &delivery, &changes, originals)?;
-        if state.dbus.is_some() && !paths.is_empty() {
+        if signalled {
             crate::timing::reload_receipt();
         }
         if handoff {

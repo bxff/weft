@@ -567,3 +567,41 @@ async fn failed_reload_retries_the_installed_page_after_restart() -> io::Result<
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editor_lock_during_reload_does_not_repeat_the_signal() -> io::Result<()> {
+    let Some(mut probe) = ReloadProbe::start().await else {
+        return Ok(());
+    };
+    let mut f = Fixture::new()?;
+    f.state.dbus = Some(probe.bus());
+    let native = f.state.store.xochitl_dir.clone();
+    let lock = native.join(format!("{DOC}.lock"));
+    let index = native.join(".tree");
+    fs::write(&index, tree(&fs::read(f.page())?))?;
+    // The real listener publishes this lock as soon as it receives
+    // documentFinished. The lock disappears when the thumbnail is ready.
+    let hook = move |point: &str| {
+        if point == "reload" {
+            fs::write(&lock, []).unwrap();
+            let held = lock.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(65)).await;
+                fs::remove_file(held).unwrap();
+            });
+        }
+    };
+    let mut worker = Worker::default();
+    delivery::EDIT_DURING_INSTALL
+        .scope(Box::new(hook), f.step(&mut worker))
+        .await?;
+    probe.expect(DOC, &[&format!("{DOC}/{PAGE}.rm")]).await;
+    f.step(&mut worker).await?;
+    probe.silent().await;
+    assert!(fs::read(f.page())? == f.projection);
+    assert_eq!(fs::read(index)?, tree(&f.projection));
+    let log = f.book.journal.lock().unwrap();
+    assert!(log.delivery(&f.writer, true)?.is_none());
+    assert!(log.fully_confirmed());
+    Ok(())
+}
