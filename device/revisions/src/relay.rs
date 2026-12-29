@@ -155,7 +155,9 @@ impl Connection {
                 req.header("prefer", CHANGE_WAIT)
                     .timeout(Duration::from_secs(15))
             } else {
-                req
+                // Advisory refreshes have no server-side wait. A dead
+                // connection must not block the next watch for a minute.
+                req.timeout(Duration::from_secs(6))
             };
             let (body, flags) = feed.response(req, 32 << 10).await?;
             accepted = wait && flags.wait;
