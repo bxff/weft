@@ -157,11 +157,16 @@ Run from the repository root. The first command needs only Bun and the installed
 ```sh
 bun run bench:ink:explore --seed 4 --runs 1000 --out /tmp/ink.json --coverage /tmp/branches.json
 bun run bench:ink:explore --gpu --seed 35 --runs 1000 --out /tmp/ink.json
+bun run bench:ink:explore --erasers --seed 19 --runs 1000 --out /tmp/eraser.json
 ```
 
 The explorer varies pen samples, colour, order and zoom. It tries single samples, repeated coordinates and points on either side of a tile edge. A drawing becomes a parent when it enters a new function, takes a new branch or reaches a new visit count range (1, 2–3, 4–7, …).
 
-Both explorers draw from 16 saved pen IDs. The ink test checks that it actually generates each of the 272 pen and colour pairs. The list is independent of the renderer. Otherwise removing support for a pen would also remove it from the test.
+The ink and text explorers draw from 16 saved pen IDs. The ink test checks that it actually generates each of the 272 pen and colour pairs. The list is independent of the renderer. Otherwise removing support for a pen would also remove it from the test.
+
+A saved Eraser (6) can uncover ink from a lower layer. Run `--erasers` to generate and reopen pages with nested groups, hidden marks and erasers on either side of a tile boundary. These pages use the worker. Run the WebGL check separately.
+
+Half the pages end with a straight eraser across the centre. For these, the explorer paints the page up to the point where the group began and checks that the centre pixel came back. The report counts these checks under `restored`. They can catch a missed erase even when two renderers share the same mistake.
 
 Three older pens can switch from solid ink to a texture halfway through a stroke. The public tests keep the original Paintbrush at speed 80 or below, Ballpoint at pressure 204 or above and Marker at speed 40 or below with pressure at least 230. The textured segments and both first-generation pencils require the device’s patterns. They are tested separately with local resources. The recorded tablet sheets retain their original pen choices.
 

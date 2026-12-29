@@ -11,6 +11,7 @@ const { values } = parseArgs({
   args: Bun.argv.slice(2),
   options: {
     gpu: { type: "boolean" },
+    erasers: { type: "boolean" },
     text: { type: "boolean" },
     fresh: { type: "boolean" },
     seed: { type: "string", default: "1" },
@@ -109,6 +110,10 @@ const { beginPaperProLayer, paperProTileSize, rasterizePaperProInk, progressiveP
 const { paintReturnedInk, returnSurface } = await import("../../src/lib/tldraw/return-ink");
 if (replay?.strokes.some(({ line, argb }) => !supportsPaperProStroke(line, argb)))
   throw Error("Unsupported replay stroke");
+const erasing = values.erasers || replay?.strokes.some(s => s.line.tool === Pen.ERASER);
+if (erasing && (textMode || values.gpu || replay?.gpu)) throw Error("Saved erasers use the ink worker. Omit --text and --gpu.");
+const erasers = erasing ? await import("./eraser-scenes") : undefined;
+let restored = 0;
 const { compiledInk } = await import("@weft/rm-ink/paper-pro/compiled");
 const paint = compiledInk(
   new WebAssembly.Module(
@@ -134,6 +139,15 @@ function check({ strokes, camera, pan }: Scene, frame?: TextFrame) {
         };
       }
     }
+  }
+  const probe = erasers?.restoredPixel({ strokes, camera });
+  if (probe) {
+    restored++;
+    const { start, left, top } = probe;
+    const index = (top * width + left) * 4;
+    const issue = compare("erased backdrop", rasterizePaperProInk(strokes.slice(0, start), camera),
+      expected.subarray(index, index + 4), { left, top, right: left + 1, bottom: top + 1 });
+    if (issue) return issue;
   }
   // A subpixel pan moves the ink. It must never move the tile's byte
   // addresses off the pixel grid. The compiled worker declines this view.
@@ -291,7 +305,7 @@ async function inspect(scene: Scene) {
 }
 
 async function run() {
-  const draw = explorer(seed),
+  const draw = erasers ? erasers.eraserExplorer(seed) : explorer(seed),
     corpus: Scene[] = [];
   resetHits();
   let covered = 0;
@@ -333,7 +347,7 @@ async function run() {
   }
   if (gpu && !gpuScenes) throw Error("No WebGL-eligible scenes");
   console.log(
-    replay ? "Replay matched" : JSON.stringify({ seed, runs, fresh: values.fresh, covered, ...functionSummary(), parents: corpus.length, gpuScenes }),
+    replay ? "Replay matched" : JSON.stringify({ seed, runs, fresh: values.fresh, covered, ...functionSummary(), parents: corpus.length, gpuScenes, restored: erasers ? restored : undefined }),
   );
 }
 async function runText(replay?: TextScene & Origin & { profile?: string }) {

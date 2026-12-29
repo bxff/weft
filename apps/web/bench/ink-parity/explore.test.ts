@@ -383,3 +383,33 @@ test("the guided explorer finds and reduces a discarded alpha plane", async () =
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30000);
+
+test("a saved eraser catches a missing restore shared by the reference and worker", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ink-eraser-"));
+  const file = join(dir, "failure.json"), preload = join(dir, "skip.ts");
+  try {
+    const args = ["--erasers", "--seed", "19", "--runs", "32"];
+    const intact = run(...args);
+    expect(intact.code, intact.err).toBe(0);
+    expect(JSON.parse(intact.out)).toMatchObject({ restored: 16, gpuScenes: 0 });
+    expect(run(...args, "--gpu").err).toContain("Saved erasers use the ink worker");
+    await Bun.write(preload, `
+      Bun.plugin({
+        name: "skip-restore",
+        setup(build) {
+          build.onLoad({ filter: /\\/paper-pro\\/eraser-stroke\\.ts$/ }, async ({ path }) => ({
+            loader: "ts",
+            contents: (await Bun.file(path).text()).replace(
+              "export function restoreLayer(", "export function restoreLayer() {} function skipped("),
+          }));
+        },
+      });`);
+    const trial = Bun.spawnSync([process.execPath, "--preload", preload, command, ...args, "--out", file]);
+    expect(trial.exitCode, trial.stderr.toString()).toBe(1);
+    expect(JSON.parse(trial.stderr.toString().split("\n")[0]!)).toMatchObject({ mode: "erased backdrop" });
+    expect((await Bun.file(file).json()).strokes.at(-1).line.tool).toBe(Pen.ERASER);
+    expect(run("--replay", file)).toMatchObject({ code: 0, out: "Replay matched" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);
