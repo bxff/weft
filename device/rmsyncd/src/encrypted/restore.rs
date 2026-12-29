@@ -9,6 +9,11 @@ use weft_revisions::catalogue::{complete, document_parent};
 #[derive(Debug)]
 pub(super) struct PendingDependency;
 
+pub(super) enum Installation {
+    CaptureExisting,
+    Installed(Option<Arc<File>>),
+}
+
 impl std::fmt::Display for PendingDependency {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("A native dependency is pending")
@@ -174,7 +179,7 @@ impl Notebook {
         local: Local<'_>,
         pin: &str,
         writer: &str,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Installation> {
         self.journal
             .lock()
             .unwrap()
@@ -187,7 +192,7 @@ impl Notebook {
         pin: &str,
         writer: &str,
         log: &mut Journal,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Installation> {
         if log.install_blocked() {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -225,7 +230,7 @@ impl Notebook {
                 owned(&folder, &marker, pin)?;
                 sync_directory(root)?;
             }
-            return Ok(false);
+            return Ok(Installation::CaptureExisting);
         }
         store.check_quiet(doc)?;
         // An unfamiliar file stays encrypted and pending. It is never a
@@ -253,7 +258,7 @@ impl Notebook {
             };
             targets.insert(key, path);
         }
-        let _published_folder = if absent(&folder)? {
+        let published_folder = if absent(&folder)? {
             for ext in ["content", "pagedata", "pdf", "epub"] {
                 if !absent(&root.join(format!("{doc}.{ext}")))? {
                     return Err(invalid());
@@ -347,7 +352,7 @@ impl Notebook {
             &files.get("metadata").ok_or_else(invalid)?.1,
         )?;
         // finish_restore syncs this rename after join has pinned this writer.
-        Ok(true)
+        Ok(Installation::Installed(published_folder))
     }
 
     pub(super) async fn finish_restore(

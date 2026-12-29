@@ -1119,14 +1119,24 @@ impl Notebook {
                     first: None,
                 }
             };
-            if (!joined || staged) && !self.restore_missing(local, &pins.selected, writer)? {
-                self.capture(local, Some(&mut pins))?;
-            }
-            Ok::<_, io::Error>(Some(pins.selected))
+            let published = if !joined || staged {
+                match self.restore_missing(local, &pins.selected, writer)? {
+                    restore::Installation::CaptureExisting => {
+                        self.capture(local, Some(&mut pins))?;
+                        None
+                    }
+                    restore::Installation::Installed(folder) => folder,
+                }
+            } else {
+                None
+            };
+            Ok::<_, io::Error>(Some((pins.selected, published)))
         })?;
         drop(slot);
         local.verify_document(&self.document)?;
-        let Some(selected) = selected else {
+        // The folder rename can reach the watcher after the files are
+        // installed. Hold the exact descriptor through the reload receipt.
+        let Some((selected, _published_folder)) = selected else {
             return Ok(Join::AwaitingReceipt);
         };
         self.finish_restore(local.state, writer, &selected).await?;

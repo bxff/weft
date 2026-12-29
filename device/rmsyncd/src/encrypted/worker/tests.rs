@@ -153,6 +153,57 @@ impl Fixture {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_folder_rename_at_enrollment_handoff() -> io::Result<()> {
+    use std::sync::atomic::AtomicBool;
+    for interrupted in [false, true] {
+        let mut f = Fixture::new()?;
+        let root = tempfile::tempdir()?;
+        f.state.store = Store::new(root.path().canonicalize()?).with_stock_index();
+        let pin = f
+            .book
+            .journal
+            .lock()
+            .unwrap()
+            .head(&f.book.library)
+            .unwrap();
+        let writer = "03".repeat(16);
+        let store = &f.state.store;
+        let observed = AtomicBool::new(false);
+        let verify = || {
+            // Join checks ownership again after install_files has published
+            // metadata and returned, before asking the editor to reload.
+            if !root.path().join(format!("{DOC}.metadata")).exists() {
+                return true;
+            }
+            observed.store(true, Release);
+            if !store.published_event(Path::new(DOC)) {
+                store.native_write(DOC);
+            }
+            !interrupted
+        };
+        let local = Local {
+            state: &f.state,
+            writer: Some(&writer),
+            stock: Some(&verify),
+            wake: &f.signal.wake,
+            deliver: true,
+        };
+        let joined = f.book.join_state(local, &pin, false).await;
+        assert!(observed.load(Acquire));
+        assert!(
+            store.quiet_in(DOC).is_none(),
+            "our own delayed folder rename paused enrollment"
+        );
+        assert!(!store.published_event(Path::new(DOC)));
+        assert_eq!(joined.is_err(), interrupted);
+        let marker = root.path().join(DOC).join(format!(".weft-enroll-{writer}"));
+        assert_eq!(marker.exists(), interrupted);
+        assert!(fs::read(f.page())? == f.projection);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn privacy_and_free_changes_interrupt_idle_work_without_queuing_retries() -> io::Result<()> {
     let f = Fixture::new()?;
