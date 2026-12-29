@@ -302,6 +302,7 @@ export interface NotebookPage {
     templates?: {
         current: string
         readOnly?: boolean
+        published?: boolean
         load(): Promise<Uint8Array | undefined>
         pick(name: string): void
         changed?: (name: string) => void
