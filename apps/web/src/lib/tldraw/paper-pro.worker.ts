@@ -171,7 +171,7 @@ async function paintNotes(text: NotesTextPaint, camera: NotesCamera, retain?: { 
     }).sort((a, b) => a.tileY - b.tileY || a.tileX - b.tileX || Number(a.marker) - Number(b.marker))
     const boxes = text.boxes.map(box => ({
         x: baseX + box.x * scale, y: baseY + box.y * scale, size: box.size * scale,
-        checked: box.checked, height: box.height === undefined ? undefined : box.height * scale,
+        scriptBox: box.scriptBox, checked: box.checked, height: box.height === undefined ? undefined : box.height * scale,
     }))
     const captured = camera.facePhases
     const activeFaces = captured && new Set(text.glyphs.map(glyph => glyph.font))
@@ -179,7 +179,7 @@ async function paintNotes(text: NotesTextPaint, camera: NotesCamera, retain?: { 
         Object.entries(captured).filter(([font]) => activeFaces?.has(font)),
     )
     const raster = await rasterizer({
-        rows, fitRows, boxes, textOrigin, camera, w: width, h: height, scale, retain,
+        rows, fitRows, boxes, missingGlyphs: text.raster.missingGlyphs, textOrigin, camera, w: width, h: height, scale, retain,
         measuredGlyphPhases: phases ?? {},
     })
     if (raster.frame && text.browserGlyphs.length) await drawBrowserGlyphs(raster.frame, text, baseX, baseY, scale)

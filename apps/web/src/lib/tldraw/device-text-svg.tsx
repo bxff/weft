@@ -144,7 +144,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
         const m = metricsFor(style, sizeCode, indentLevel)
         const xStart = m.indentInk > 0 ? m.indentInk : DEVICE_TEXT_LEFT_MARGIN_INK
         const marker = markerText(style, counters, m.marker?.glyph)
-        for (const { i: li, from, to, penEnd, runs } of positionedRows(spans, m, para.lineStarts, measure)) {
+        for (const { i: li, from, to, penEnd, runs } of positionedRows(spans, m, para.lineStarts, measure, widthInk)) {
             const { top, baseline: y, height } = lineBox(para, li)
             const lastGlyphEnd = xStart + para.lineWidthsInk[li]!
             const sl: SvgLine = {

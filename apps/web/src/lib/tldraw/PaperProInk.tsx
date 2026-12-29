@@ -9,6 +9,7 @@ import { notesRasterSetup, prepareNotesTextPaint, sameNotesPaint, type NotesText
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
 
 import { inkPlacement, viewportCamera } from './ink-camera-placement'
+import { needsTextPaint } from './ink-over-text'
 import { RetainedSceneInk } from './RetainedSceneInk'
 
 export function PaperProInk({ controller, confirmedBlank }: { controller: StudioController; confirmedBlank: boolean }) {
@@ -18,11 +19,7 @@ export function PaperProInk({ controller, confirmedBlank }: { controller: Studio
     const needsNotes = useValue('Native text paint on this page', () => {
         if (!notesRasterSetup()) return false
         const shape = editor.getShape('shape:device-text' as TLShapeId)
-        return shape?.type === 'device-text' && shape.props.richText.content.some(node => {
-            if (!node || typeof node !== 'object' || !('type' in node)) return true
-            if (node.type !== 'paragraph' && node.type !== 'heading') return true
-            return 'content' in node && (!Array.isArray(node.content) || node.content.length > 0)
-        })
+        return shape?.type === 'device-text' && needsTextPaint(shape.props.richText)
     }, [editor])
     useLayoutEffect(() => {
         // Keep the worker after the first rendered text, including when the last glyph is deleted.

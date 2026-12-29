@@ -1,10 +1,11 @@
 import { Schema } from 'effect'
 import { encode } from 'fast-png'
 import type { Notebook } from '../../../device/revisions/client'
-import { crdtIdKey, PenColor, type SceneItem } from '../../../packages/rm-format/src/index'
-import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk } from '../../../packages/rm-ink/src/paper-pro'
+import { crdtIdKey, END_MARKER, linearizeRootText, parseStyleExtra, PenColor, type SceneItem } from '../../../packages/rm-format/src/index'
+import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk, supportsPaperProStroke } from '../../../packages/rm-ink/src/paper-pro'
 import { notebookPaper, notebookWidth } from '../../../packages/rm-ink/src/sheet'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
+import { requireTextLayout } from '../../../packages/sync-engine/src/page-text'
 import { layerKey, RefResolver } from '../../../packages/sync-engine/src/refs'
 import { itemRefKey } from '../../../packages/sync-engine/src/types'
 import { matchesProjection, shapeDetails } from './shapes'
@@ -51,6 +52,25 @@ function geometry({ doc, source }: Page, inkBounds: Bounds | null, images: Bound
         width: size(fit.right - fit.left), height: size(fit.bottom - fit.top), scale }
     return { centered: true, bounds, paperSize, inkBounds, paintBounds, defaultViewport,
         source: background && { type: background.docType, fileIndex: background.fileIndex, zoom: background.zoom } }
+}
+
+// A list or checkbox can paint before any characters have been typed.
+// Ignore stale styles on deleted rows and honour the first active selector.
+function omittedText(doc: Page['doc']) {
+    if (!doc.rootTextBlock) return false
+    const text = requireTextLayout(doc, true)
+    if (!text || text.items.entries().some(([, value]) => typeof value === 'string' && value.trim())) return true
+    if (!text.styles.size) return false
+    const markers = (id: typeof END_MARKER) => {
+        const style = text.styles.get(crdtIdKey(id))
+        if (!style) return false
+        for (const [key, value] of parseStyleExtra(style.extra)) {
+            if (key === 3) return true
+            if (key === 2 && value >= 1 && value <= 3) return false
+        }
+        return style.value >= 4 && style.value <= 11
+    }
+    return markers(END_MARKER) || linearizeRootText(text).some(p => markers(p.startId))
 }
 
 // Author slots can change on every replay. Expose portable references, even on
@@ -132,13 +152,17 @@ export function scene(page: Page) {
             const shapeId = ref ? owned.get(itemRefKey(ref)) : undefined
             // Moving appends a v2 line. Floating samples and opaque extensions
             // cannot safely be converted. Keep them inspectable and protected.
-            const supported = supportsPaperProInk(line.tool, line.color, argb)
+            const supported = supportsPaperProStroke(line, argb)
             // Only tag 8 (two-byte tag plus uint32) is understood. Never
             // treat trailing data or a projected object as custom native ink.
             const custom = line.color === PenColor.HIGHLIGHT && argb !== undefined &&
                 block?.extraValueData.length === 6 && shapeId === undefined
-            const writable = layer.editable && layer.visible && !!ref && !linked.has(id) && supported &&
-                block?.version.current === 2 && !block.extraData.length && (!block.extraValueData.length || custom)
+            // A legacy nib can draw here but require a device mask after a move.
+            // Only offer editing when support is independent of the samples.
+            const writable = layer.editable && layer.visible && !!ref && !linked.has(id) &&
+                supportsPaperProInk(line.tool, line.color, argb) &&
+                block?.version.current === 2 && !block.extraData.length &&
+                (line.color === PenColor.HIGHLIGHT ? custom : !block.extraValueData.length)
             const editable = writable && shapeId === undefined
             if (!writable && shapeId !== undefined) protectedIds.add(shapeId)
             let bounds: Bounds | null = null
@@ -196,8 +220,7 @@ export function scene(page: Page) {
     })
     // Replayed overlays are keyed by shape ID. Match the actual paint order.
     shapes.sort((a, b) => (order.get(a.strokeIds[0]!) ?? strokes.length) - (order.get(b.strokeIds[0]!) ?? strokes.length))
-    if (tree.rootText?.items.entries().some(([, value]) => typeof value === 'string' && value.trim()))
-        omit('Native typed text omitted.')
+    if (omittedText(doc)) omit('Native typed text omitted.')
     if (source && source.fileIndex !== null) omit(source.docType === 'pdf' ? 'PDF background omitted.' : 'EPUB background omitted.')
     if (template && template !== 'Blank') omit('Paper template omitted.')
     if (doc.blocks.some(b => b.type === 'raw')) omit('Unrecognized native blocks omitted.')

@@ -11,6 +11,7 @@ import {
 } from '@weft/rm-format'
 import type { LocalOp } from '@weft/sync-engine'
 import { applyOps } from '../../../../../packages/sync-engine/src/apply-ops'
+import { needsTextPaint } from './ink-over-text'
 import { StudioController } from './controller'
 import { displayParagraphs } from './text-anchor-layout'
 import { buildSvgLines } from './device-text-svg'
@@ -53,6 +54,27 @@ test('an empty column uses its stored first style before and after the first key
         insertText(doc, null, 'A', { authorUuid })
         const filled = rows(RmDocument.parse(doc.serialize()))[0]!
         expect([filled.y, filled.runs[0]!.xs[0], filled.marker?.text]).toEqual([baseline, x, marker])
+    }
+})
+
+test('a checkbox without a label still needs a text layer below the ink', () => {
+    for (const [style, size, paints] of [
+        [1, undefined, false], [2, undefined, false], [4, undefined, true],
+        [6, undefined, true], [7, undefined, true], [8, undefined, true], [9, undefined, true],
+        [7, 1, false],
+    ] as const) {
+        const page = RmDocument.empty(authorUuid)
+        createRootText(page)
+        setParagraphStyle(page, END_MARKER, style, { authorUuid, extra: encodeStyleExtra({ size }) })
+        const document = RmDocument.parse(page.serialize())
+        const richText = paragraphsToRichText(displayParagraphs(document.rootTextBlock!.text))
+        const shape = { id: 'shape:device-text', type: 'device-text', opacity: 1, props: { richText }, meta: {} }
+        const controller = Object.assign(Object.create(StudioController.prototype), {
+            session: { document }, inkShapes: new Map(), nativeColors: () => new Map(), isLayerHidden: () => false,
+            editor: { getCurrentPageShapesSorted: () => [shape], getRenderingShapes: () => [{ id: shape.id, index: 5 }] },
+        })
+        expect(needsTextPaint(richText)).toBe(paints)
+        expect(controller.paperProInkScene(true)?.textZIndex).toBe(paints ? 5 : undefined)
     }
 })
 

@@ -3,7 +3,21 @@ import { RM_SCALE } from '@weft/rm-ink'
 import { viewerInkColor, type NativeStroke } from '@weft/rm-ink/paper-pro'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
 import { notesPaintLines } from './device-text-svg'
-import { columnWidthInk } from './text-metrics'
+import { columnWidthInk, metricsFor } from './text-metrics'
+
+// Worker selection and ink ordering must agree on which columns paint.
+// Blank headings may retain an earlier checkbox style hidden by their size.
+export function needsTextPaint(richText: DeviceTextShape['props']['richText']) {
+    return richText.content.some(node => {
+        if (!node || typeof node !== 'object' || !('type' in node)) return true
+        if (node.type !== 'paragraph' && node.type !== 'heading') return true
+        if ('content' in node && (!Array.isArray(node.content) || node.content.length)) return true
+        const attrs = 'attrs' in node ? node.attrs : null
+        if (node.type !== 'paragraph' || !attrs || typeof attrs !== 'object' || !('deviceStyle' in attrs)) return false
+        const style = metricsFor(Number(attrs.deviceStyle))
+        return !!(style.checkbox || style.marker)
+    })
+}
 
 const bands = new WeakMap<DeviceTextShape, {top: number; bottom: number}>()
 

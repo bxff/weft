@@ -3,9 +3,9 @@
  * ink and apply as LocalOps. Journal refreshes use mergeRemoteChanges.
  */
 
-import { sheetScaleOverText } from './ink-over-text'
+import { needsTextPaint, sheetScaleOverText } from './ink-over-text'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
-import { placeNativeLine, readViewerInkArgb, paperProMaskColor, supportsPaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
+import { placeNativeLine, readViewerInkArgb, paperProMaskColor, supportsPaperProStroke, type NativeStroke } from '@weft/rm-ink/paper-pro'
 
 import {
     AssetRecordType,
@@ -73,6 +73,7 @@ import {
     paragraphStyleShadows,
     encodeStyleExtra,
     END_MARKER,
+    ROOT_ID,
     Pen,
     PenColor,
     type Line,
@@ -116,6 +117,17 @@ import { atom, getPointsFromDrawSegments, react } from 'tldraw'
 import { bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
 type InitialInk = [CrdtId, SceneItem][]
+
+// Resolve repeated visibility records before applying an ancestor's mask.
+// Most pages contain no hidden groups and need no extra tree.
+function hiddenGroups(doc: RmDocument) {
+    const candidates: CrdtId[] = []
+    for (const block of doc.blocks) {
+        if (block.type === 'treeNode' && !block.visible.value) candidates.push(block.nodeId)
+    }
+    const tree = candidates.length ? doc.tree() : undefined
+    return new Set(candidates.filter(id => tree?.get(id)?.visible?.value === false).map(crdtIdKey))
+}
 
 // A frame callback runs before paint. Start the next store transaction
 // after paint, with a deadline for throttled or hidden tabs.
@@ -874,7 +886,7 @@ export class StudioController {
     private async stageInitialInk(): Promise<InitialInk | undefined> {
         const doc = this.session.document
         if (this.editor.getCurrentPageShapeIds().size || this.session.currentOverlay.shapes.some(s => s.kind === 'group') ||
-            doc.layers().some(layer => !layer.visible)) return
+            hiddenGroups(doc).size) return
         const view = this.session.viewKey
         const current = () => !this.disposed && this.opts.notebook.current() && this.session.viewKey === view
         await yieldForPaint()
@@ -1366,12 +1378,7 @@ export class StudioController {
                 if (shape.meta.rmBrush) return
                 // Blank paragraph and heading records carry native ink anchors even
                 // when the column has no glyphs, list markers or other paint.
-                if (shape.type === 'device-text' &&
-                    shape.props.richText.content.every(node => {
-                        if (!node || typeof node !== 'object' || !('type' in node)) return false
-                        if (node.type !== 'paragraph' && node.type !== 'heading') return false
-                        return !('content' in node) || (Array.isArray(node.content) && !node.content.length)
-                    })) continue
+                if (shape.type === 'device-text' && !needsTextPaint(shape.props.richText)) continue
                 if (shape.type === 'device-text' && !firstInk) {
                     textBelow = shape
                     continue
@@ -1383,7 +1390,7 @@ export class StudioController {
             if (aboveInk || shape.type !== 'draw' || !isPageId(shape.parentId) || shape.opacity !== 1 ||
                 shape.rotation || shape.props.scaleX !== 1 || shape.props.scaleY !== 1 || shape.props.scale !== 1) return
             const argb = colors.get(key)
-            if (!supportsPaperProInk(line.tool, line.color, argb)) return
+            if (!supportsPaperProStroke(line, argb)) return
             firstInk ??= shape.id
             const origin = this.inkShapeOff.get(key)
             if (origin?.x === undefined || origin.y === undefined) return
@@ -2888,7 +2895,9 @@ export class StudioController {
                 if (id) this.detachedInk.add(id)
             }
         }
-        this.hasHiddenLayers = layers.some(layer => !layer.visible)
+        const hidden = hiddenGroups(doc)
+        const rootHidden = hidden.has(crdtIdKey(ROOT_ID))
+        this.hasHiddenLayers = hidden.size > 0
         this.multiLayer = layers.length > 1
         if (!this.hasHiddenLayers && layers.length < 2) {
             this.overlayLayers.clear()
@@ -2933,19 +2942,21 @@ export class StudioController {
             const parent = pending.pop()!
             for (const group of children.get(parent) ?? []) {
                 if (owners.has(group)) continue
-                owners.set(group, owners.get(parent)!)
+                const owner = owners.get(parent)!
+                owners.set(group, hidden.has(group) ? { ...owner, visible: false } : owner)
                 pending.push(group)
             }
         }
         const masked = new Set<TLShapeId>()
         const layerOf = (key: string) => owners.get(parentOf.get(key) ?? '')
         for (const [key, id] of this.inkShapes) {
-            if (layerOf(key)?.visible === false) masked.add(id)
+            if (rootHidden || layerOf(key)?.visible === false) masked.add(id)
         }
         // An overlay edit can replace all of its native parts together.
         for (const shape of this.session.currentOverlay.shapes) {
             // Refresh live placements, leaving erased shapes for local Undo.
             this.overlayLayers.delete(shape.shapeId)
+            if (rootHidden) masked.add(shape.shapeId as TLShapeId)
             for (const part of shape.rendered) for (const item of part.items) {
                 const owner = layerOf(itemRefKey(item))
                 if (!owner) continue

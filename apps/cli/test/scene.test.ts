@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Schema } from 'effect'
 import { decode } from 'fast-png'
-import { DataStream, Pen, PenColor, TagType } from '../../../packages/rm-format/src/index'
+import { createRootText, DataStream, encodeStyleExtra, END_MARKER, Pen, PenColor, RmDocument, setParagraphStyle, TagType } from '../../../packages/rm-format/src/index'
 import { RefResolver } from '../../../packages/sync-engine/src/refs'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
 import { parseTextPage } from '../../../packages/sync-engine/src/page-text'
@@ -87,6 +87,24 @@ test('a detached projection stays protected and legacy browser coordinates are u
     expect(current.strokes[1]!.editable).toBe(true)
 })
 
+test('a native list marker can be the only visible content in a text column', () => {
+    const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
+    for (const [style, indent, size, marker] of [
+        [1, undefined, undefined, false], [2, undefined, undefined, false],
+        [4, undefined, undefined, true], [6, undefined, undefined, true], [9, undefined, undefined, true],
+        [10, undefined, undefined, true], [1, 0, undefined, true], [7, undefined, 1, false],
+    ] as const) {
+        const page = RmDocument.empty(authorUuid)
+        createRootText(page)
+        setParagraphStyle(page, END_MARKER, style, { authorUuid, indent, extra: encodeStyleExtra({ size }) })
+        const doc = parseTextPage(page.serialize(), true)
+        const result = render({ doc, overlay: { shapes: [] }, source: undefined, template: 'Blank' },
+            { x: -468, y: 234, width: 128, height: 90, scale: 1 })
+        expect(result.complete).toBe(!marker)
+        expect(result.warnings).toEqual(marker ? ['Native typed text omitted.'] : [])
+    }
+})
+
 test('text, template, unsupported ink and opaque records do not silently become editable ink', async () => {
     const typed = await fixture('ferrari-text-sizes-numbered')
     const text = render({ ...typed, template: 'Grid' }, { x: 0, y: 0, width: 32, height: 32, scale: 1 })
@@ -118,13 +136,26 @@ test('only a complete standalone custom color field can be moved as native ink',
     block.line.color = PenColor.HIGHLIGHT
     block.extraValueData = tag
     expect(scene(page).strokes[0]).toMatchObject({ editable: true, argb: 0x80aabbcc })
-    for (const extra of [tag.subarray(0, 5), new Uint8Array([...tag, 1]), new Uint8Array(6)]) {
+    for (const extra of [new Uint8Array(), tag.subarray(0, 5), new Uint8Array([...tag, 1]), new Uint8Array(6)]) {
         block.extraValueData = extra
         expect(scene(page).strokes[0]!.editable).toBe(false)
     }
     block.extraValueData = tag
     block.line.color = PenColor.BLACK
     expect(scene(page).strokes[0]!.editable).toBe(false)
+})
+
+test('an older solid line can be previewed while a textured segment requires a private mask', async () => {
+    const page = await fixture()
+    const first = scene(page).strokes[0]!
+    const block = page.doc.findLineItem(new RefResolver(page.doc).toId(first.ref!)!)
+    if (block?.type !== 'sceneLineItem' || !block.line) throw Error('Missing line')
+    block.line.tool = Pen.BALLPOINT_1
+    for (const p of block.line.points) p.pressure = 204
+    expect(scene(page).omitted).toBe(0)
+    expect(scene(page).strokes[0]!.editable).toBe(false)
+    block.line.points[1]!.pressure--
+    expect(scene(page).omitted).toBe(1)
 })
 
 test('a very tall page warns if the bounded overview clips visible ink', async () => {
