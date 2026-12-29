@@ -92,7 +92,7 @@ Try removing the first line of a paragraph, keeping the same column width and te
 
 One of the first failures we found this way was a line that measured `206.85000000000014` units with the previous line present and `206.84999999999997` without it. Both round to 206.85. The example with 日 shows how a difference that small can move a pencil stroke.
 
-Our [fuzzer](https://github.com/bxff/weft/blob/ccb6e6459e33c6285d8555a5e0a5667cf0d2c66b/apps/web/bench/ink-parity/text-history.ts) tries this on every paragraph that wraps. It also edits two copies of the page. It might paste a word into one and type it a character at a time into the other. It saves and reopens the second copy after each edit. Along the way it can change the font size, move the column or erase the character a stroke follows.
+Our [fuzzer](https://github.com/bxff/weft/blob/ccb6e6459e33c6285d8555a5e0a5667cf0d2c66b/apps/web/bench/ink-parity/text-history.ts) tries this when removing the first line leaves the same shaping context and the same places to break a line. It also edits two copies of the page. It might paste a word into one and type it a character at a time into the other. It saves and reopens the second copy after each edit. Along the way it can change the font size, move the column or erase the character a stroke follows.
 
 We keep the whole sequence of edits the first time we reach a branch in the code. We also [count visits](https://github.com/bxff/weft/blob/ccb6e6459e33c6285d8555a5e0a5667cf0d2c66b/apps/web/bench/ink-parity/feedback.ts). A paragraph that wraps twice can be worth keeping even if we’ve already seen one that wraps once. The fuzzer picks from these sequences and adds, drops or reorders edits.
 
@@ -132,6 +132,26 @@ You can [save the histories and their pages](https://github.com/bxff/weft/blob/7
 bun run bench:ink:explore --text --seed 44761 --runs 80 --pages /tmp/ink-pages
 bun run bench:ink:explore --replay /tmp/ink-pages/000002.json
 ```
+
+## Turn the page and come back
+
+We opened 83 pages on the Paper Pro and walked back through them in reverse order. With the tablet fonts loaded locally, the browser matched all 83 pages going forward. On the way back it missed three.
+
+We moved those three pages to the middle of another notebook. All three matched. Now a different page was off by 141 pixels.
+
+What the four pages had in common was the turn. Open A, go to B and turn straight back to A. Now try A, B, C, B, A. On the last visit to A you can get a different picture. The pen samples in the file are identical.
+
+We drew a stroke across the edge of a text column and moved the column. The part of the stroke that changed moved with the edge. We could reproduce the difference by [painting the column separately](https://github.com/bxff/weft/blob/3e11b30f333598000bf81abc40ce35781c0b2c1b/apps/web/src/lib/tldraw/return-ink.ts) on the immediate turn back.
+
+On one page the first sample of a brush stroke lands at x = 689 on the screen. The tile we usually draw it on starts at −6. That puts the sample 695 pixels into the tile. The text column starts at 626, so the same sample lies just 63 pixels into the column. We use those local coordinates to look up the brush texture. The stroke stays put and the grain changes.
+
+Our first try fixed the brush and broke five pencil strokes. The pencil keeps its own starting point for the grain. In [the small test](https://github.com/bxff/weft/blob/3e11b30f333598000bf81abc40ce35781c0b2c1b/apps/web/src/lib/tldraw/return-ink.test.ts), all 141 pixels that change belong to the brush. You can run it at [this revision](https://github.com/bxff/weft/tree/3e11b30f333598000bf81abc40ce35781c0b2c1b) without the tablet fonts.
+
+```sh
+bun test apps/web/src/lib/tldraw/return-ink.test.ts
+```
+
+We kept the order of the visits in the benchmark. Across 16 runs we turned straight back 118 times. The tablet changed the image on 113 of those turns. With the private fonts the browser matched the measured part of the page on all 435 visits, including the five turns where nothing changed. We measured settled pages in landscape at 1× on Paper Pro 3.29.1.0 and left out the toolbar.
 
 ## The missing italics
 
