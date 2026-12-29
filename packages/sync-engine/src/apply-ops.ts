@@ -232,6 +232,14 @@ export function sameEditInputs(before: Inputs, after: Inputs, ops: LocalOp[]) {
     return sameBytes(inputs(before.doc), inputs(after.doc))
 }
 
+// The exact writer and preview use the same in-memory plan, including
+// when every move cancels and the operation list is empty. Check the
+// original demand on every allocation attempt without persisting a no-op.
+const foldedMoveClocks = new WeakMap<LocalOp[], number>()
+export function guardFoldedMoves(ops: LocalOp[], count: number) {
+    foldedMoveClocks.set(ops, count)
+}
+
 export function applyOps(
     doc: RmDocument,
     overlay: OverlayDocument,
@@ -239,6 +247,14 @@ export function applyOps(
     opts: ApplyOptions,
 ): ApplyResult {
     doc.assertWritable()
+    const clocks = foldedMoveClocks.get(ops)
+    if (clocks !== undefined) {
+        // Even a detached shape can name the writer's next placement.
+        if (overlay.shapes.length) throw Error('Native stroke ownership changed')
+        const probe = doc.forkForInkEdits()
+        if (opts.clockFloor !== undefined) probe.reserveThrough(opts.clockFloor)
+        probe.nextId(opts.authorUuid, clocks)
+    }
     const usesDefault = ops.some(op => (op.type === 'upsert-shape' || op.type === 'paste-ink' ||
         op.type === 'insert-image') && !op.layer && !('onNewLayer' in op && op.onNewLayer))
     const parent = usesDefault ? doc.defaultLayerId() : null
