@@ -874,3 +874,5 @@ fn compact_retirements_preserve_gaps_authors_and_releases() {
     }
     assert!(removed.0.is_empty());
 }
+
+mod motion;

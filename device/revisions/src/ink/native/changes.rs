@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 
 mod items;
+mod motion;
+pub(crate) use motion::{Series, Shift, Trace, Translation};
 mod restore;
 pub use restore::native_restore;
 #[cfg(test)]

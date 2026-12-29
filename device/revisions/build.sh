@@ -20,6 +20,11 @@ if [ "$(wasm-bindgen --version 2>/dev/null || true)" != "wasm-bindgen $version" 
 fi
 
 output=${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}
-cargo rustc --lib --crate-type cdylib --locked --release -p weft-revisions --target "$target" --target-dir "$output"
+case "${1-}" in
+  "") set -- ;;
+  --test-compact-moves) set -- --features compact-moves ;;
+  *) echo "Unknown browser build option" >&2; exit 1 ;;
+esac
+cargo rustc --lib --crate-type cdylib --locked --release -p weft-revisions --target "$target" --target-dir "$output" "$@"
 "$bindgen" "$output/$target/release/weft_revisions.wasm" \
   --target web --out-dir target/revisions

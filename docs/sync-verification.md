@@ -1,5 +1,7 @@
 # Where a save can get stuck
 
+Read [When an exception makes every save more expensive](common-path-costs.md) alongside these checks. A correct result can still take minutes if every small edit repeats the work of a full import or recovery.
+
 A browser label once reached the relay with every stroke intact. The tablet had newer handwriting, but its `.tree` file still named an older version of the page. The installer wouldn't replace a page it couldn't account for. Replaying the page merge a million times would have missed the failure. The first test ended before the installer ran.
 
 Four tests ask different questions about a save. They use separate fixtures.

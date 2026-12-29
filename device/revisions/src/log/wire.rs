@@ -1,8 +1,10 @@
 //! Only routing, signed commitments and ciphertext are exposed. A save's
 //! commitment stays fixed when an unlocked client replaces its packaging.
+mod motion;
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+pub(super) use motion::{Cache as DrawingCache, Opening as DrawingOpening};
 use serde::de::DeserializeOwned;
 
 pub type Objects = BTreeMap<String, Vec<u8>>;
@@ -115,11 +117,14 @@ pub(super) fn compress(input: &[u8]) -> R<Vec<u8>> {
     Ok([&[0u8][..], input].concat())
 }
 pub(super) fn expand(packed: &[u8]) -> R<Vec<u8>> {
+    expand_limit(packed, MAX_SAVES_BYTES)
+}
+fn expand_limit(packed: &[u8], limit: usize) -> R<Vec<u8>> {
     match packed {
-        [0, bytes @ ..] if bytes.len() <= MAX_SAVES_BYTES => Ok(bytes.to_vec()),
+        [0, bytes @ ..] if bytes.len() <= limit => Ok(bytes.to_vec()),
         [1, p @ ..] if p.len() >= 4 => {
             let size = u32::from_le_bytes(p[..4].try_into().unwrap()) as usize;
-            if size > MAX_SAVES_BYTES || size > p.len().saturating_mul(256) {
+            if size > limit || size > p.len().saturating_mul(256) {
                 return Err(INVALID);
             }
             lz4_flex::decompress(&p[4..], size)
@@ -297,6 +302,9 @@ impl Log {
 enum Frame {
     Inline(#[serde(with = "serde_bytes")] Vec<u8>),
     Indirect(Chunks),
+    // Both refer to the sole file in the signed object list.
+    Motion(#[serde(with = "serde_bytes")] Vec<u8>),
+    Drawing,
 }
 
 pub(super) fn frame(
@@ -306,12 +314,16 @@ pub(super) fn frame(
     objects: &mut Objects,
 ) -> R<Vec<u8>> {
     let packed = compress(value)?;
-    let frame = if packed.len() <= PIECE {
+    let frame = pack(vault, packed, objects)?;
+    vault.encrypt(Kind::Revision, &encode(&frame)?, binding)
+}
+
+fn pack(vault: &Vault, packed: Vec<u8>, objects: &mut Objects) -> R<Frame> {
+    Ok(if packed.len() <= PIECE {
         Frame::Inline(packed)
     } else {
         Frame::Indirect(Chunks::store(vault, "weft/frame/3", &packed, objects)?)
-    };
-    vault.encrypt(Kind::Revision, &encode(&frame)?, binding)
+    })
 }
 pub(super) fn unframe(
     vault: &Vault,
@@ -319,16 +331,23 @@ pub(super) fn unframe(
     sealed: &[u8],
     objects: &Objects,
 ) -> R<(Vec<u8>, Vec<String>)> {
-    unframe_with(vault, binding, sealed, |id| {
-        objects.get(id).cloned().ok_or(MISSING)
-    })
+    unframe_with(
+        vault,
+        binding,
+        sealed,
+        &[],
+        |id| objects.get(id).cloned().ok_or(MISSING),
+        &mut motion::Opening::default(),
+    )
 }
 
 fn unframe_with(
     vault: &Vault,
     binding: &str,
     sealed: &[u8],
-    fetch: impl FnMut(&str) -> R<Vec<u8>>,
+    files: &[String],
+    mut fetch: impl FnMut(&str) -> R<Vec<u8>>,
+    opening: &mut motion::Opening,
 ) -> R<(Vec<u8>, Vec<String>)> {
     let bytes = vault.decrypt(Kind::Revision, sealed, binding)?;
     match decode(&bytes)? {
@@ -336,6 +355,17 @@ fn unframe_with(
         Frame::Indirect(chunks) => {
             let raw = chunks.read(vault, "weft/frame/3", fetch)?;
             Ok((expand(&raw)?, chunks.ids))
+        }
+        frame @ (Frame::Motion(_) | Frame::Drawing) => {
+            let [id] = files else {
+                return Err(INVALID);
+            };
+            let patch = match frame {
+                Frame::Motion(bytes) => Some(bytes),
+                _ => None,
+            };
+            let bytes = opening.unpack(vault, id, fetch(id)?, patch)?;
+            Ok((bytes, vec![id.clone()]))
         }
     }
 }
@@ -388,7 +418,7 @@ impl Save {
         )
     }
     pub(super) fn wrap(
-        vault: &Vault,
+        log: &Log,
         ctx: WriteContext<'_>,
         head: &Header,
         data: &[u8],
@@ -404,7 +434,7 @@ impl Save {
         if !(1..=MAX_SEQ).contains(&seq) {
             return Err(INVALID);
         }
-        let scope = hex::encode(vault.scope);
+        let scope = log.scope();
         let who = writer(seed);
         let mut save = Self {
             writer: who.clone(),
@@ -419,29 +449,46 @@ impl Save {
             objects: refs,
         };
         save.signature = sign(seed, &save.origin(&scope));
-        save.package(vault, seed, generation, head, data, objects)
+        save.package(log, seed, head, data, objects, None)
     }
 
     pub(super) fn package(
         mut self,
-        vault: &Vault,
+        log: &Log,
         seed: &[u8; 32],
-        generation: u32,
         head: &Header,
         data: &[u8],
         mut objects: Objects,
+        prior: Option<DrawingOpening>,
     ) -> R<Package> {
-        let scope = hex::encode(vault.scope);
+        let vault = &log.vault;
+        let scope = log.scope();
         self.sealer = writer(seed);
-        self.generation = generation;
         let raw = encode(head)?;
-        if self.commitment != Vault::id(&raw)
-            || head.digest != decode::<Body>(data)?.digest(data)?
-        {
+        let mut body = decode::<Body>(data)?;
+        if self.commitment != Vault::id(&raw) || head.digest != body.digest(data)? {
             return Err(INVALID);
         }
         let h = vault.encrypt(Kind::Revision, &raw, &self.header_key(&scope))?;
-        let b = frame(vault, &self.body_key(&scope), data, &mut objects)?;
+        let binding = self.body_key(&scope);
+        let compact = if let Some(opening) = prior {
+            opening.reseal(log, self.generation, &mut objects)?
+        } else if cfg!(feature = "compact-moves") && head.kind == "edit" && objects.is_empty() {
+            Some(motion::package(
+                log,
+                self.generation,
+                &body,
+                data,
+                &mut objects,
+            )?)
+        } else {
+            None
+        };
+        let b = if let Some(packed) = compact {
+            vault.encrypt(Kind::Revision, &encode(&packed)?, &binding)?
+        } else {
+            frame(vault, &binding, data, &mut objects)?
+        };
         self.objects.extend(objects.keys().cloned());
         self.objects.sort_unstable();
         self.objects.dedup();
@@ -472,13 +519,18 @@ impl Save {
         Ok(h)
     }
     pub(super) fn open(&self, vault: &Vault, objects: &Objects) -> R<(Header, Body, Vec<String>)> {
-        self.open_with(vault, |id| objects.get(id).cloned().ok_or(MISSING))
+        self.open_with(
+            vault,
+            |id| objects.get(id).cloned().ok_or(MISSING),
+            &mut motion::Opening::default(),
+        )
     }
 
     pub(super) fn open_with(
         &self,
         vault: &Vault,
         fetch: impl FnMut(&str) -> R<Vec<u8>>,
+        opening: &mut motion::Opening,
     ) -> R<(Header, Body, Vec<String>)> {
         let sealed = unbase(&self.body, 4 << 20)?;
         let h = self.open_header(vault, &Vault::id(&sealed))?;
@@ -486,7 +538,9 @@ impl Save {
             vault,
             &self.body_key(&hex::encode(vault.scope)),
             &sealed,
+            if h.kind == "edit" { &self.objects } else { &[] },
             fetch,
+            opening,
         )?;
         // Authenticate the decoded body once. digest restores every
         // external object reference before the caller validates it.

@@ -9,6 +9,9 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, Weak};
 
+mod motion;
+pub(super) use motion::{Paths, Poses};
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Record {
     shape: Option<String>,

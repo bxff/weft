@@ -21,6 +21,7 @@ export const docNav: { title: string; pages: DocLink[] }[] = [
         pages: [
             { title: 'How sync works', url: '/docs/sync' },
             { title: 'Relay protocol', url: '/docs/relay' },
+            { title: 'Inside a drawing save', url: '/docs/drawing-moves' },
             { title: 'HTTP API', url: '/docs/api' },
             { title: 'MCP reference', url: '/docs/mcp-reference' },
             { title: 'Rust SDK', url: '/docs/rust' },

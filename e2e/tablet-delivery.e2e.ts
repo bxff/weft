@@ -821,8 +821,10 @@ timed('live latency from pen up to native reload and from tablet save to browser
     })
 })
 
-async function preparePaste(page: Page) {
-    const html = execFileSync(join(homedir(), '.bun/bin/bun'), ['--no-env-file', 'apps/web/bench/paste-selection.ts'],
+async function preparePaste(page: Page, mouse = false) {
+    const args = ['--no-env-file', 'apps/web/bench/paste-selection.ts']
+    if (mouse) args.push('--mouse')
+    const html = execFileSync(join(homedir(), '.bun/bin/bun'), args,
         { encoding: 'utf8', maxBuffer: 2 << 20 })
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
     await page.bringToFront()
@@ -832,16 +834,234 @@ async function preparePaste(page: Page) {
     })]), html)
 }
 
+async function dragDrawing(page: Page, resize: boolean, dx: number, dy: number) {
+    await page.keyboard.press('v')
+    await page.keyboard.press('ControlOrMeta+a')
+    // DOM order is unrelated to paint order. Drag from a central stroke
+    // for a move, or use the lower right handle for a resize.
+    const { x, y } = await page.locator('.tl-shape[data-shape-type="draw"]').evaluateAll((nodes, resize) => {
+        const boxes = nodes.map(node => node.getBoundingClientRect())
+        const right = Math.max(...boxes.map(b => b.right))
+        const bottom = Math.max(...boxes.map(b => b.bottom))
+        if (resize) return { x: right, y: bottom }
+        const cx = (Math.min(...boxes.map(b => b.left)) + right) / 2
+        const cy = (Math.min(...boxes.map(b => b.top)) + bottom) / 2
+        return boxes.map(b => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 }))
+            .reduce((a, b) => Math.hypot(a.x - cx, a.y - cy) < Math.hypot(b.x - cx, b.y - cy) ? a : b)
+    }, resize)
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(x + dx, y + dy, { steps: 4 })
+}
+
+timed('recovering a lost paste receipt does not pin its physical attachment', async ({ page, link }) => {
+    timed.skip(process.env.WEFT_TEST_COMPACT_MOVES !== '1', 'Requires a compatible writer and receiver')
+    await liveNotebook(page, link, async ({ file, health, canvas }) => {
+        const directory = directoryId(page)
+        const uploads: string[] = []
+        let lost = false
+        page.on('request', r => {
+            if (r.method() === 'PUT' && r.url().includes('/objects/')) uploads.push(r.url())
+        })
+        await page.route('**/append', async route => {
+            if (lost || !notebookAppend(route.request(), directory)) return route.continue()
+            // Let the real relay accept the paste. Drop just its response.
+            const response = await route.fetch()
+            expect(response.ok()).toBe(true)
+            lost = true
+            await route.abort('connectionreset')
+        })
+        await preparePaste(page)
+        await page.mouse.move(canvas.x + canvas.width / 2, canvas.y + canvas.height / 2)
+        await page.keyboard.press('ControlOrMeta+v')
+        const synced = page.getByText('Synced with Weft.', { exact: true })
+        await delivered(health, 2)
+        await expect(synced).toBeVisible({ timeout: 30_000 })
+        expect(lost).toBe(true)
+        expect(uploads).toHaveLength(1)
+        // The inventory proves the logical save but a different copy may
+        // have been re-encrypted since. Stage once, then reuse on ACK.
+        for (const i of [0, 1]) {
+            await dragDrawing(page, false, 12, 6)
+            await page.mouse.up()
+            await delivered(health, 3 + i)
+            await expect(synced).toBeVisible()
+            expect(uploads).toEqual([uploads[0], uploads[0]])
+            expect(pens(await exported(page))).toEqual(pens(readFileSync(file)))
+        }
+    })
+})
+
+timed('a directory race and offline moves reuse the confirmed drawing', async ({ page, link }) => {
+    timed.skip(process.env.WEFT_TEST_COMPACT_MOVES !== '1', 'Requires a compatible writer and receiver')
+    timed.setTimeout(90_000)
+    await liveNotebook(page, link, async ({ file, health, canvas, refreshes }) => {
+        const directory = directoryId(page)
+        const sizes: number[] = []
+        const statuses: number[] = []
+        const uploads: string[] = []
+        page.on('request', r => {
+            if (r.method() === 'PUT' && r.url().includes('/objects/')) uploads.push(r.url())
+        })
+        page.on('response', r => {
+            if (!notebookAppend(r.request(), directory)) return
+            statuses.push(r.status())
+            if (r.ok()) sizes.push(r.request().postDataJSON().saves.length)
+        })
+        await preparePaste(page)
+        await page.mouse.move(canvas.x + canvas.width / 2, canvas.y + canvas.height / 2)
+        await page.keyboard.press('ControlOrMeta+v')
+        await delivered(health, 2)
+        const synced = page.getByText('Synced with Weft.', { exact: true })
+        await expect(synced).toBeVisible()
+        // Undo may allocate fresh native IDs. Preserve every point and
+        // brush attribute independently of how those IDs are assigned.
+        const marks = (bytes: Buffer) => pens(bytes).map(({ id: _id, ...mark }) => mark)
+        const history = [marks(readFileSync(file))]
+        // The first resize races a directory update. Exercise the real
+        // conditional check, then allow a normal pull and retry.
+        let changed = false
+        await page.route('**/append', route => {
+            const r = route.request(), headers = r.headers()
+            if (!changed && notebookAppend(r, directory) && headers['x-weft-directory']) {
+                headers['x-weft-directory'] = directory + '/' + '0'.repeat(64)
+                changed = true
+                return route.continue({ headers })
+            }
+            return route.continue()
+        })
+        await dragDrawing(page, true, -60, -34)
+        await page.mouse.up()
+        await delivered(health, 3)
+        await expect(synced).toBeVisible()
+        expect(statuses).toEqual([200, 409, 200])
+        expect(uploads).toHaveLength(1)
+        history.push(marks(readFileSync(file)))
+        await page.context().setOffline(true)
+        for (let i = 0; i < 2; i++) {
+            await dragDrawing(page, false, 12, 6)
+            await page.mouse.up()
+            await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+            const local = marks(await exported(page))
+            expect(local[0]!.points[0]!.x).toBeGreaterThan(history.at(-1)![0]!.points[0]!.x)
+            history.push(local)
+        }
+        expect(refreshes()).toHaveLength(2)
+        await page.context().setOffline(false)
+        await delivered(health, 4)
+        await expect(synced).toBeVisible()
+        expect(sizes).toEqual([1, 1, 2])
+        expect(uploads).toHaveLength(1)
+        const final = pens(readFileSync(file))
+        expect(final).toHaveLength(748)
+        expect(pens(await exported(page))).toEqual(final)
+        expect(marks(readFileSync(file))).toEqual(history.at(-1))
+
+        // A normal append can fail if a store lost a confirmed object.
+        // Simulate the relay response until the same object is staged
+        // again. Only the real relay may accept the re-submitted save.
+        let refused: string | undefined
+        let committed: string | undefined
+        await page.route('**/append', route => {
+            const request = route.request()
+            if (!notebookAppend(request, directory)) return route.continue()
+            const [save] = request.postDataJSON().saves
+            if (uploads.length === 1) {
+                if (!request.headers()['if-match']) refused = save.commitment
+                return route.fulfill({ status: 409, json: { error: 'Unavailable encrypted object' } })
+            }
+            committed = save.commitment
+            return route.continue()
+        })
+        await dragDrawing(page, false, -12, -6)
+        await page.mouse.up()
+        await delivered(health, 5)
+        await expect(synced).toBeVisible()
+        expect(refused).toBeTruthy()
+        expect(committed).toEqual(refused)
+        expect(uploads).toEqual([uploads[0], uploads[0]])
+        expect(sizes).toEqual([1, 1, 2, 1])
+        expect(pens(await exported(page))).toEqual(pens(readFileSync(file)))
+        for (const [i, expected] of history.reverse().entries()) {
+            await page.keyboard.press('ControlOrMeta+z')
+            await delivered(health, 6 + i)
+            await expect(synced).toBeVisible()
+            expect(marks(await exported(page))).toEqual(expected)
+            expect(marks(readFileSync(file))).toEqual(expected)
+        }
+    })
+})
+
+timed('irregular mouse paths survive two resizes and two translations on the native receiver', async ({ page, link }) => {
+    timed.setTimeout(120_000)
+    await liveNotebook(page, link, async ({ file, health, canvas, refreshes, exited }) => {
+        await preparePaste(page, true)
+        link.shape(Number(process.env.WEFT_TEST_RTT_MS ?? 0), Number(process.env.WEFT_TEST_KBPS ?? Infinity))
+        const uploads: number[] = []
+        const saves: number[] = []
+        const directory = directoryId(page)
+        page.on('request', r => {
+            if (notebookAppend(r, directory)) saves.push(r.postDataBuffer()!.length)
+            if (r.method() === 'PUT' && new URL(r.url()).pathname.includes('/objects/'))
+                uploads.push(r.postDataBuffer()!.length)
+        })
+        await page.mouse.move(canvas.x + canvas.width / 2, canvas.y + canvas.height / 2)
+        const timings: number[] = []
+        let previous = 0
+        for (let i = 0; i < 5; i++) {
+            const resize = i === 1 || i === 3
+            if (i) await dragDrawing(page, resize, resize ? -56 : 18, resize ? -31 : 6)
+            const at = performance.now()
+            if (i) await page.mouse.up()
+            else await page.keyboard.press('ControlOrMeta+v')
+            while (refreshes().length === i) {
+                if (exited() || performance.now() - at > timeout) throw Error('No native delivery for gesture ' + i)
+                await new Promise(resolve => setTimeout(resolve, 5))
+            }
+            timings.push(Math.round(performance.now() - at))
+            const got = pens(readFileSync(file))
+            expect(got).toHaveLength(748)
+            // A handle miss can turn a resize into a translation. Check the
+            // native result independently before comparing the whole drawing.
+            const x = got.map(line => line.points[0]!.x)
+            const width = Math.max(...x) - Math.min(...x)
+            if (resize) expect(width).toBeLessThan(previous - 10)
+            else if (i) expect(Math.abs(width - previous)).toBeLessThan(0.03)
+            previous = width
+            await delivered(health, i + 2)
+            expect(refreshes()).toHaveLength(i + 1)
+            expect(pens(await exported(page))).toEqual(got)
+        }
+        console.log('resize and move ms', timings, 'append bytes', saves, 'object bytes', uploads)
+        expect(saves).toHaveLength(5)
+        if (process.env.WEFT_TEST_COMPACT_MOVES === '1') {
+            expect(uploads).toHaveLength(1)
+            expect(uploads[0]).toBeLessThan(180_000)
+            for (const n of saves) expect(n).toBeLessThan(4_500)
+        }
+    })
+})
+
 timed('large paste and four real moves reach the native editor with every stroke intact', async ({ page, link }) => {
     timed.setTimeout(120_000)
     await liveNotebook(page, link, async ({ file, health, canvas, refreshes, exited }) => {
         await preparePaste(page)
         link.shape(Number(process.env.WEFT_TEST_RTT_MS ?? 0), Number(process.env.WEFT_TEST_KBPS ?? Infinity))
         let bytes = 0, snapshots = 0
+        const uploads: number[] = []
+        const saves: number[] = []
         page.on('request', request => {
             const path = new URL(request.url()).pathname
-            if (path.endsWith('/append')) bytes += request.postDataBuffer()?.length ?? 0
-            if (request.method() === 'PUT' && path.includes('/objects/')) snapshots += request.postDataBuffer()?.length ?? 0
+            if (path.endsWith('/append')) {
+                const size = request.postDataBuffer()?.length ?? 0
+                bytes += size
+                saves.push(size)
+            }
+            if (request.method() === 'PUT' && path.includes('/objects/')) {
+                const size = request.postDataBuffer()?.length ?? 0
+                snapshots += size
+                uploads.push(size)
+            }
         })
         const ink = page.locator('.tl-shape[data-shape-type="draw"]')
         await page.mouse.move(canvas.x + canvas.width / 2, canvas.y + canvas.height / 2)
@@ -851,22 +1071,7 @@ timed('large paste and four real moves reach the native editor with every stroke
         expect(zoom).toBeGreaterThan(0)
         for (let i = 0; i < 5; i++) {
             const count = refreshes().length
-            if (i) {
-                await page.keyboard.press('v')
-                await page.keyboard.press('ControlOrMeta+a')
-                // DOM order is unrelated to paint order. An arbitrary stroke
-                // at the edge can be under the selection's resize handle.
-                const { x, y } = await ink.evaluateAll(nodes => {
-                    const boxes = nodes.map(node => node.getBoundingClientRect())
-                    const cx = (Math.min(...boxes.map(b => b.left)) + Math.max(...boxes.map(b => b.right))) / 2
-                    const cy = (Math.min(...boxes.map(b => b.top)) + Math.max(...boxes.map(b => b.bottom))) / 2
-                    return boxes.map(b => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 }))
-                        .reduce((a, b) => Math.hypot(a.x - cx, a.y - cy) < Math.hypot(b.x - cx, b.y - cy) ? a : b)
-                })
-                await page.mouse.move(x, y)
-                await page.mouse.down()
-                await page.mouse.move(x + 18, y + 6, { steps: 4 })
-            }
+            if (i) await dragDrawing(page, false, 18, 6)
             const at = performance.now()
             if (i) await page.mouse.up()
             else await page.keyboard.press('ControlOrMeta+v')
@@ -904,7 +1109,16 @@ timed('large paste and four real moves reach the native editor with every stroke
         expect(bytes).toBeGreaterThan(0)
         // On a local link there is no quiet period between these gestures.
         // A checkpoint upload here competes with the next foreground save.
-        if (!process.env.WEFT_TEST_RTT_MS && !process.env.WEFT_TEST_KBPS) expect(snapshots).toBe(0)
+        if (process.env.WEFT_TEST_COMPACT_MOVES === '1') {
+            // One encrypted base for the entire run. Include JSON, author
+            // and envelope signatures, base64 and all object PUT bodies.
+            expect(uploads).toHaveLength(1)
+            expect(snapshots).toBeGreaterThan(0)
+            expect(snapshots).toBeLessThan(72_000)
+            expect(saves).toHaveLength(5)
+            for (const n of saves) expect(n).toBeLessThan(2_000)
+            expect(bytes + snapshots).toBeLessThan(80_000)
+        } else if (!process.env.WEFT_TEST_RTT_MS && !process.env.WEFT_TEST_KBPS) expect(snapshots).toBe(0)
         expect(refreshes()).toHaveLength(5)
         await expect(ink).toHaveCount(748)
         expect(pens(await exported(page))).toEqual(pens(readFileSync(file)))

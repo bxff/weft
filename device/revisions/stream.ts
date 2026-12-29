@@ -294,6 +294,10 @@ export class Stream {
     private compared: Inventory | undefined
     preparingPdf = false
     private sealedSinceCheckpoint = 0
+    // A series of moves pins the same immutable drawing object. Keep
+    // these hints local to this stream, never as durable delivery proof.
+    private countedObject: string | undefined
+    private uploadedObject: { id: string; generation: number } | undefined
     private lastCheck?: { tag: string; at: number }
     private inspected?: { tag: string; at: number }
     private mismatch = false
@@ -593,7 +597,10 @@ export class Stream {
             this.sealedSinceCheckpoint += byteLength(save.header) + byteLength(save.body)
             // A large PDF can have a very small signed manifest. The
             // checkpoint records its references, never another full PDF.
-            for (const bytes of objects.values()) this.sealedSinceCheckpoint += bytes.byteLength
+            for (const [id, bytes] of objects) {
+                if (id !== this.countedObject) this.sealedSinceCheckpoint += bytes.byteLength
+                this.countedObject = id
+            }
         }
         if (network && (fresh || retry)) {
             this.unsaved.set(save.commitment, { writer: save.writer, seq: save.seq })
@@ -680,6 +687,7 @@ export class Stream {
                 }
                 this.checkpoints = this.log.count()
                 this.sealedSinceCheckpoint = 0
+                this.countedObject = undefined
                 if (remote && epoch !== undefined)
                     await this.cache.checkpoint(id, manifest, parts, null, epoch).catch(() => {})
                 this.connection.replayProgress?.verified?.(this.scope, this.checkpoints)
@@ -724,6 +732,8 @@ export class Stream {
         this.repairs++
         this.checkpoints = 0
         this.sealedSinceCheckpoint = fresh.sealedSinceCheckpoint
+        this.countedObject = fresh.countedObject
+        this.uploadedObject = undefined
     }
 
     async local() {
@@ -1002,6 +1012,12 @@ export class Stream {
         })
     }
 
+    private uploaded(save: Save) {
+        const pinned = this.uploadedObject
+        return !!pinned && save.generation === pinned.generation &&
+            save.objects.length === 1 && save.objects[0] === pinned.id
+    }
+
     // A single sealed local edit can be submitted against both previously
     // verified inventories. The relay checks them in the append transaction.
     // Even a successful HTTP response leaves the outbox intact for sync(),
@@ -1036,6 +1052,8 @@ export class Stream {
                 await json(await this.request(this.path + 'append', { ...request, headers }, current))
             })
         } finally {
+            // A directory or inventory miss says nothing about the pinned
+            // drawing. Let ordinary sync check that reference after refresh.
             if (this.fresh === candidate) delete this.fresh
             this.publishing = false
         }
@@ -1067,6 +1085,7 @@ export class Stream {
             const pending = await this.cache.pending()
             if (this.connection.guest === 'view' && pending.length) throw Error('Read-only link')
             const send: Save[] = []
+            const staged = new Set<string>()
             for (let save of pending) {
                 if (!this.log.receipt(save.writer, BigInt(save.seq), save.commitment, save.signature)) await this.accept(save)
                 if (!includes(view.have, save)) {
@@ -1080,13 +1099,24 @@ export class Stream {
                         objects = await this.objects(save.objects, fresh.objects, false)
                     }
                     if (save.generation !== view.generation) throw Error('Reconnect before sending edits')
-                    await this.stage({ objects }, signal)
+                    if (!this.uploaded(save)) {
+                        for (const id of objects.keys()) if (staged.has(id)) objects.delete(id)
+                        await this.stage({ objects }, signal)
+                        for (const id of objects.keys()) staged.add(id)
+                    }
                 }
                 send.push(save)
             }
             const newSaves = send.filter(s => !includes(view.have, s))
             if (newSaves.length) {
-                await this.send(newSaves, signal)
+                // An object can be removed by repackaging. The relay checks
+                // every reference in the append transaction. If an ordinary
+                // append fails, stage all its objects on the next pass.
+                try { await this.send(newSaves, signal) }
+                catch (error) {
+                    this.uploadedObject = undefined
+                    throw error
+                }
                 view = await this.refresh(signal)
             }
             for (const save of send) {
@@ -1095,6 +1125,12 @@ export class Stream {
                 await this.cache.ack(save)
             }
             await this.confirmLocal(view, signal)
+            // An existing receipt proves the original logical history, but
+            // another writer may have already repackaged its attachments.
+            for (const save of newSaves) {
+                if (save.objects.length === 1 && staged.has(save.objects[0]!) && save.generation === view.generation)
+                    this.uploadedObject = { id: save.objects[0]!, generation: save.generation }
+            }
         })
     }
 
@@ -1176,7 +1212,8 @@ export class Stream {
         // A directory race can invalidate a conditional request in flight.
         // Keep large pastes on the normal path so a stale hint does not
         // cost a second upload of the entire drawing.
-        if (parent && !sealed.save.objects.length && sealed.save.header.length + sealed.save.body.length <= (64 << 10))
+        if (parent && (!sealed.save.objects.length || this.uploaded(sealed.save)) &&
+            sealed.save.header.length + sealed.save.body.length <= (64 << 10))
             this.fresh = { commitment: sealed.save.commitment, parent, encoded: string(sealed.save) }
         return sealed.save.commitment
     }
@@ -1507,6 +1544,7 @@ export class Stream {
         this.checkpoints = count
         // Edits made during the upload belong to the next interval.
         this.sealedSinceCheckpoint -= coveredBytes
+        this.countedObject = undefined
         objects.delete(info.id)
         if (epoch !== undefined) await this.cache.checkpoint(info.id, manifest, objects, token, epoch, old?.id)
     }
