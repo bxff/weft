@@ -5,7 +5,7 @@ import {
 } from 'tldraw'
 import type { LocalOp } from '@weft/sync-engine'
 import { glyphClusters, measureText, RM_SCALE, textToGlyphParts, wrappedLineCount } from '@weft/rm-ink'
-import { legacyProjections, projectionFamily, projectionRevision, ShapeInkProjector, STROKE_SIZES } from './shape-projection'
+import { legacyProjections, projectionFamily, projectionMode, projectionRevision, ShapeInkProjector, STROKE_SIZES } from './shape-projection'
 import type { ProjectionFamily } from './projection-fonts'
 
 export interface ProjectableObject {
@@ -164,7 +164,7 @@ export function createHeadlessProjector(readFont: (family: ProjectionFamily) => 
         const projector = new ShapeInkProjector(transform, () => geometry ??= bodyGeometry(shape), {
             legacyProjection: legacyProjection ?? false,
             label: (s, text) => label ??= plainLabel(s, text, fonts.get(projectionFamily(s)), transform,
-                !!legacyProjection && legacyProjection !== 'separate'),
+                !projectionMode(legacyProjection).letters),
         })
         const parts = projector.project(shape)
         if (!Array.isArray(parts)) throw Error('Cannot project this shape as native ink')

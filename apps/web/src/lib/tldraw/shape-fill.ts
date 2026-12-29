@@ -12,7 +12,7 @@ const tooLarge = () => RangeError('This fill needs too many native strokes. Redu
  * 45 degrees this is a staggered grid. Clip each dash before transforming
  * back so flipping, translating or rotating never slides the pattern. */
 function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzero' | 'evenodd',
-    reach = 0, outline = 0): Generator<Xy[]> {
+    reach = 0, outline = 0, connect = false): Generator<Xy[]> {
     let top = Infinity, bottom = -Infinity, points = 0
     const rotated = contours.map(line => line.map(p => {
         const x = (p.x - p.y) * Math.SQRT1_2, y = (p.x + p.y) * Math.SQRT1_2
@@ -35,12 +35,15 @@ function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzer
     const scans = (last - first + 1) * (2 * steps + 1)
     if (steps && (scans > budget || scans * points > 16_000_000)) return
     const spans = insetScanlines(rotated, Math.max(radius, outline / 2 - radius), rule)
+    const unrotate = ({ x, y }: Xy) => ({ x: (x + y) * Math.SQRT1_2, y: (y - x) * Math.SQRT1_2 })
+    // At most 13 stripes per clipped capsule. Hold only one tile row
+    // and bound the buffer even for very wide, rotated shapes.
+    const open = new Map<number, { k: number; path: Xy[] }>()
     for (let i = first; i <= last; i++) for (let k = -steps; k <= steps; k++) {
         const offset = steps ? k * reach / steps : 0
         const half = pitch / 6 + Math.sqrt(Math.max(0, reach * reach - offset * offset))
         const y = pitch * i / 3 + offset
         const phase = i % 2 ? 0 : pitch
-        const at = (x: number) => ({ x: (x + y) * Math.SQRT1_2, y: (y - x) * Math.SQRT1_2 })
         for (const [lo, hi] of spans(y)) {
             const start = Math.ceil((lo - half - phase) / (2 * pitch))
             const end = Math.floor((hi + half - phase) / (2 * pitch))
@@ -48,8 +51,36 @@ function* pattern(contours: Xy[][], scale: number, radius: number, rule: 'nonzer
             for (let j = start; j <= end; j++) {
                 const center = phase + 2 * j * pitch
                 const a = Math.max(lo, center - half), b = Math.min(hi, center + half)
-                if (b - a > 0.01) yield [at(a), at(b)]
+                if (b - a <= 0.01) continue
+                const left = { x: a, y }, right = { x: b, y }
+                if (!steps || !connect) {
+                    yield [unrotate(left), unrotate(right)]
+                    continue
+                }
+                // Rows with the same i and j share one convex SDK capsule.
+                // Also check the possibly concave, clipped shape itself.
+                const prior = open.get(j)
+                if (prior) {
+                    const tail = prior.path.at(-1)!
+                    const reverse = Math.abs(tail.x - b) < Math.abs(tail.x - a)
+                    const start = reverse ? right : left
+                    // A clipped spot under an arrowhead outline can rely
+                    // entirely on the two round caps for its visible tip.
+                    const tiny = outline > 0 && b - a < radius && Math.abs(tail.x - prior.path.at(-2)!.x) < radius
+                    if (!tiny && prior.k === k - 1 && spans.canJoin(tail, start)) {
+                        prior.path.push(start, reverse ? left : right)
+                        prior.k = k
+                        continue
+                    }
+                    yield prior.path.map(unrotate)
+                }
+                if (open.size >= 256 && !prior) yield [unrotate(left), unrotate(right)]
+                else open.set(j, { k, path: [left, right] })
             }
+        }
+        if (k === steps && open.size) {
+            for (const { path } of open.values()) yield path.map(unrotate)
+            open.clear()
         }
     }
 }
@@ -89,7 +120,7 @@ export function fillWidth(extent: number) {
 export function shapeFill(
     contours: Xy[][], fill: string, color: string, scale: number, toRm: (p: Xy) => Xy,
     rule: 'nonzero' | 'evenodd' = 'evenodd', layout?: 'x' | 'y' | 'legacy' | 'narrow' | { headWidth: number }, finePattern = false,
-    compact = true,
+    compact = { solids: true, hatches: true },
 ): GlyphPart[] {
     if (fill === 'none' || !contours.length) return []
     const gridAxis = layout === 'x' || layout === 'y' ? layout : undefined
@@ -110,7 +141,7 @@ export function shapeFill(
     const collapsed = (p: Xy, q: Xy) => wire(p.x) === wire(q.x) && wire(p.y) === wire(q.y)
     // Drop unpaintable slivers before linking passes. Otherwise a buried
     // one-point remnant could turn into a visible extra line.
-    const join = compact && layout !== 'legacy' ? {
+    const join = compact.solids && layout !== 'legacy' ? {
         keepDetail: (path: Xy[]) => path.length !== 2 || !collapsed(toRm(path[0]!), toRm(path[1]!)),
     } : undefined
     const add = (paths: Iterable<Xy[]>, width: number, paint: number, pass?: 'x' | 'y' | 'detail') => {
@@ -168,7 +199,7 @@ export function shapeFill(
         if (finePattern && parts.length && dash > 1 && extent < dash * unit) {
             const fine = Math.max(1, Math.floor(extent / (3 * unit)))
             const radius = fine * unit / 2 + 0.01 * RM_SCALE
-            add(pattern(contours, scale, radius, rule, 1.25 * scale / 2 - radius), fine, argb)
+            add(pattern(contours, scale, radius, rule, 1.25 * scale / 2 - radius, 0, compact.hatches), fine, argb)
         } else {
             const before = parts.length
             add(pattern(contours, scale, dash * RM_SCALE / 8, rule), dash, argb)
@@ -178,7 +209,8 @@ export function shapeFill(
             if (typeof layout === 'object' && before > 0 && parts.length === before && dash > 1) {
                 const fine = Math.max(1, Math.floor(dash / 3))
                 const radius = fine * unit / 2 + 0.01 * RM_SCALE
-                add(pattern(contours, scale, radius, rule, 1.25 * scale / 2 - radius, layout.headWidth), fine, argb, 'detail')
+                add(pattern(contours, scale, radius, rule, 1.25 * scale / 2 - radius, layout.headWidth,
+                    compact.hatches), fine, argb, 'detail')
             }
         }
     }

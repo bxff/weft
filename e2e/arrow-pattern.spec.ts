@@ -46,6 +46,8 @@ test('small arrowheads retain the ends of clipped pattern dashes through a fill 
     }
     const pattern = await capture()
     expect(pattern.wires.length).toBeGreaterThan(1)
+    expect(pattern.wires.length).toBeLessThan(11)
+    expect(pattern.wires.reduce((n, s) => n + s.line.points.length, 0)).toBe(22)
     const change = (fill: 'pattern' | 'semi') => page.evaluate(({ id, fill }) => {
         const { editor } = window as unknown as Debug
         editor.updateShape({ id: id as ShapeId, type: 'arrow', props: { fill } })
@@ -71,6 +73,8 @@ test('small arrowheads retain the ends of clipped pattern dashes through a fill 
         return { sdk, native, both }
     })
     console.log('Pattern tips', JSON.stringify(cells))
+    expect(cells[0]!.both).toBeGreaterThanOrEqual(4)
+    expect(cells[1]!.both).toBeGreaterThanOrEqual(11)
     for (const cell of cells) {
         expect(cell.sdk).toBeGreaterThan(0)
         expect(cell.both).toBeGreaterThan(0)

@@ -387,7 +387,12 @@ export function insetContourFill(contours: Xy[][], radius: number, fine: number,
 export function insetScanlines(contours: Xy[][], radius: number, rule: FillRule) {
     const edges = edgesOf(contours)
     const limits = rule === 'nonzero' ? boundary(edges) : edges
-    return (y: number) => safeSpans(edges, y, radius, rule, limits)
+    function spans(y: number) { return safeSpans(edges, y, radius, rule, limits) }
+    // Supplemental stripes use the same boundary and radius as the
+    // horizontal clips. Stop adding turns before a dense path can stall.
+    let remaining = 2_000_000
+    spans.canJoin = (a: Xy, b: Xy) => (remaining -= limits.length) >= 0 && safeJoin(a, b, limits, radius)
+    return spans
 }
 
 /** Paths and radii for ink contained within the letter's original contours. */

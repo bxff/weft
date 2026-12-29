@@ -378,6 +378,22 @@ bun run --cwd apps/web build
 node node_modules/@playwright/test/cli.js test e2e/compact-fills.spec.ts --browser=all --workers=1
 ```
 
+### Clipped pattern dashes and dots
+
+For a narrow shape or small arrowhead, several thin pen passes can paint one clipped dash. Revision 22 joins adjacent passes only inside that dash. The full pen width must fit within the clipped shape, including near a hole. Short caps that carry the tip of an outlined arrowhead stay separate. Each tile row buffers up to 256 paths. Exhausting the buffer or the two-million-edge check budget leaves the remaining eligible passes separate. Old revision 21 pages can verify their original order, widths, IDs and separated passes without a rewrite.
+
+* In the [geometry tests](../apps/web/src/lib/tldraw/narrow-pattern.test.ts), the 1.15 × 1,000 rectangle went from 500 colored strokes to 125 with all 1,000 samples. The 200 × 200 rectangle still needs 1,875 distinct colored dashes plus its backing. A gap in a single dash can also require two strokes.
+* Across 20 SDK geometries and six narrow sizes or transforms, the colored stroke count fell from 3,449 to 929. Five zoom levels gave 600 comparisons against the same SDK paths. Total absolute RGB error in the offline model decreased in 537 comparisons, tied in five and increased in 58. Foreground intersection over union went from 85.53% to 85.36% at 1×, 85.49% to 85.57% at native scale and 89.28% to 89.31% at 6×. At 6×, six pixels changed where the SDK showed only the background. All 100 ordinary-width control renders were unchanged.
+* In the [browser scale and reopen test](../e2e/narrow-pattern.spec.ts), the initial Chromium file went from 207 to 85 live strokes and 97,754 to 89,058 bytes with all 5,922 samples. The scaled file went from 142 to 60 live strokes with all 4,314 samples. It retained 145 total line records including retired marks, down from 349. All six SDK screenshots matched the previous captures byte for byte. In the [arrow edit](../e2e/arrow-pattern.spec.ts), the two tips used nine colored lines instead of eleven with the same 22 samples. Chromium, Firefox and WebKit passed both workflows. The offline stock reader and writer preserved all 792 live lines and custom colors across 21 downloads, including repeated saves. These new paths still need a physical display check.
+
+**Why keep separate dashes and dots?** In a replay of 975 dashes the existing model matched all 11,700 sampled pixels of the earlier Paper Pro capture. Joining them into 13 lines with zero pressure and zero width between dashes changed 5,592 pixels and nearly doubled the sample count. Constant-width playback made the bridges more visible. Replacing 13-sample dots with two-point strokes increased RGB error for each of five candidate placements on all 91 saved geometry, arrow and drawing crops. Both shortcuts were rejected. Dense patterns, dotted outlines and repeated edits can still make large pages.
+
+```sh
+bun --no-env-file test apps/web/src/lib/tldraw/narrow-pattern.test.ts apps/web/src/lib/tldraw/headless-projection.test.ts
+bun run --cwd apps/web build
+node node_modules/@playwright/test/cli.js test e2e/narrow-pattern.spec.ts e2e/arrow-pattern.spec.ts --browser=all --workers=1
+```
+
 ### Browser opacity and native alpha
 
 **A shape at 0% opacity can still be visible on the tablet and in a .rm download.** Weft omits opacity from the style panel and command palette. Existing and imported shapes keep their saved values. The following cases describe how the SDK handles those records. The File menu warns before downloading a page with a partial or zero opacity source. The warning includes hidden layers and excludes detached source records. Hiding a layer and covering content with another object are also unsafe ways to remove sensitive material.
