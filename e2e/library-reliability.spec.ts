@@ -808,16 +808,9 @@ test(`a timed-out ${slow} inventory yields to a closed save after a fresh direct
     await offlineText(page, 'Survive the stall')
     await button(page, 'Close').click()
     await openNotebook(page, 'Stalled')
-    // Shorten only the first pass. The next active inventory will hang
-    // for the full deadline unless the closed save gets a turn first.
-    await page.evaluate(() => {
-        const timeout = AbortSignal.timeout.bind(AbortSignal)
-        AbortSignal.timeout = ms => {
-            if (ms !== 20_000) return timeout(ms)
-            AbortSignal.timeout = timeout
-            return timeout(1000)
-        }
-    })
+    // A complete inline directory response can renew the idle alarm.
+    // Let the real deadline expire. A second trip through the same
+    // stalled inventory would consume another full 20 seconds.
     const directory = directoryId(page)
     let release!: () => void
     const held = new Promise<void>(resolve => { release = resolve })
@@ -844,7 +837,7 @@ test(`a timed-out ${slow} inventory yields to a closed save after a fresh direct
     try {
         await context.setOffline(false)
         await expect.poll(() => stalls).toBeGreaterThan(0)
-        await expect.poll(() => accepted, { timeout: 8500 }).toEqual([true])
+        await expect.poll(() => accepted, { timeout: 28_500 }).toEqual([true])
         await login(peer)
         await unlock(peer, code)
         await openNotebook(peer, 'Healthy')
