@@ -461,6 +461,11 @@ impl ClientLog {
     pub fn same_page_lifetime(&self, peer: &ClientLog, page: &str) -> R<bool> {
         Ok(self.0.retirements(page)? == peer.0.retirements(page)?)
     }
+    // Owner-only sharing metadata. A page can be removed and recreated
+    // with the same UUID between foreground syncs.
+    pub fn page_lifetime(&self, page: &str) -> R<String> {
+        Ok(Vault::id(json(&self.0.retirements(page)?)?.as_bytes()))
+    }
     pub fn can_merge_page(&self, version: &str, page: &str) -> R<bool> {
         self.0.can_merge_page(version, page)
     }

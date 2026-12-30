@@ -1,7 +1,13 @@
 import type { Stream } from './stream'
 
 export type BranchKey = { stream: string; key: string }
+type PageBinding = { page: string; lifetime: string }
+type RetainedKey = BranchKey & { binding?: PageBinding }
 export type ShareFocus = { id: string; number: number; total: number; only: boolean }
+export type EmbedMode = 'snapshot' | 'live' | 'edit'
+export type PagePrinter = (ink: Uint8Array, photo: (name: string) => Promise<Uint8Array | undefined>,
+    signal: AbortSignal, template?: unknown[]) => Promise<import('../../apps/web/src/lib/printed-pdf').PrintedSheet>
+export type ShareSelection = ShareFocus & { embed?: EmbedMode }
 export type ShareKey = BranchKey & { role: 'view' | 'edit'; generation: 1; token: string }
 export type Frozen = { stream: Stream; version: string; pin: string; tag: string }
 export type Conflict = { id: string; key: string; path: string[]; label: string; main: string; branch: string }
@@ -56,15 +62,15 @@ export interface BranchLog {
     }>
     result(plan: BranchPlan, action: 'merge' | 'update', choices: Resolution[], page: string):
         Promise<Awaited<ReturnType<BranchLog['preview']>> | undefined>
-    project(source: Frozen, shared: Stream, previewVersion?: string, focus?: ShareFocus): Promise<void>
-    receive(shared: Stream, branch: Stream): Promise<void>
+    project(source: Frozen, shared: Stream, previewVersion?: string, focus?: ShareSelection, print?: PagePrinter): Promise<void>
+    receive(shared: Stream, branch: Stream, binding?: PageBinding): Promise<void>
 }
 
 type Action = 'merge' | 'update'
 type Role = ShareKey['role']
 // A timestamp is private directory metadata. Older view links have no
 // timestamp and continue receiving live updates until the owner revokes them.
-type StoredLink = ShareKey & { snapshot?: number; focus?: ShareFocus }
+export type StoredLink = ShareKey & { snapshot?: number; focus?: ShareSelection; lifetime?: string }
 type State = 'active' | 'archived' | 'merged'
 const events = ['created', 'renamed', 'archived', 'restored', 'updated', 'merged',
     'shared-view', 'shared-edit', 'revoked-view', 'revoked-edit', 'recovered'] as const
@@ -76,7 +82,7 @@ type RecordV1 = BranchKey & {
     base: string
     origin?: 'main' | 'branch'
     links: StoredLink[]
-    retained?: BranchKey[]
+    retained?: RetainedKey[]
     activity: Event[]
 }
 
@@ -87,6 +93,9 @@ export type BranchSummary = {
     links: Role[]
     previewAt?: number
     previewPage?: number
+    viewEmbed?: 'snapshot' | 'live'
+    editEmbed?: true
+    editPage?: number
     retained?: number
     activity: Event[]
 }
@@ -114,17 +123,52 @@ const object = (value: unknown): value is Record<string, unknown> => !!value && 
 const role = (value: unknown): value is Role => value === 'view' || value === 'edit'
 const timestamp = (value: unknown): value is number =>
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000
-const focusOf = (focus: unknown): focus is ShareFocus => object(focus) &&
-    scalar(focus.id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i) &&
+const pageId = (id: unknown) => scalar(id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i)
+const focusOf = (focus: unknown): focus is ShareSelection => object(focus) && pageId(focus.id) &&
     typeof focus.number === 'number' && Number.isSafeInteger(focus.number) && focus.number > 0 &&
-    typeof focus.total === 'number' && Number.isSafeInteger(focus.total) && focus.total >= focus.number && typeof focus.only === 'boolean'
+    typeof focus.total === 'number' && Number.isSafeInteger(focus.total) && focus.total >= focus.number && typeof focus.only === 'boolean' &&
+    (focus.embed === undefined || focus.embed === 'snapshot' || focus.embed === 'live' || focus.embed === 'edit')
 const isLink = (link: unknown): link is StoredLink => object(link) && address(link.stream) && secret(link.key) &&
     role(link.role) && link.generation === 1 && scalar(link.token, /^weft_share_[a-f0-9]{64}$/) &&
     (link.snapshot === undefined || link.role === 'view' && timestamp(link.snapshot)) &&
-    (link.focus === undefined || focusOf(link.focus) && (!link.focus.only || link.snapshot !== undefined))
+    validSelection(link)
+
+function validSelection(link: Record<string, unknown>) {
+    const page = link.focus
+    if (page === undefined) return link.lifetime === undefined
+    if (!object(page)) return false
+    // The initial single-page embed used a boolean on an immutable view.
+    if (page.embed === true && page.only && link.snapshot !== undefined) page.embed = 'snapshot'
+    if (!focusOf(page)) return false
+    if (page.embed === 'edit' || page.embed === 'live') {
+        return link.role === (page.embed === 'edit' ? 'edit' : 'view') && link.snapshot === undefined &&
+            (page.only ? secret(link.lifetime) : link.lifetime === undefined)
+    }
+    return link.lifetime === undefined && (!(page.only || page.embed) || link.snapshot !== undefined)
+}
+
+// Pre-embed clients project the whole branch to every mutable audience.
+// They must stop at the directory boundary, even on later syncs. The row
+// returns to the original shape when the last such link and any scoped
+// edits awaiting recovery are gone.
+function directoryFormat(links: StoredLink[], retained?: RetainedKey[]) {
+    return links.some(link => link.focus?.embed && link.snapshot === undefined) ||
+        retained?.some(item => item.binding) ? 2 : 1
+}
+const encodeEntry = (entry: RecordV1) => encode({ ...entry, format: directoryFormat(entry.links, entry.retained) })
 const hex = (bytes: Uint8Array) => Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('')
 const random = (n = 32) => hex(crypto.getRandomValues(new Uint8Array(n)))
 const keyOf = ({ stream, key }: BranchKey) => ({ stream, key })
+const bindingOf = (link: StoredLink) => link.focus?.only && link.lifetime
+    ? { page: link.focus.id, lifetime: link.lifetime } : undefined
+function retainedKey(item: unknown): RetainedKey {
+    if (!object(item) || !address(item.stream) || !secret(item.key)) throw invalid()
+    const key = { stream: item.stream, key: item.key }
+    const binding = item.binding
+    if (binding === undefined) return key
+    if (!object(binding) || !pageId(binding.page) || !secret(binding.lifetime)) throw invalid()
+    return { ...key, binding: { page: binding.page, lifetime: binding.lifetime } }
+}
 const newKey = () => ({ stream: random(16), key: random() })
 const invalid = () => Error('Invalid branch directory')
 const stale = () => Object.assign(Error('Refresh the selection'), { status: 412 })
@@ -151,27 +195,32 @@ function readEntry(key: string, bytes?: Uint8Array): RecordV1 {
     // The first imported drafts predate lifecycle metadata, public links
     // and recent activity. Absent fields always default to private.
     const { format = 1, state = 'active', links = [], activity = [], retained = [], origin = 'main' } = row
-    if (format !== 1 || origin !== 'main' && origin !== 'branch' ||
+    if (origin !== 'main' && origin !== 'branch' ||
         (state !== 'active' && state !== 'archived' && state !== 'merged') || !Array.isArray(links) ||
         links.length > 2 || state !== 'active' && links.length || !Array.isArray(activity) || activity.length > 32 ||
         !links.every(isLink) ||
         new Set(links.map(link => link.role)).size !== links.length ||
         !Array.isArray(retained) || retained.length > 4096 ||
-        retained.some(item => !object(item) || !address(item.stream) || !secret(item.key)) ||
         activity.some(item => !object(item) || !secret(item.id) || !events.some(kind => kind === item.kind) ||
             !timestamp(item.at))) throw invalid()
+    const pending = retained.map(retainedKey)
+    if (format !== directoryFormat(links, pending)) throw invalid()
     return {
-        format, state, name: nameOf(row.name), links, activity, ...(retained.length && { retained: retained.map(keyOf) }),
+        format: 1, state, name: nameOf(row.name), links, activity, ...(pending.length && { retained: pending }),
         key: row.key, stream: row.stream, base: row.base, origin,
     }
 }
 
 function summary(entry: RecordV1): BranchSummary {
     const preview = entry.links.find(link => link.role === 'view')
+    const edit = entry.links.find(link => link.role === 'edit')
     return {
         id: entry.stream, name: entry.name, state: entry.state, links: entry.links.map(link => link.role),
         ...(preview?.snapshot !== undefined && { previewAt: preview.snapshot }),
         ...(preview?.focus?.only && { previewPage: preview.focus.number }),
+        ...(preview?.focus?.embed && preview.focus.embed !== 'edit' && { viewEmbed: preview.focus.embed }),
+        ...(edit?.focus?.embed === 'edit' && { editEmbed: true as const }),
+        ...(edit?.focus?.only && { editPage: edit.focus.number }),
         ...(entry.retained?.length && { retained: entry.retained.length }),
         activity: entry.activity.map(event => ({ ...event })),
     }
@@ -225,8 +274,10 @@ async function retry<T>(operation: () => Promise<T>): Promise<T> {
 
 export class Branches {
     private reviews = new WeakMap<Review, Prepared>()
+    private checkedMain?: string
+    private mainLive: boolean | undefined
 
-    constructor(private readonly log: BranchLog) {}
+    constructor(private readonly log: BranchLog, private readonly print?: PagePrinter) {}
 
     get current() {
         return this.log.current.scope === this.log.main.scope ? undefined : this.log.current.scope
@@ -252,7 +303,9 @@ export class Branches {
         for (const key of stream.keys(catalogue.version)) {
             if (key === mainPreview) {
                 const value = JSON.parse(decode.decode(await stream.read(catalogue.version, key)))
-                if (!object(value) || value.format !== 1 || !isLink(value.link) || value.link.snapshot === undefined)
+                if (!object(value) || !isLink(value.link) || value.link.role !== 'view' ||
+                    value.format !== directoryFormat([value.link]) ||
+                    value.link.snapshot === undefined && value.link.focus?.embed !== 'live')
                     throw invalid()
                 preview = value.link
                 register(preview)
@@ -263,6 +316,7 @@ export class Branches {
             for (const item of [row, ...row.links, ...row.retained ?? []]) register(item)
             records.push(row)
         }
+        if (!local) this.mainLive = preview?.focus?.embed === 'live'
         return { catalogue, records, ...(preview && { preview }) }
     }
 
@@ -271,7 +325,7 @@ export class Branches {
         const rows = records.map(summary).sort((a, b) => (b.activity[0]?.at ?? 0) - (a.activity[0]?.at ?? 0) ||
             a.name.localeCompare(b.name))
         return { rows, mainPreviewAt: preview?.snapshot, mainPreviewPage: preview?.focus?.only ? preview.focus.number : undefined,
-            revision: catalogue.version }
+            mainEmbed: preview?.focus?.embed, revision: catalogue.version }
     }
 
     async list(local = false) { return (await this.directory(local)).rows }
@@ -337,7 +391,7 @@ export class Branches {
             used.add(key.slice(-64))
             let next: RecordV1 = { ...row, key, links: [] }
             for (const link of row.links) next = record(next, link.role === 'view' ? 'revoked-view' : 'revoked-edit')
-            updates.set(prefix + row.stream, encode(next))
+            updates.set(prefix + row.stream, encodeEntry(next))
             sources.push(from)
             streams.push(draft)
         }
@@ -347,7 +401,7 @@ export class Branches {
 
     private async write(selection: Selection, row: RecordV1, sources: Frozen[] = [], revoke: string[] = []) {
         const id = row.activity[0]!.id
-        await this.saveDirectory(selection, prefix + row.stream, encode(row), id, sources, revoke, ({ records }) =>
+        await this.saveDirectory(selection, prefix + row.stream, encodeEntry(row), id, sources, revoke, ({ records }) =>
             records.some(entry => entry.stream === row.stream && entry.activity.some(event => event.id === id)))
     }
 
@@ -426,12 +480,12 @@ export class Branches {
         if (id === this.current) await this.log.switch(this.log.main)
     }
 
-    private async checkLink(link: ShareKey, branch: Stream, signal?: AbortSignal) {
+    private async checkLink(link: StoredLink, branch: Stream, signal?: AbortSignal) {
         try {
             const shared = await this.log.open(keyOf(link), true)
             await shared.sync(signal)
             const input = frozen(shared)
-            if (link.role === 'edit') await this.log.receive(shared, branch)
+            if (link.role === 'edit') await this.log.receive(shared, branch, bindingOf(link))
             return input
         } catch (cause) {
             const issue = cause as { status?: number; name?: string; sharing?: string } | null
@@ -451,6 +505,41 @@ export class Branches {
         return [frozen(branch), ...shares]
     }
 
+    private async publish(source: Frozen, shared: Stream, link: StoredLink, signal: AbortSignal) {
+        signal.throwIfAborted()
+        const focus = link.focus?.embed ? link.focus : undefined
+        if (focus?.only) {
+            await source.stream.originals()
+            if (source.stream.log.page_lifetime(focus.id) !== link.lifetime)
+                throw Object.assign(Error('The shared page was replaced'), { sharing: 'page' })
+        }
+        await this.log.project(source, shared, undefined, focus, this.print)
+        await shared.sync(signal)
+    }
+
+    // Main has no guest writer. Check its encrypted directory once per
+    // changed tip, including after reopening the notebook on another device.
+    async publishMain(signal: AbortSignal) {
+        const main = this.log.main
+        // A different owner session can create a live view after this
+        // notebook opens. Cache the check for this save, not the session.
+        if (this.current || this.checkedMain === main.version()) return
+        try {
+            const { preview } = await this.selection(false, signal)
+            const source = frozen(main)
+            if (preview?.focus?.embed === 'live') {
+                const { stream } = await this.checkLink(preview, main, signal)
+                await this.publish(source, stream, preview, signal)
+            }
+            this.checkedMain = source.version
+        } catch (cause) {
+            // A failed refresh must not look like a successful publication
+            // or prevent the owner from saving their private edits.
+            if (!this.mainLive || signal.aborted || (cause as { sharing?: string })?.sharing) throw cause
+            throw Object.assign(Error('Could not update the view link', { cause }), { sharing: 'embed' })
+        }
+    }
+
     // An owner bridges independent audiences. Import first so a projection
     // cannot overwrite a guest edit that the owner has not observed.
     async exchange(signal: AbortSignal) {
@@ -460,17 +549,16 @@ export class Branches {
         const links = entry.links.filter(link => link.snapshot === undefined)
         if (entry.state !== 'active' || !links.length) return summary(entry)
         const [branch, ...shared] = await this.collect({ ...entry, links }, signal)
-        for (const { stream } of shared) {
-            signal.throwIfAborted()
-            await this.log.project(branch!, stream)
-            await stream.sync(signal)
-        }
+        for (const [i, audience] of shared.entries()) await this.publish(branch!, audience.stream, links[i]!, signal)
         return summary(entry)
     }
 
-    async share(access: Role, version?: string, page?: ShareFocus, directoryRevision?: string) {
-        if (page !== undefined && (!focusOf(page) || page.only && access !== 'view')) throw stale()
-        const focus = page && { id: page.id, number: page.number, total: page.total, only: page.only }
+    async share(access: Role, version?: string, page?: ShareSelection, directoryRevision?: string) {
+        if (page !== undefined && (!focusOf(page) || page.embed && (page.embed === 'edit') !== (access === 'edit') ||
+            page.only && access === 'edit' && page.embed !== 'edit')) throw stale()
+        const focus = page && { id: page.id, number: page.number, total: page.total, only: page.only,
+            ...(page.embed && { embed: page.embed }) }
+        const snapshot = access === 'view' && focus?.embed !== 'live'
         // Give a new editor their own private working branch. If publication
         // fails, the owner can fix the branch and retry without creating a second one.
         const created = access === 'edit' && !this.current ? await this.create(undefined, version, directoryRevision) : undefined
@@ -489,28 +577,35 @@ export class Branches {
         if (id && !created) await stream.sync()
         if (stream !== this.log.current) throw stale()
         const source = frozen(stream)
+        // An editor may have the last save's commitment while sync uses
+        // the inventory tag for precisely the same set of saves.
+        if (!created && !snapshot && focus?.embed && version && source.pin !== stream.pin(version)) throw stale()
+        if (focus?.only && !snapshot) await stream.originals()
         const link: StoredLink = {
             ...newKey(), role: access, generation: 1, token: 'weft_share_' + random(),
-            ...(access === 'view' && { snapshot: Date.now() }),
+            ...(snapshot && { snapshot: Date.now() }),
             ...(focus && { focus }),
+            ...(focus?.only && !snapshot && { lifetime: stream.log.page_lifetime(focus.id) }),
         }
         const tokenHash = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(link.token))))
         const pending = random()
         try {
             const grant = await retry(() => request(this.log.main, 'POST', {
-                stream: link.stream, role: access, tokenHash, pending, ...(access === 'view' && { snapshot: true }),
+                stream: link.stream, role: access, tokenHash, pending, ...(snapshot && { snapshot: true }),
             }))
             if (grant.stream !== link.stream || grant.role !== access || grant.generation !== 1) throw invalid()
             const target = await this.log.open(keyOf(link), true, 'fresh')
-            await this.log.project(source, target, access === 'view' ? version ?? source.version : undefined, focus)
+            await this.log.project(source, target, snapshot ? version ?? source.version : undefined, focus, this.print)
             if (stream !== this.log.current) throw stale()
             const sources = [source, frozen(target)]
             if (entry) {
                 const row = record({ ...entry, links: [...entry.links, link] }, `shared-${access}`, pending)
                 await this.write(selection, row, sources)
             } else {
-                await this.saveDirectory(selection, mainPreview, encode({ format: 1, link }), pending, sources, [],
+                await this.saveDirectory(selection, mainPreview, encode({ format: directoryFormat([link]), link }), pending, sources, [],
                     latest => latest.preview?.stream === link.stream)
+                this.mainLive = focus?.embed === 'live'
+                this.checkedMain = source.version
             }
         } catch (cause) {
             // Discard only a still-pending grant. A lost response must not
@@ -550,6 +645,7 @@ export class Branches {
             const { stream } = selection.preview
             await retry(() => request(this.log.main, 'DELETE', { stream }))
             await this.saveDirectory(selection, mainPreview, null, random(), [], [], latest => latest.preview?.stream !== stream)
+            this.mainLive = false
             return
         }
         const entry = find(selection, this.current)
@@ -560,19 +656,21 @@ export class Branches {
         await retry(() => request(this.log.main, 'DELETE', { stream: link.stream }))
         const retained = [...entry.retained ?? []]
         if (access === 'edit') {
-            try { await this.recover(entry, link) }
-            catch { retained.push(keyOf(link)) }
+            const binding = bindingOf(link)
+            const closed = { ...keyOf(link), ...(binding && { binding }) }
+            try { await this.recover(entry, closed) }
+            catch { retained.push(closed) }
         }
         const links = entry.links.filter(item => item !== link)
         await this.write(selection, record({ ...entry, links, retained }, `revoked-${access}`))
     }
 
-    private async recover(entry: RecordV1, link: BranchKey) {
+    private async recover(entry: RecordV1, link: RetainedKey) {
         const shared = await this.log.open(keyOf(link), true)
         const branch = await this.log.open(keyOf(entry), false)
         await shared.sync()
         await branch.sync()
-        await this.log.receive(shared, branch)
+        await this.log.receive(shared, branch, link.binding)
         await branch.sync()
     }
 
@@ -580,7 +678,7 @@ export class Branches {
         const selection = await this.selection()
         const entry = find(selection, this.current)
         if (entry.state !== 'active') throw stale()
-        const retained: BranchKey[] = []
+        const retained: RetainedKey[] = []
         let separate: unknown
         for (const link of entry.retained ?? []) {
             try { await this.recover(entry, link) }
@@ -662,7 +760,7 @@ export class Branches {
         // new work on Main from the edits it previously contributed.
         const next = merging ? record({ ...entry, state: 'merged', links: [], base: plan.branch.pin, origin: 'branch' }, 'merged', requestId)
             : record({ ...entry, base: plan.main.pin, origin: 'main' }, 'updated', requestId)
-        save.finalize = { stream: this.log.catalogue, key: prefix + entry.stream, value: encode(next) }
+        save.finalize = { stream: this.log.catalogue, key: prefix + entry.stream, value: encodeEntry(next) }
         if (prepared.submitted !== undefined) throw stale()
         prepared.submitted = signature
         try {

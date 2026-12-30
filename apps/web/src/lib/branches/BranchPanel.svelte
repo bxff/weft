@@ -1,9 +1,9 @@
 <script lang="ts">
     import { tick } from 'svelte'
     import { syncUpdate } from '../../../../../device/revisions/offline'
-    import { Archive, ArrowLeft, Check, ChevronDown, Eye, GitBranch, History, Pencil, Plus, RefreshCw, Share2, X } from '@lucide/svelte'
-    import type { Branches, BranchSummary, Review, Resolution, ShareKey } from '../../../../../device/revisions/branches'
-    import { shareUrl } from './link'
+    import { Archive, ArrowLeft, Check, ChevronDown, CodeXml, Copy, Eye, GitBranch, History, Link, Pencil, Plus, RefreshCw, Share2, X } from '@lucide/svelte'
+    import type { Branches, BranchSummary, EmbedMode, Review, Resolution, ShareKey } from '../../../../../device/revisions/branches'
+    import { shareLinks } from './link'
     import BranchReview from './BranchReview.svelte'
 
     let { current, displayed, pages, index, paper, disabled, local, version, relay, perform, changed, templates }: {
@@ -37,13 +37,25 @@
     let loaded = $state(false)
     let mainPreviewAt = $state<number>()
     let mainPreviewPage = $state<number>()
-    let pageOnly = $state(false)
+    let mainEmbed = $state<EmbedMode>()
+    let embedding = $state(false)
+    let permission = $state<Role>('view')
+    let updates = $state<'snapshot' | 'live'>('snapshot')
+    let only = $state(true)
+    let manual = $state(false)
+    let scope = $state<'all' | 'page'>('all')
     const multiple = $derived(pages.length > 1)
     const archived = $derived(rows.filter(row => row.state !== 'active'))
     const active = $derived(rows.find(row => row.id === current?.id))
     const available = $derived(rows.filter(row => row.state === 'active'))
     const previewAt = $derived(current ? active?.previewAt : mainPreviewAt)
     const previewPage = $derived(current ? active?.previewPage : mainPreviewPage)
+    const viewEmbed = $derived(current ? active?.viewEmbed : mainEmbed)
+    const viewing = $derived(active ? active.links.includes('view') : mainPreviewAt !== undefined || !!mainEmbed)
+    const existing = $derived(permission === 'view' ? viewing : !!active?.links.includes('edit'))
+    const embedded = $derived(permission === 'view' ? viewEmbed : active?.editEmbed ? 'edit' : undefined)
+    const chosen = $derived<EmbedMode>(permission === 'edit' ? 'edit' : updates)
+    const onePage = $derived(existing ? permission === 'view' ? previewPage : active?.editPage : only ? index + 1 : undefined)
     let selected = $state.raw<BranchSummary>()
     let screen = $state<Screen>('list')
     let working = $state(false)
@@ -52,23 +64,38 @@
     let name = $state('')
     let field = $state<HTMLInputElement>()
     let review = $state.raw<Review>()
-    let link = $state.raw<{ access: Role; url: string }>()
+    let link = $state.raw<{ access: Role; url: string; embed?: string }>()
     let linkField = $state<HTMLInputElement>()
-    let copied = $state(false)
+    let embedField = $state<HTMLInputElement>()
+    let copied = $state<'url' | 'embed'>()
     let revoking = $state<Role>()
     const title = $derived(screen === 'create' ? 'Create branch' : screen === 'rename' ? 'Rename branch'
         : screen === 'archive' ? 'Archive branch?' : screen === 'activity' ? 'Recent activity'
         : screen === 'share' ? 'Share notebook' : screen === 'review' ?
             (review?.action === 'merge' ? 'Review changes' : 'Update from Main') : 'Branches')
 
+    function clearLink() {
+        manual = false
+        error = ''
+        copied = undefined
+        link = revoking = undefined
+    }
+
+    function method(embed: boolean) {
+        embedding = embed
+        permission = embed && !version && active?.editEmbed && !viewEmbed ? 'edit' : 'view'
+        updates = 'snapshot'
+        only = true
+        clearLink()
+    }
+
     function show(next: Screen, row?: BranchSummary) {
         screen = next
-        pageOnly = false
+        scope = 'all'
         selected = row
         name = row?.name ?? ''
-        error = ''
-        stale = copied = false
-        link = revoking = undefined
+        stale = false
+        method(false)
         if (next !== 'review') review = undefined
         if (next === 'create' || next === 'rename') void tick().then(() => {
             field?.focus()
@@ -87,6 +114,9 @@
         if ((cause instanceof Error ? cause.message : cause) === 'Branch predates a restored page')
             return 'This branch and Main use different versions of a restored page. Your edits are saved. Start a new branch from Main.'
         if (sharing === 'image') return 'A linked photo is missing or can’t be displayed. Check the photos on this branch.'
+        if (sharing === 'embed') return 'Weft couldn’t print this page in full. Check its length, images and template before trying again.'
+        if (sharing === 'opacity') return 'Weft can’t embed pages with transparent shapes or groups. Choose another page or version.'
+        if (sharing === 'crop') return 'Editors could see the whole photo behind a crop. Choose View only or remove the cropped photo.'
         if (sharing === 'shape') return 'A shape can’t be shared safely. Check for external links and unsupported formatting.'
         if ((cause as { paper?: boolean })?.paper) return active?.links.includes('edit')
             ? 'A guest edited an earlier page or PDF. Revoke the edit link in Share to keep those edits separate and continue.'
@@ -121,6 +151,7 @@
                     directoryRevision = directory.revision
                     mainPreviewAt = directory.mainPreviewAt
                     mainPreviewPage = directory.mainPreviewPage
+                    mainEmbed = directory.mainEmbed
                     loaded = true
                 }
             })
@@ -171,34 +202,56 @@
 
     function disclose(access: Role, create: boolean) {
         revoking = link = undefined
-        copied = false
-        const focus = { id: pages[index]!, number: index + 1, total: pages.length, only: access === 'view' && pageOnly }
+        copied = undefined
+        manual = false
+        const embed = embedding
+        const focus = { id: pages[index]!, number: index + 1, total: pages.length,
+            only: embed ? only : access === 'view' && scope === 'page', ...(embed && { embed: chosen }) }
         void execute(async branches => {
             const invitation = create ? await branches.share(access, displayed, focus, directoryRevision)
                 : await branches.link(access, directoryRevision)
-            // A single-sheet preview already opens on its only sheet. Its
-            // original position belongs to the owner, never to the link.
-            const startPage = invitation.focus?.only || invitation.focus?.total === 1 ? undefined : invitation.focus?.id
-            link = { access, url: shareUrl({ ...invitation, startPage }, relay) }
-            await tick()
-            linkField?.select()
+            link = { access, ...shareLinks(invitation, relay) }
+            if (!embed) {
+                await tick()
+                linkField?.select()
+            }
         })
     }
 
-    async function copy() {
-        if (!link) return
+    async function copy(kind: 'url' | 'embed') {
+        if (!link?.[kind]) return
         error = ''
         const invitation = link
         try {
-            await navigator.clipboard.writeText(invitation.url)
-            if (link === invitation) copied = true
+            await navigator.clipboard.writeText(link[kind])
+            if (link === invitation) copied = kind
         } catch {
             if (link !== invitation) return
-            linkField?.select()
-            error = 'Select and copy the link above.'
+            if (embedding) {
+                manual = true
+                await tick()
+                if (link !== invitation) return
+            }
+            const field = kind === 'embed' ? embedField : linkField
+            field?.select()
+            error = kind === 'embed' ? 'Select and copy the embed code above.' : 'Select and copy the link above.'
         }
     }
 </script>
+
+{#snippet revoke(access: Role)}
+    {#if revoking === access}
+        <button class="wf-dialog-button wf-dialog-button--confirm" disabled={working || local}
+            onclick={() => execute(async branches => {
+                revoking = undefined
+                await branches.revoke(access, directoryRevision)
+            })}>Confirm revoke</button>
+        <button class="wf-path-button" disabled={working} onclick={() => revoking = undefined}>Cancel</button>
+    {:else}
+        <button class="wf-path-button" disabled={working || local}
+            onclick={() => { clearLink(); revoking = access }}>{embedding ? 'Revoke embed' : 'Revoke ' + access + ' link'}</button>
+    {/if}
+{/snippet}
 
 <button class="wf-path-button trigger" class:branch={!!current} disabled={disabled || working}
     aria-haspopup="dialog" aria-label={version ? 'Create branch from this version' : 'Branches'}
@@ -264,6 +317,12 @@
         {/each}
     {:else if screen === 'share'}
       {#if loaded && (!current || active?.state === 'active')}
+        {#if !paper}
+            <div class="methods" role="group" aria-label="Share as">
+                <button aria-pressed={!embedding} disabled={working} onclick={() => method(false)}><Link size={15} />Link</button>
+                <button aria-pressed={embedding} disabled={working} onclick={() => method(true)}><CodeXml size={17} />Embed</button>
+            </div>
+        {/if}
         <div class="source">
             {#if version}
                 <span>Selected version of Main</span>
@@ -276,10 +335,95 @@
                         <option value={row.id}>{row.name}</option>
                     {/each}
                 </select>
-            {:else}
-                <GitBranch size={15} aria-hidden="true" /> Main
             {/if}
         </div>
+        {#if embedding && !paper}
+            {#if !version}
+                <label class="setting">Permission
+                    <select class="wf-dialog-input" bind:value={permission} disabled={working || local} onchange={clearLink}>
+                        <option value="view">View only</option>
+                        <option value="edit">Can edit</option>
+                    </select>
+                </label>
+            {/if}
+            {#if existing && !embedded}
+                <p>There’s already {permission === 'view' ? 'a view' : 'an edit'} link for this notebook.
+                    Revoke it under <strong>Link</strong> to create an embed with this permission.</p>
+                <button class="wf-dialog-button mt-3" disabled={working} onclick={() => method(false)}>Manage link</button>
+            {:else}
+                {#if !existing}
+                    <label class="setting">Pages
+                        <select class="wf-dialog-input" bind:value={only} disabled={working || local}>
+                            <option value={true}>Page {index + 1} only</option>
+                            <option value={false}>All pages ({pages.length})</option>
+                        </select>
+                    </label>
+                    {#if !version && permission === 'view'}
+                        <label class="setting">Updates
+                            <select class="wf-dialog-input" bind:value={updates} disabled={working || local}>
+                                <option value="snapshot">This version only</option>
+                                <option value="live">Include later edits</option>
+                            </select>
+                        </label>
+                    {/if}
+                {:else}
+                    <h4>{#if permission === 'view'}<Eye size={16} />{:else}<Pencil size={16} />{/if}
+                        {onePage ? 'Page ' + onePage + ' only (when shared)' : 'All pages'}
+                    </h4>
+                {/if}
+                {#if permission === 'edit'}
+                    <p>Anyone with the code can edit {onePage ? 'the shared page' : 'all pages, including new ones'}.
+                        {active ? 'Edits go to this branch.' : 'Weft creates a branch for edits.'}
+                        You review changes before merging into Main.</p>
+                {:else if (embedded ?? chosen) === 'live'}
+                    <p>Readers see later edits {onePage ? 'on this page' : 'and new pages'} when you sync in Weft on the web.</p>
+                {:else}
+                    <p>Readers see {onePage ? 'page ' + onePage : 'all pages'} as shared. Later edits stay private.</p>
+                    {#if previewAt !== undefined}
+                        <p class="fine">Shared <time datetime={new Date(previewAt).toISOString()}>{new Date(previewAt).toLocaleString()}</time></p>
+                    {/if}
+                {/if}
+                {#if link?.embed}
+                    <p class="mt-3">In Braid, paste the HTML on its own line with a blank line above and below.</p>
+                    <div class="actions">
+                        <button class="wf-dialog-button primary" disabled={working} onclick={() => copy('embed')}>
+                            <Copy size={15} />{copied === 'embed' ? 'Copied' : 'Copy embed'}
+                        </button>
+                        <button class="wf-dialog-button" disabled={working} onclick={() => copy('url')}>
+                            {copied === 'url' ? 'Copied' : 'Copy link'}
+                        </button>
+                    </div>
+                    <details class="manual" bind:open={manual}>
+                        <summary>Show code and link</summary>
+                        <label>Embed code
+                            <input class="wf-dialog-input" bind:this={embedField} readonly value={link.embed}
+                                autocomplete="off" spellcheck="false" onfocus={event => event.currentTarget.select()} />
+                        </label>
+                        <label>{permission === 'view' ? 'View link' : 'Edit link'}
+                            <input class="wf-dialog-input" bind:this={linkField} readonly value={link.url}
+                                autocomplete="off" spellcheck="false" onfocus={event => event.currentTarget.select()} />
+                        </label>
+                    </details>
+                {/if}
+                <p class="fine">The host and anyone with the code get the key. No sign-in is required.
+                    {#if (embedded ?? chosen) !== 'snapshot'}They can keep earlier shared versions.{/if}</p>
+                {#if revoking}
+                    <p class="mt-3" role="alert">The embed and its link will stop working. Saved copies will remain.
+                        {#if revoking === 'edit'}Editors who are offline won’t be able to send unsynced edits.{/if}</p>
+                {/if}
+                <div class="actions">
+                    {#if !link && !revoking}
+                        <button class="wf-dialog-button primary" disabled={working || local} onclick={() => disclose(permission, !existing)}>
+                            {existing ? 'Show embed' : permission === 'edit' ? 'Create editable embed' : 'Create embed'}
+                        </button>
+                    {/if}
+                    {#if existing}{@render revoke(permission)}{/if}
+                    {#if existing && permission === 'edit' && !revoking}
+                        <button class="wf-link" disabled={working || local} onclick={() => compare('merge')}>Review changes</button>
+                    {/if}
+                </div>
+            {/if}
+        {:else}
         <p>No account or password required.</p>
         {#if active?.retained}
             <p class="mt-3" role="alert">A revoked link has edits that couldn’t be verified or synced.
@@ -289,32 +433,34 @@
         {/if}
         {#each ['view', 'edit'] as type}
             {@const access = type === 'view' ? 'view' : 'edit'}
-            {@const enabled = active ? active.links.includes(access) : access === 'view' && mainPreviewAt !== undefined}
+            {@const enabled = access === 'view' ? viewing : active?.links.includes(access)}
             <section>
                 <h4>{#if access === 'view'}<Eye size={16} /> View only{:else}<Pencil size={15} /> Can edit{/if}</h4>
                 {#if access === 'view'}
                     {#if previewAt !== undefined}
                         <p>{previewPage ? 'Page ' + previewPage + ' only' : 'All pages'} · Preview created
                             <time datetime={new Date(previewAt).toISOString()}>{new Date(previewAt).toLocaleString()}</time>.
-                            Revoke this link to share a different preview.</p>
+                            {viewEmbed ? 'Revoking this link also closes its embed.' : 'Revoke this link to share a different version.'}</p>
                     {:else if enabled}
-                        <p>This older link includes future edits. Revoke it to share a fixed preview.</p>
+                        <p>{previewPage ? 'Page ' + previewPage + ' only (when shared).' : 'All pages.'}
+                            This link includes future edits. {viewEmbed ? 'Revoking it also closes its embed.' : 'Revoke it to share just one version.'}</p>
                     {:else}
                         {#if multiple}
                             <fieldset class="scope" disabled={working || local}>
                                 <legend class="sr-only">Pages in the preview</legend>
-                                <label><input type="radio" bind:group={pageOnly} value={false} /> All pages</label>
-                                <label><input type="radio" bind:group={pageOnly} value={true} /> This page only</label>
+                                <label><input type="radio" bind:group={scope} value="all" /> All pages</label>
+                                <label><input type="radio" bind:group={scope} value="page" /> This page only</label>
                             </fieldset>
-                            <p>{pageOnly ? 'Page ' + (index + 1) + ' only.' : 'Opens on page ' + (index + 1) + '.'}
+                            <p>{scope === 'page' ? 'Page ' + (index + 1) + ' only.' : 'Opens on page ' + (index + 1) + '.'}
                                 Later edits stay private.</p>
                         {:else}
                             <p>Share a preview of this version. Later edits stay private.</p>
                         {/if}
                     {/if}
                 {:else}
-                    <p>{active ? 'Editors can change every page in this branch.' : 'Weft creates a branch with all pages.'}
-                        You choose what to merge into Main.</p>
+                    <p>{active?.editPage ? 'Editors can change one page (page ' + active.editPage + ' when shared).' :
+                        active ? 'Editors can change every page in this branch.' : 'Weft creates a branch with all pages.'}
+                        You choose what to merge into Main. {active?.editEmbed ? 'Revoking this link also closes its embed.' : ''}</p>
                 {/if}
                 {#if revoking === 'edit' && access === 'edit'}
                     <p class="mt-2" role="alert">Editors who are offline won’t be able to send their unsynced edits after you revoke this link.</p>
@@ -328,20 +474,9 @@
                         <input class="wf-dialog-input" bind:this={linkField} readonly value={link.url}
                             aria-label={access === 'view' ? 'View link' : 'Edit link'} autocomplete="off"
                             spellcheck="false" onfocus={event => event.currentTarget.select()} />
-                        <button class="wf-dialog-button primary" disabled={working} onclick={copy}>{copied ? 'Copied' : 'Copy link'}</button>
+                        <button class="wf-dialog-button primary" disabled={working} onclick={() => copy('url')}>{copied === 'url' ? 'Copied' : 'Copy link'}</button>
                     {/if}
-                    {#if enabled}
-                        {#if revoking === access}
-                            <button class="wf-dialog-button wf-dialog-button--confirm" disabled={working || local}
-                                onclick={() => execute(async branches => {
-                                    revoking = undefined
-                                    await branches.revoke(access, directoryRevision)
-                                })}>Confirm revoke</button>
-                        {:else}
-                            <button class="wf-path-button" disabled={working || local}
-                                onclick={() => { link = undefined; revoking = access }}>Revoke {access} link</button>
-                        {/if}
-                    {/if}
+                    {#if enabled}{@render revoke(access)}{/if}
                 </div>
                 {#if access === 'edit' && enabled}
                     <div class="actions">
@@ -357,11 +492,13 @@
         {/if}
         <details class="fine">
             <summary>More about public links</summary>
-            <p>Guests can save shared photos and their metadata. They can’t see page names or your private history.</p>
-            <p class="mt-2">Templates appear as images or blank paper if unavailable. Editors can draw and erase on existing pages,
+            <p>Ordinary links can include photos and their metadata. View-only embeds use pictures of the shared pages.
+                Guests can’t see page names or your private history.</p>
+            <p class="mt-2">Ordinary links show blank paper for unavailable templates. Editors can draw and erase on existing pages,
                 using up to 64 MiB of your storage. Open their branch to sync edits.</p>
             <p class="mt-2">Revoking a link stops future access. People can keep copies they already received.</p>
         </details>
+        {/if}
       {:else if loaded}
         <p role="alert">This branch is no longer active. Return to Branches to choose another.</p>
       {/if}
@@ -456,11 +593,23 @@
     h3 { overflow-wrap: anywhere; }
     h4 { color: var(--gray-f); font-weight: 600; margin-bottom: 0.25rem; }
     .source { color: var(--gray-f); margin-bottom: 0.6rem; }
+    .source:empty { display: none; }
+    .methods { display: flex; gap: 3px; margin-bottom: 1rem; padding: 3px; background: var(--gray-2); border-radius: 9px; }
+    .methods button { display: flex; flex: 1; justify-content: center; align-items: center; gap: 0.4rem;
+        min-height: 2.1rem; border-radius: 6px; font-weight: 500; }
+    .methods button[aria-pressed="true"] { color: var(--gray-f); background: var(--wf-editor-background); box-shadow: 0 1px 3px #0002; }
+    .setting, .source:has(select) { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); align-items: center; gap: 0.5rem;
+        margin-bottom: 0.7rem; color: var(--gray-f); }
+    .setting select, .source select { min-width: 0; margin: 0; width: 100%; background: var(--wf-editor-background); }
+    @media (max-width: 390px) {
+        .setting, .source:has(select) { grid-template-columns: 5.2rem minmax(0, 1fr); }
+    }
+    .manual { margin: 0.75rem 0 0; border: 0; padding: 0; font-size: 0.85rem; }
+    .manual input { display: block; width: 100%; margin: 0.25rem 0 0.6rem; }
     .scope { display: flex; flex-wrap: wrap; gap: 0 1.25rem; margin: 0.1rem 0 0.35rem; }
     .scope label { display: inline-flex; align-items: center; gap: 0.4rem; min-height: 2rem; color: var(--gray-f); cursor: pointer; }
     .scope input { width: 1rem; height: 1rem; margin: 0; cursor: pointer; accent-color: var(--blue); }
     .source label { white-space: nowrap; }
-    .source select { flex: 1; min-width: 0; margin: 0; background: var(--wf-editor-background); }
     section, details { margin-top: 1rem; padding-block: 1rem 0.2rem; border-top: 1px solid var(--gray-3); }
     .entry { justify-content: space-between; min-height: 2.5rem; }
     .choice, .new { min-width: 0; flex: 1; padding: 0.55rem 0.45rem; border-radius: 6px; text-align: left; }

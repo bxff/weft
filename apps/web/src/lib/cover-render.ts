@@ -1,14 +1,15 @@
-import { crdtIdKey, linearizeRootText, type Group, type Image as Photo, type Line, type RmDocument, type SceneItem } from '@weft/rm-format'
+import { crdtIdKey, linearizeRootText, RmDocument, type Group, type Image as Photo, type Line, type SceneItem } from '@weft/rm-format'
 import { progressivePaperProInk, readViewerInkArgb, supportsPaperProInk, viewerGlyphColor,
     type NativeStroke } from '@weft/rm-ink/paper-pro'
 import { getStyleFn, penColorRgb, penToBrush } from '@weft/rm-ink/pure'
-import { requireTextLayout } from '@weft/sync-engine'
+import { hasUnresolvedLayer, requireTextLayout } from '@weft/sync-engine'
 import type { CoverRenderer } from '../../../../device/revisions/client'
+import type { PrintedSheet } from './printed-pdf'
 import { NotebookPdf, whileOpen } from './pdf-render'
 import { imageFaces, imageFrame } from './tldraw/image-texture'
 import { PDF_INK_PER_PT, notebookPaper, notebookWidth } from '@weft/rm-ink/sheet'
 import { paragraphsToRichText } from './tldraw/device-text-richtext'
-import { buildSvgLines, checkboxBounds } from './tldraw/device-text-svg'
+import { buildSvgLines, checkboxBounds, svgContentBounds } from './tldraw/device-text-svg'
 import { MARKER_BASELINE_DROP_INK, nativeTextFontSpecs } from './tldraw/text-metrics'
 import { computeAnchorOffsets } from './tldraw/text-anchor-layout'
 
@@ -16,13 +17,13 @@ type Context = CanvasRenderingContext2D
 
 // Use the same measured lines and individual glyph positions as device-text.
 // Keep the preview out of the editor's live layout and undo caches.
-async function textLayout(doc: RmDocument) {
-    const text = requireTextLayout(doc, true)
+async function textLayout(doc: RmDocument, cover: boolean) {
+    const text = requireTextLayout(doc, cover)
     if (!text) return
     const paragraphs = linearizeRootText(text)
     await Promise.all([...nativeTextFontSpecs(paragraphs)].map(font => document.fonts.load(font).catch(() => {})))
     const lines = buildSvgLines(paragraphsToRichText(paragraphs), text.width)
-    return (ctx: Context) => {
+    const paint = (ctx: Context) => {
         ctx.save()
         ctx.translate(text.posX, text.posY)
         ctx.fillStyle = ctx.strokeStyle = '#000'
@@ -47,14 +48,15 @@ async function textLayout(doc: RmDocument) {
         }
         ctx.restore()
     }
+    return { paint, bottom: cover ? 0 : text.posY + (svgContentBounds(lines)?.y1 ?? 0) }
 }
 
 async function photo(ctx: Context, item: Photo, read: Parameters<CoverRenderer>[1], signal: AbortSignal) {
     const frame = imageFrame(item)
-    if (!frame || !item.filename) return
+    if (!frame || !item.filename) return false
     const bytes = await read(item.filename)
     signal.throwIfAborted()
-    if (!bytes) return
+    if (!bytes) return false
     const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)]))
     ctx.save()
     try {
@@ -74,6 +76,7 @@ async function photo(ctx: Context, item: Photo, read: Parameters<CoverRenderer>[
             if (texture.flipY) ctx.transform(1, 0, 0, -1, 0, 1)
             ctx.drawImage(bitmap, 0, 0, 1, 1)
         }
+        return true
     } finally { bitmap.close(); ctx.restore() }
 }
 
@@ -92,16 +95,45 @@ function legacyInk(ctx: Context, line: Line) {
     ctx.stroke()
 }
 
+type Page = Pick<Parameters<CoverRenderer>[0], 'doc' | 'source' | 'landscape'>
+type Mark = { item: Exclude<SceneItem, Group>; dx: number; dy: number; argb: number | undefined }
+
+// Match the editor's full writable sheet, including ink below the first
+// screen. A library cover intentionally crops to a small, fixed rectangle.
+function sheetHeight(items: Mark[], bottom = 0) {
+    for (const { item, dy } of items) {
+        if (item.kind === 'line') for (const p of item.points) bottom = Math.max(bottom, p.y + dy)
+        if (item.kind === 'image') for (let i = 1; i < item.vertices.length; i += 4)
+            bottom = Math.max(bottom, item.vertices[i]! + dy)
+        if (item.kind === 'glyphRange') for (const r of item.rectangles) bottom = Math.max(bottom, r.y + r.h + dy)
+    }
+    return Math.ceil(Math.max(2954, bottom + 400))
+}
+
+export const renderCover: CoverRenderer = (page, read, signal, fits) => renderPage(page, read, signal, fits)
+
+export async function printNotebookPage(ink: Uint8Array, read: Parameters<CoverRenderer>[1], signal: AbortSignal, template?: unknown[]) {
+    const doc = RmDocument.parse(ink, { readOnly: true })
+    if (hasUnresolvedLayer(doc)) throw Error('Unresolved layer')
+    return renderPage({ doc, source: undefined }, read, signal, undefined, { template })
+}
+
 // tldraw saves its projected shapes as native strokes. Paint the resolved
 // native tree once, in document order, including text-anchored placements.
-export const renderCover: CoverRenderer = async ({ doc, source, landscape = false }, read, signal, fits) => {
+function renderPage(page: Page, read: Parameters<CoverRenderer>[1], signal: AbortSignal,
+    fits?: Parameters<CoverRenderer>[3]): Promise<Uint8Array | undefined>
+function renderPage(page: Page, read: Parameters<CoverRenderer>[1], signal: AbortSignal,
+    fits: undefined, print: { template: unknown[] | undefined }): Promise<PrintedSheet>
+async function renderPage({ doc, source, landscape = false }: Page, read: Parameters<CoverRenderer>[1],
+    signal: AbortSignal, fits?: Parameters<CoverRenderer>[3], print?: { template: unknown[] | undefined }):
+    Promise<PrintedSheet | Uint8Array | undefined> {
     const pdf = new NotebookPdf()
     const close = () => pdf.close()
     const canvas = document.createElement('canvas')
     signal.addEventListener('abort', close, { once: true })
     try {
         signal.throwIfAborted()
-        const text = await whileOpen(textLayout(doc), signal)
+        const text = await whileOpen(textLayout(doc, !print), signal)
         signal.throwIfAborted()
         const anchors = computeAnchorOffsets(doc)
         const colors = new Map<string, number | undefined>()
@@ -113,7 +145,7 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
 
         const tree = doc.tree()
         const seen = new Set<Group>()
-        const items: { item: Exclude<SceneItem, Group>; dx: number; dy: number; argb: number | undefined }[] = []
+        const items: Mark[] = []
         function visit(group: Group, depth = 0) {
             if (group.visible?.value === false) return
             if (depth > 128 || seen.has(group)) throw Error('Invalid preview group')
@@ -121,6 +153,9 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
             const { dx, dy } = anchors.get(crdtIdKey(group.nodeId)) ?? { dx: 0, dy: 0 }
             for (const [id, item] of group.children.entries()) {
                 if (item.kind === 'group') { visit(item, depth + 1); continue }
+                // Empty paths and eraser gestures have no visible shape
+                // and must not extend the printed page.
+                if (print && item.kind === 'line' && (!item.points.length || !penToBrush(item.tool))) continue
                 items.push({ item, dx, dy, argb: colors.get(crdtIdKey(id)) })
             }
         }
@@ -136,14 +171,15 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
             item.kind === 'image' && item.filename && imageFrame(item) ? [item.filename] : []))) return
         const paper = source?.fileIndex != null
             ? await pdf.render(source.pdfId!, source.fileIndex, () => read('pdf'), signal, true) : undefined
-        if (!text && !items.length && (!paper || paper.blank)) return
-        const w = paper ? paper.w * PDF_INK_PER_PT : notebookWidth(pro, landscape)
-        const h = paper ? paper.h * PDF_INK_PER_PT : 0
+        if (!print && !text && !items.length && (!paper || paper.blank)) return
+        const w = paper ? paper.w * PDF_INK_PER_PT : notebookWidth(pro, !!print || landscape)
+        const h = paper ? paper.h * PDF_INK_PER_PT : print ? sheetHeight(items, text?.bottom) : 0
         // Supersample fine handwriting, then cache only the card-sized PNG.
         const width = paper || landscape ? 384 : 288
         const height = paper ? 512 : landscape ? 288 : 384
-        canvas.width = width * 2
-        canvas.height = height * 2
+        if (print && (!Number.isFinite(h) || h > 8192 || w * h > 16_000_000)) throw Error('Page too tall')
+        canvas.width = print ? w : width * 2
+        canvas.height = print ? h : height * 2
         const ctx = canvas.getContext('2d', { willReadFrequently: true })!
         const scale = Math.min(canvas.width / w, canvas.height / h)
         const x = canvas.width / 2
@@ -157,7 +193,20 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
             signal.throwIfAborted()
             ctx.drawImage(background, -w / 2, 0, w, h)
         }
-        text?.(ctx)
+        if (print?.template) {
+            const { templateImage } = await import('./branches/template-image')
+            signal.throwIfAborted()
+            const template = await whileOpen(templateImage(print.template, { pro, w, h }), signal)
+            if (!template) throw Error('Cannot print template')
+            const image = new Image()
+            image.src = 'data:image/png;base64,' + template[2]
+            await whileOpen(image.decode(), signal)
+            ctx.save()
+            ctx.globalAlpha = 0.9
+            ctx.drawImage(image, -w / 2, 0, w, h)
+            ctx.restore()
+        }
+        text?.paint(ctx)
 
         if (items.length >= 512) await pause()
         const strokes: NativeStroke[] = []
@@ -184,7 +233,10 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
             await flush()
             ctx.save()
             ctx.translate(dx, dy)
-            if (item.kind === 'image') await whileOpen(photo(ctx, item, read, signal), signal)
+            if (item.kind === 'image') {
+                const painted = await whileOpen(photo(ctx, item, read, signal), signal)
+                if (print && !painted) throw Error('Cannot print photo')
+            }
             if (item.kind === 'line') legacyInk(ctx, item)
             if (item.kind === 'glyphRange') {
                 const [r, g, b, a] = viewerGlyphColor(item.color, argb)
@@ -196,6 +248,12 @@ export const renderCover: CoverRenderer = async ({ doc, source, landscape = fals
         }
         await flush()
         signal.throwIfAborted()
+        if (print) {
+            const { printSheet } = await import('./printed-pdf')
+            const sheet = await printSheet(canvas, w / 2, h / 2)
+            signal.throwIfAborted()
+            return sheet
+        }
         const small = document.createElement('canvas')
         small.width = width
         small.height = height
