@@ -489,13 +489,30 @@ impl Log {
         self.remembered.insert(tag.clone(), have);
         Ok(tag)
     }
+    pub(crate) fn names_draft(&self, tag: &str) -> bool {
+        self.receipt(tag).is_ok_and(|r| r.named_draft.is_some())
+    }
+
     pub fn remember(&mut self, tag: &str, have: &[Have]) -> R<()> {
-        if self.receipt(tag).is_ok_and(|r| r.named_draft.is_some()) {
+        if self.names_draft(tag) {
             if self.selection(tag)? != have || !missing(have, &self.index.have)?.is_empty() {
                 return Err(INVALID);
             }
             return Ok(());
         }
+        self.remember_fingerprint(tag, have)
+    }
+
+    // A draft and Main can cover identical saves but select different bytes.
+    #[cfg(unix)]
+    pub(crate) fn remember_inventory(&mut self, inventory: &Inventory) -> R<()> {
+        if self.names_draft(&inventory.tag) {
+            return Err(INVALID);
+        }
+        self.remember_fingerprint(&inventory.tag, &inventory.have)
+    }
+
+    fn remember_fingerprint(&mut self, tag: &str, have: &[Have]) -> R<()> {
         if self.fingerprint(have)? != tag {
             return Err(INVALID);
         }

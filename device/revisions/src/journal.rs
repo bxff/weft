@@ -220,6 +220,12 @@ impl Journal {
             Ok(())
         })?;
         Self::remember_views(&mut log, &state)?;
+        // Older versions accepted exact draft selections as receipts. Retain
+        // their authenticated ranges for rollback checks, never as an ack.
+        state.rewound |= state
+            .receipt
+            .as_ref()
+            .is_some_and(|r| log.names_draft(&r.tag));
         let mut recovered_origin = false;
         for copy in state.copies.values() {
             // A pending delivery or receipt may also retain the original
@@ -684,7 +690,12 @@ impl Journal {
     }
 
     pub fn frontier(&self) -> Vec<String> {
-        self.state.receipt.iter().map(|r| r.tag.clone()).collect()
+        self.state
+            .receipt
+            .iter()
+            .filter(|r| !self.state.rewound || !self.log.names_draft(&r.tag))
+            .map(|r| r.tag.clone())
+            .collect()
     }
 
     pub fn pending_keys(&self) -> BTreeSet<String> {
@@ -1068,7 +1079,9 @@ impl Journal {
         {
             return Ok(());
         }
-        self.log.remember(tag, have).map_err(io::Error::other)?;
+        self.log
+            .remember_inventory(inventory)
+            .map_err(io::Error::other)?;
         if self.log.have() == *have {
             self.state.previous_seeds.clear()
         }
