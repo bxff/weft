@@ -93,7 +93,7 @@ index aaa1705e9e3ef19232014da69fddbce64023132c..bc6cf3fe04c63d3b40680749e75d001d
  			}
  		}
 diff --git a/dist-cjs/lib/ui/hooks/useClipboardEvents.js b/dist-cjs/lib/ui/hooks/useClipboardEvents.js
-index c884d55c451d5ff88873d6bfbed4d1446db6a53f..4b1244b95b09bb96528592580ff00348e309d589 100644
+index c884d55c451d5ff88873d6bfbed4d1446db6a53f..0b55065e55db121d0bf84bd89c26469d1768019f 100644
 --- a/dist-cjs/lib/ui/hooks/useClipboardEvents.js
 +++ b/dist-cjs/lib/ui/hooks/useClipboardEvents.js
 @@ -436,4 +436 @@
@@ -123,18 +123,8 @@ index c884d55c451d5ff88873d6bfbed4d1446db6a53f..4b1244b95b09bb96528592580ff00348
 +    // A clipboard prompt can outlive the selection or a concurrent edit.
 +    const current = selected();
 +    if (current.length !== cutting.length || cutting.some((shape, i) => shape !== current[i])) return true;
-@@ -627 +629,8 @@
--      if (nav.clipboard?.read) {
-+      // Use the event for plain text. A space can stand in for a drawing.
-+      const data = e.clipboardData;
-+      const text = data?.items.length === 1 && data.items[0]?.type === "text/plain" && !data.files.length
-+          ? data.getData("text/plain") : "";
-+      if (text.trim()) {
-+        const source = Promise.resolve(text);
-+        handleClipboardThings(editor, [{ type: "text", source }], point, "native-event");
-+      } else if (nav.clipboard?.read) {
 diff --git a/dist-esm/lib/ui/hooks/useClipboardEvents.mjs b/dist-esm/lib/ui/hooks/useClipboardEvents.mjs
-index 12268cb265bd7eea30910072115ec19f9cec614a..459c5acb1f278c36ffc48cf6445530662a6547b0 100644
+index 12268cb265bd7eea30910072115ec19f9cec614a..33621bebf6f54941661fd34ffac4862b3afaee41 100644
 --- a/dist-esm/lib/ui/hooks/useClipboardEvents.mjs
 +++ b/dist-esm/lib/ui/hooks/useClipboardEvents.mjs
 @@ -407,4 +407 @@
@@ -164,18 +154,8 @@ index 12268cb265bd7eea30910072115ec19f9cec614a..459c5acb1f278c36ffc48cf644553066
 +    // A clipboard prompt can outlive the selection or a concurrent edit.
 +    const current = selected();
 +    if (current.length !== cutting.length || cutting.some((shape, i) => shape !== current[i])) return true;
-@@ -598 +600,8 @@
--      if (nav.clipboard?.read) {
-+      // Use the event for plain text. A space can stand in for a drawing.
-+      const data = e.clipboardData;
-+      const text = data?.items.length === 1 && data.items[0]?.type === "text/plain" && !data.files.length
-+          ? data.getData("text/plain") : "";
-+      if (text.trim()) {
-+        const source = Promise.resolve(text);
-+        handleClipboardThings(editor, [{ type: "text", source }], point, "native-event");
-+      } else if (nav.clipboard?.read) {
 diff --git a/src/lib/ui/hooks/useClipboardEvents.ts b/src/lib/ui/hooks/useClipboardEvents.ts
-index d8894508f3dfcc77a7a62306ca9ee0033dc45dab..d81ceb7072e06e6b6bb32e15e4bf268ca6637ea3 100644
+index d8894508f3dfcc77a7a62306ca9ee0033dc45dab..dfc1ed79d6c268ab23f1bdbfa12de6c88c4e5669 100644
 --- a/src/lib/ui/hooks/useClipboardEvents.ts
 +++ b/src/lib/ui/hooks/useClipboardEvents.ts
 @@ -675,5 +675 @@
@@ -206,13 +186,3 @@ index d8894508f3dfcc77a7a62306ca9ee0033dc45dab..d81ceb7072e06e6b6bb32e15e4bf268c
 +		// A clipboard prompt can outlive the selection or a concurrent edit.
 +		const current = selected()
 +		if (current.length !== cutting.length || cutting.some((shape, i) => shape !== current[i])) return true
-@@ -948 +949,8 @@
--			if (nav.clipboard?.read) {
-+			// Use the event for plain text. A space can stand in for a drawing.
-+			const data = e.clipboardData
-+			const text = data?.items.length === 1 && data.items[0]?.type === 'text/plain' && !data.files.length
-+				? data.getData('text/plain') : ''
-+			if (text.trim()) {
-+				const source = Promise.resolve(text)
-+				handleClipboardThings(editor, [{ type: 'text', source }], point, 'native-event')
-+			} else if (nav.clipboard?.read) {
