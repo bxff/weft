@@ -402,6 +402,7 @@ pub mod access;
 pub mod catalogue;
 pub mod codec;
 pub mod directory;
+mod drawing_rows;
 pub mod ink;
 #[cfg(unix)]
 pub mod journal;

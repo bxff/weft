@@ -20,6 +20,8 @@ pub use agreement::{Agreement, Comparison};
 #[cfg(all(unix, feature = "relay"))]
 pub(crate) use checkpoint::PublicationSummary;
 pub use timeline::{PageHistory, PageSave};
+#[cfg(test)]
+mod drawing_fixture;
 mod paper;
 mod shapes;
 mod wire;
@@ -335,6 +337,9 @@ pub struct Log {
     inherited_assets: BTreeSet<String>,
     prefix: Option<checkpoint::Prefix>,
     drawing: shapes::Cache,
+    // Optional acceleration for packing and reading. Never serialized
+    // into checkpoints or used as proof of receipt.
+    anchor: wire::DrawingCache,
     cache: std::cell::RefCell<BTreeMap<String, delta::Cached>>,
     archive_cut: std::cell::RefCell<Option<delta::ArchiveCut>>,
     page_order: std::cell::OnceCell<std::sync::Arc<[String]>>,
@@ -374,6 +379,7 @@ impl Log {
             paper: Default::default(),
             photos: Default::default(),
             drawing: Default::default(),
+            anchor: Default::default(),
             cache: Default::default(),
             archive_cut: Default::default(),
         }
@@ -669,7 +675,7 @@ impl Log {
         };
         let refs = body.references();
         check_size(&objects, objects.keys())?;
-        Save::wrap(&self.vault, ctx, &head, &data, objects, refs).map(Some)
+        Save::wrap(self, ctx, &head, &data, objects, refs).map(Some)
     }
 
     pub fn reseal(
@@ -679,7 +685,18 @@ impl Log {
         save: &Save,
         objects: &Objects,
     ) -> R<Package> {
-        let (h, mut body, _) = save.open(&self.vault, objects)?;
+        let mut opening = wire::DrawingOpening::default();
+        let (h, mut body, mut refs) = save.open_with(
+            &self.vault,
+            |id| objects.get(id).cloned().ok_or(MISSING),
+            &mut opening,
+        )?;
+        refs.extend(body.references());
+        refs.sort_unstable();
+        refs.dedup();
+        if refs != save.objects {
+            return Err(INVALID);
+        }
         let mut replacement = save.clone();
         let mut retained = Objects::new();
         for edit in body
@@ -697,13 +714,14 @@ impl Log {
             }
         }
         replacement.objects = body.references();
+        replacement.generation = generation;
         replacement.package(
-            &self.vault,
+            self,
             seed,
-            generation,
             &h,
             &wire::encode(&body)?,
             retained,
+            Some(opening),
         )
     }
 }
@@ -787,7 +805,8 @@ impl Log {
             }
             Ok(bytes)
         };
-        let (head, body, mut refs) = save.open_with(&self.vault, &mut load)?;
+        let mut opening = self.anchor.opening(save.generation);
+        let (head, body, mut refs) = save.open_with(&self.vault, &mut load, &mut opening)?;
         if let Some(prior) = self.index.get(&save.writer, save.seq) {
             if prior.commitment != save.commitment || prior.signature != save.signature {
                 return Err(REUSE);
@@ -933,6 +952,7 @@ impl Log {
         }
         // Do not modify coverage or the live document until the entire
         // authenticated transaction (including its assets) passes.
+        self.anchor.accept(save.generation, opening);
         if let Some(fork) = body.fork {
             self.fork = Some((rank.clone(), fork))
         }

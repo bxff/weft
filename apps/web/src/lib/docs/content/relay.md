@@ -58,6 +58,8 @@ The `head_offsets` array locates the encrypted header, sealer, signature, body h
 
 ## Publish a save
 
+See [Inside a drawing save](/docs/drawing-moves) for the meaning of each field in an append request and an experimental encoding of a paste and drag.
+
 Use the same [stream prefix](https://github.com/bxff/weft/blob/main/apps/cloud/src/packs.ts) as for `/read`.
 
 1. For each attachment chunk, `PUT /objects/{id}` with up to 4 MiB of encrypted bytes. Uncommitted chunks expire 24 hours after their last upload. Readers fetch them with `GET /objects/{id}`.
@@ -78,7 +80,9 @@ A signed-in browser posts JSON `null` to `/api/account/library`. For a configure
 
 The [browser](https://github.com/bxff/weft/blob/main/apps/web/src/lib/library-access.ts) uses AES-GCM with the relay address, account selection and root ID in the authenticated data. Each slot also binds its name. Moving an envelope to another account changes this input and the unlock fails. The profile opens the encrypted directory containing the notebook keys.
 
-For each stream the [Rust vault](https://github.com/bxff/weft/blob/main/device/revisions/src/lib.rs) uses XChaCha20-Poly1305 with a 32-byte key and fresh 24-byte nonces. A [second signature](https://github.com/bxff/weft/blob/main/device/revisions/src/log/wire.rs) binds the encrypted header and body hashes, generation, sealer and object IDs to the original save. During a key change the owner can `POST /replace` to reseal an existing save. The relay retains the previous copy with `prior > 0`. The original signature and history tag survive.
+For each stream the [Rust vault](https://github.com/bxff/weft/blob/main/device/revisions/src/lib.rs) uses XChaCha20-Poly1305 with a 32-byte key and fresh 24-byte nonces. A [second signature](https://github.com/bxff/weft/blob/main/device/revisions/src/log/wire.rs) binds the encrypted header and body hashes, generation, sealer and object IDs to the original save. Every `/append` requires the original writer to sign its encrypted copy.
+
+The browser keeps key history when the owner changes the library key. Already published saves remain readable. For a pending upload the original writer can renew the encryption and keep its signed receipt. A separate owner-only `POST /replace` endpoint also supports a different signer for an existing save. The relay retains the previous copy with `prior > 0`. The original signature and history tag survive.
 
 ### Switch accounts or open a link
 
