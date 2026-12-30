@@ -1,7 +1,7 @@
 import { expect, type Page } from '@playwright/test'
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { once } from 'node:events'
@@ -142,6 +142,8 @@ type Delivery = {
     root: string
     native: string
     tree: string
+    history: string
+    library: string
     start: () => Promise<string>
     drain: (boot: number) => Promise<string[]>
     refreshes: (path?: string) => string[]
@@ -203,7 +205,9 @@ async function withTablet(page: Page, baseURL: string | undefined, relative: str
             await expect.poll(healthEndpoint, { timeout }).toBeTruthy()
             return healthEndpoint() + '/api/health'
         }
-        await run({ root, native, tree, start, drain, refreshes,
+        const library = settings.directory.library
+        const history = join(root, 'history-' + library + '-' + settings.sync.replica)
+        await run({ root, native, tree, history, library, start, drain, refreshes,
             heard: path => notices.includes(path), exited: () => companion?.exitCode != null })
     } finally {
         await stop(companion)
@@ -1186,17 +1190,99 @@ timed('an offline edit reaches a second browser after a slow 748-shape download'
         } finally { await peer.close() }
     })
 
-test('a new notebook survives unrelated cold reads, a missing native photo and restart', async ({ page, browser, baseURL }) => {
+function nativeImport(i: number) {
+    return {
+        doc: crypto.randomUUID(), page: crypto.randomUUID(), name: 'Local import ' + i,
+        ink: penDocument(RmDocument.empty(crypto.randomUUID()), fixture(1).authorUuid, i * 100),
+    }
+}
+
+function publishImport(root: string, native: string, book: ReturnType<typeof nativeImport>) {
+    const dir = join(native, book.doc)
+    mkdirSync(dir)
+    writeFileSync(dir + '.content', JSON.stringify({ fileType: 'notebook', formatVersion: 2,
+        cPages: { pages: [{ id: book.page, idx: { value: 'aa' } }] } }))
+    writeFileSync(dir + '.metadata', JSON.stringify({ type: 'DocumentType', visibleName: book.name, parent: '' }))
+    writeFileSync(join(root, 'incoming'), book.ink)
+    renameSync(join(root, 'incoming'), join(dir, book.page + '.rm'))
+}
+
+test('fresh and queued native pen saves pass two stalled initial registrations', async ({ page, baseURL }) => {
+    test.setTimeout(80_000)
+    await createLibrary(page)
+    const initial = [0, 1, 2].map(nativeImport)
+    const fresh = nativeImport(3)
+    const blocked = new Set<string>()
+    let directory: string
+    const link = await coldReceiver(baseURL!, new Set(), scope => {
+        if (scope === directory) return false
+        if (blocked.size < 2) blocked.add(scope)
+        return blocked.has(scope)
+    })
+    try {
+        await withTablet(page, baseURL, fresh.doc + '.content', async ({ root, native, history, library, start }) => {
+            directory = library
+            for (const book of initial) publishImport(root, native, book)
+            const health = await start()
+            await expect.poll(() => link.waiting.size, { timeout: 8000 }).toBe(2)
+            await expect.poll(async () => (await (await fetch(health)).json()).historyPending).toBe(0)
+            await page.goto('/library')
+            const verify = async (book: typeof fresh) => {
+                await openNotebook(page, book.name)
+                await expect(page.locator('.tl-shape[data-shape-type=draw]')).toHaveCount(pens(book.ink).length, { timeout })
+                expect(pens(await exported(page))).toEqual(pens(book.ink))
+                expect(readFileSync(join(native, book.doc, book.page + '.rm'))).toEqual(book.ink)
+                await button(page, 'Close').click()
+            }
+            publishImport(root, native, fresh)
+            await expect(button(page, fresh.name)).toBeVisible({ timeout: 8000 })
+            await verify(fresh)
+            for (const book of initial) await expect(button(page, book.name)).toHaveCount(0)
+
+            // Opaque stream IDs reveal no document order. Edit all three
+            // in turn. The queued book must appear. A held book's journal
+            // must grow without cancelling its request. Read only lengths.
+            const bytes = () => [...blocked].reduce((n, id) => n + statSync(join(history, id, 'saves.v3')).size, 0)
+            let promoted = 0
+            for (const book of initial) {
+                const before = bytes()
+                book.ink = penDocument(RmDocument.parse(book.ink), fixture(1).authorUuid, 450)
+                writeFileSync(join(root, 'pen'), book.ink)
+                renameSync(join(root, 'pen'), join(native, book.doc, book.page + '.rm'))
+                await expect.poll(async () => bytes() > before || await button(page, book.name).isVisible(),
+                    { timeout: 8000 }).toBe(true)
+                if (bytes() > before) continue
+                await verify(book)
+                promoted++
+            }
+            expect(promoted).toBe(1)
+            expect(link.waiting).toEqual(blocked)
+            expect(link.held).toHaveLength(2)
+            link.release()
+            for (const book of initial) {
+                await expect(button(page, book.name)).toBeVisible({ timeout })
+                await verify(book)
+            }
+        }, link.origin)
+    } finally { await link.close() }
+})
+
+for (const mixed of [false, true]) test(mixed
+    ? 'a new notebook syncs both ways during stalled registrations and cold reads'
+    : 'a new notebook survives unrelated cold reads, a missing native photo and restart', async ({ page, browser, baseURL }) => {
     test.setTimeout(100_000)
     const code = await createLibrary(page)
+    const browserStreams = new Set<string>()
     async function create(name: string) {
         const post = page.waitForRequest('**/api/encrypted/v3/commit')
         await createItem(page, name)
-        return (await post).postDataJSON().items.find((item: { tag: string | null }) => item.tag === null).stream as string
+        const items = (await post).postDataJSON().items as { stream: string, tag: string | null }[]
+        for (const item of items) browserStreams.add(item.stream)
+        return items.find(item => item.tag === null)!.stream
     }
     const cold = new Set<string>()
     const documents: string[] = []
-    for (let i = 0; i < 7; i++) {
+    for (let i = 0; i < (mixed ? 2 : 7); i++) {
         const name = 'Cold ' + i
         cold.add(await create(name))
         const href = await button(page, name).getAttribute('href')
@@ -1204,7 +1290,11 @@ test('a new notebook survives unrelated cold reads, a missing native photo and r
         if (card?.kind !== 'app') throw Error('Expected notebook address')
         documents.push(card.id)
     }
-    const link = await coldReceiver(baseURL!, cold)
+    // Two downloads plus two *valid* local registrations can exhaust all
+    // four transfers. Either side may start first. A book missing a photo
+    // fails validation before its upload and cannot exercise this case.
+    const imports = (mixed ? [0, 1] : [0]).map(nativeImport)
+    const link = await coldReceiver(baseURL!, cold, scope => mixed && !browserStreams.has(scope))
     const a = crypto.randomUUID(), sheet = crypto.randomUUID()
     const placed = crypto.randomUUID(), delayed = crypto.randomUUID()
     const source = RmDocument.empty(crypto.randomUUID())
@@ -1219,6 +1309,7 @@ test('a new notebook survives unrelated cold reads, a missing native photo and r
     const png = readFileSync('fixtures/test-photo.png')
     try {
         await withTablet(page, baseURL, a + '.content', async ({ root, native, tree, start, drain, refreshes }) => {
+            if (mixed) for (const book of imports) publishImport(root, native, book)
             const directory = join(native, a, sheet)
             const original = join(directory, placed + '.png')
             const missing = join(directory, delayed + '.png')
@@ -1235,6 +1326,11 @@ test('a new notebook survives unrelated cold reads, a missing native photo and r
             const pending = async () => (await (await fetch(health)).json()).registrationPending
             await expect.poll(pending, { timeout: 8000 }).toBe(1)
             await expect.poll(() => link.waiting.size, { timeout: 8000 }).toBeGreaterThanOrEqual(3)
+            const blocked = new Set(link.waiting)
+            if (mixed) {
+                expect([...blocked].some(id => cold.has(id))).toBe(true)
+                expect([...blocked].some(id => !browserStreams.has(id))).toBe(true)
+            }
             await page.goto('/library')
             const { syncTimings: baseline, reloadReceipts } = await (await fetch(health)).json()
             const startAt = performance.now()
@@ -1288,23 +1384,56 @@ test('a new notebook survives unrelated cold reads, a missing native photo and r
             const browserInk = pens(await exported(page))
             expect(browserInk).toHaveLength(1)
             expect(pens(readFileSync(file))).toEqual(browserInk)
-            const edited = penDocument(RmDocument.parse(readFileSync(file)))
+            // A lower author UUID moves the native pen into a new slot.
+            // Browser paint can precede the confirmed page and index rewrite.
+            const edited = penDocument(RmDocument.parse(readFileSync(file)), fixture(mixed ? 1 : 0).authorUuid)
+            const target = expectedInstall(edited, edited, false)
+            expect(!target.equals(edited)).toBe(!mixed)
+            const index = (bytes: Buffer) => Buffer.concat([Buffer.from(path + '\0\0 '), digest(bytes)])
+            const firstBoot = refreshes(spot.id).length + Number(!mixed)
             const all = pens(edited)
             expect(all).toHaveLength(2)
             writeFileSync(join(root, 'pen'), edited)
             renameSync(join(root, 'pen'), file)
-            writeFileSync(tree, Buffer.concat([Buffer.from(path + '\0\0 '), digest(edited)]))
+            writeFileSync(tree, index(edited))
             await expect(page.locator('.tl-shape[data-shape-type=draw]')).toHaveCount(2, { timeout })
-            expect(pens(await exported(page))).toEqual(all)
+            const exportedPen = await exported(page)
+            expect(pens(exportedPen)).toEqual(all)
+            expect(exportedPen).toEqual(target)
+            // Only Foreground can reload while the other books are held.
+            await expect.poll(() => refreshes(spot.id).length, { timeout }).toBe(firstBoot)
+            await delivered(health, reloadReceipts + firstBoot)
+            expect(readFileSync(file)).toEqual(target)
+            expect(readFileSync(tree).includes(index(target))).toBe(true)
             expect(await pending()).toBe(1)
             intact()
             expect(link.waiting.size).toBe(3)
+            if (!mixed) {
+                // A new pen save on the running tablet needs its first
+                // publication even if all three cold reads are still held.
+                await button(page, 'Close').click()
+                const active = imports[0]!
+                await expect(button(page, 'Foreground')).toBeVisible()
+                await expect(button(page, active.name)).toHaveCount(0)
+                publishImport(root, native, active)
+                await expect(button(page, active.name)).toBeVisible({ timeout: 8000 })
+                await openNotebook(page, active.name)
+                expect(pens(await exported(page))).toEqual(pens(active.ink))
+            }
+            // Cancelling, cycling or exceeding the transfer budget cannot
+            // count as serving the active book alongside the original work.
+            expect(link.waiting).toEqual(blocked)
+            expect(link.held).toHaveLength(3)
             link.release()
             writeFileSync(missing, png)
             await expect.poll(pending, { timeout }).toBeUndefined()
             await expect.poll(() => documents.every(doc => existsSync(join(native, doc + '.content'))), { timeout }).toBe(true)
+            if (mixed) {
+                await button(page, 'Close').click()
+                for (const incoming of imports) await expect(button(page, incoming.name)).toBeVisible({ timeout })
+            }
             await drain(1)
-            const firstBoot = refreshes(spot.id).length
+            expect(refreshes(spot.id)).toHaveLength(firstBoot)
             await cleanRestart(await start())
             await drain(2)
             expect(refreshes(spot.id)).toHaveLength(firstBoot)
@@ -1312,6 +1441,8 @@ test('a new notebook survives unrelated cold reads, a missing native photo and r
             intact()
             expect(readFileSync(missing)).toEqual(png)
             expect(pens(readFileSync(file))).toEqual(all)
+            expect(readFileSync(file)).toEqual(target)
+            expect(readFileSync(tree).includes(index(target))).toBe(true)
             const other = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
             try {
                 await login(other)
@@ -1323,6 +1454,12 @@ test('a new notebook survives unrelated cold reads, a missing native photo and r
                 await openNotebook(other, 'Late photo')
                 await expect(other.locator('.tl-shape[data-shape-type=image]')).toHaveCount(2)
                 expect(pens(await exported(other))).toEqual(pens(ink))
+                for (const incoming of imports) {
+                    await button(other, 'Close').click()
+                    await openNotebook(other, incoming.name)
+                    expect(pens(await exported(other))).toEqual(pens(incoming.ink))
+                    expect(readFileSync(join(native, incoming.doc, incoming.page + '.rm'))).toEqual(incoming.ink)
+                }
             } finally { await other.close() }
         }, link.origin)
     } finally { await link.close() }

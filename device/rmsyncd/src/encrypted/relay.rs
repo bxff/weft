@@ -21,7 +21,7 @@ type Permit = tokio::sync::SemaphorePermit<'static>;
 type Slot = (Option<Permit>, Permit);
 
 impl Priority {
-    async fn acquire(self) -> Slot {
+    pub(super) async fn acquire(self) -> Slot {
         let _wait = match self {
             Self::Backfill => crate::timing::COLD_QUEUE.start(),
             Self::Live => crate::timing::LIVE_QUEUE.start(),
