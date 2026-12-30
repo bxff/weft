@@ -25,6 +25,8 @@ impl Record {
         let Some(raw) = &self.shape else {
             return Ok(None);
         };
+        #[cfg(test)]
+        tests::RECORDS.set(tests::RECORDS.get() + 1);
         let mut shape: Shape = serde_json::from_str(raw).map_err(|_| INVALID)?;
         if shape.id != id || !raw.trim_start().starts_with('{') {
             return Err(INVALID);
@@ -127,6 +129,10 @@ impl Update {
     }
 
     pub fn validate(&self) -> R<()> {
+        self.receive("", &mut None)
+    }
+
+    pub(super) fn receive(&self, key: &str, replay: &mut Option<Replay>) -> R<()> {
         let mut before = HashSet::new();
         let mut after = HashSet::new();
         for (id, (prior, next)) in &self.edits {
@@ -142,10 +148,24 @@ impl Update {
             {
                 return Err(INVALID);
             }
-            for (row, seen) in [(prior, &mut before), (next, &mut after)] {
+            let mut old = None;
+            for (first, row, seen) in [(true, prior, &mut before), (false, next, &mut after)] {
                 row.deletion()?;
-                if let Some(shape) = row.read(id)? {
-                    shape.projections(|p| seen.insert(p)).ok_or(INVALID)?;
+                let shape = row.read(id)?;
+                if let Some(s) = &shape {
+                    s.projections(|p| seen.insert(p)).ok_or(INVALID)?;
+                }
+                // A cold reader still releases one row before parsing the next.
+                if let Some(r) = replay.as_mut().filter(|r| r.key == key) {
+                    if first {
+                        old = shape;
+                    } else if r
+                        .drawing
+                        .edit(id, prior, next, self.force, old.take(), shape)
+                        .is_err()
+                    {
+                        *replay = None;
+                    }
                 }
             }
         }
@@ -514,12 +534,14 @@ struct Drawing {
 // lower rank or a different paper/history selection can change its middle.
 // Reuse only an exact ordered prefix of the visible assignments.
 #[derive(Default)]
-struct Replay {
+pub(super) struct Replay {
     key: String,
     ranks: Vec<Rank>,
     drawing: Drawing,
     flat: Option<Projection>,
 }
+
+const MAX_REPLAY: usize = 4096;
 
 type Slot = Mutex<Option<Replay>>;
 
@@ -544,6 +566,63 @@ impl Clone for Cache {
 }
 
 impl Cache {
+    // Take a displayed drawing once, without trusting it for validation.
+    // The ordinary collector checks the exact visible ranks again on use.
+    pub(super) fn next(&self, log: &Log, body: &Body, at: &Rank) -> Option<Replay> {
+        if !body.inherited.is_empty() || body.named_draft.is_some() {
+            return None;
+        }
+        let mut slot = self.0.lock().unwrap();
+        let prior = slot.as_ref()?;
+        let Change::Shapes(update) = body.edits.get(&prior.key)? else {
+            return None;
+        };
+        // Registration invalidates this entry. A backlog cannot repeatedly
+        // project the page until a reader materializes it again.
+        let last = prior.ranks.last()?;
+        if !log.cache.borrow().contains_key(&prior.key)
+            || prior.ranks.len() >= MAX_REPLAY
+            || last >= at
+            || last.stream != at.stream
+            || !last.in_set(&body.observed)
+            || !prior.ranks.iter().eq(log.paths.get(&prior.key)?.keys())
+        {
+            return None;
+        }
+        // Spend at most one projected page on a comparable amount of edit
+        // data. A small change to a large page waits for a real read.
+        let mut bytes = 0usize;
+        for (before, after) in update.edits.values() {
+            if before.deleted.is_some() || after.deleted.is_some() {
+                return None;
+            }
+            bytes += before.shape.as_ref()?.len() + after.shape.as_ref()?.len();
+            if bytes > 2 << 20 {
+                return None;
+            }
+        }
+        if bytes < prior.flat.as_ref()?.bytes.len() {
+            return None;
+        }
+        let mut replay = slot.take()?;
+        replay.flat = None;
+        replay.ranks.push(at.clone());
+        Some(replay)
+    }
+
+    pub(super) fn finish(&self, log: &Log, mut replay: Replay) {
+        // Whether projection is possible is independent of accepting a save.
+        if replay
+            .ranks
+            .last()
+            .is_some_and(|r| !log.waiting.contains(r))
+            && !replay.drawing.competing()
+        {
+            replay.flat = replay.drawing.finish(None).ok();
+            self.keep(replay);
+        }
+    }
+
     fn collect(&self, key: &str, path: &Path, have: Option<&[Have]>) -> R<Replay> {
         let visible = || path.iter().filter(|(_, v)| v.visible(have));
         let prior = self.0.lock().unwrap().take();
@@ -566,7 +645,14 @@ impl Cache {
                 Change::Remove => replay.drawing = Drawing::default(),
                 Change::Shapes(update) => {
                     for (id, (prior, next)) in &update.edits {
-                        replay.drawing.edit(id, prior, next, update.force)?;
+                        replay.drawing.edit(
+                            id,
+                            prior,
+                            next,
+                            update.force,
+                            prior.read(id)?,
+                            next.read(id)?,
+                        )?;
                     }
                 }
                 _ => return Err(INVALID),
@@ -582,7 +668,7 @@ impl Cache {
         thread_local! {
             static LAST: std::cell::Cell<Last> = const { std::cell::Cell::new(Last(Weak::new())) };
         }
-        if replay.ranks.len() > 4096
+        if replay.ranks.len() > MAX_REPLAY
             || replay.drawing.obsolete.0.len() > 8192
             || replay
                 .flat
@@ -613,11 +699,17 @@ impl Replay {
 }
 
 impl Drawing {
-    fn edit(&mut self, id: &str, prior: &Record, next: &Record, force: bool) -> R<()> {
+    fn edit(
+        &mut self,
+        id: &str,
+        prior: &Record,
+        next: &Record,
+        force: bool,
+        before: Option<Shape>,
+        after: Option<Shape>,
+    ) -> R<()> {
         #[cfg(test)]
         tests::EDITS.set(tests::EDITS.get() + 1);
-        let before = prior.read(id)?;
-        let after = next.read(id)?;
         let same_lifetime = prior.deleted == next.deleted;
         if !force
             && (prior.deletion()?.as_ref() != self.tombstones.get(id)
@@ -697,6 +789,8 @@ impl Drawing {
     }
 
     fn finish(&self, page: Option<&[u8]>) -> R<Projection> {
+        #[cfg(test)]
+        tests::FINISHES.set(tests::FINISHES.get() + 1);
         let mut obsolete = self.obsolete.clone();
         let mut tombstones = Cow::Borrowed(&self.tombstones);
         // Missing records are not erasures. Only explicit native tombstones

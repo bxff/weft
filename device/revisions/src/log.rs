@@ -897,6 +897,7 @@ impl Log {
         let mut removed = BTreeSet::new();
         let mut retained = BTreeMap::new();
         let mut backups = BTreeMap::new();
+        let mut drawing = self.drawing.next(self, &body, &rank);
         let mut seen = BTreeSet::new();
         for (r, id, edits) in body
             .inherited
@@ -931,9 +932,14 @@ impl Log {
                 {
                     return Err(INVALID);
                 }
-                if let Some(bytes) =
-                    change.verify(self, name, &mut load, pdf.as_deref_mut(), &mut backups)?
-                {
+                if let Some(bytes) = change.verify(
+                    self,
+                    name,
+                    &mut load,
+                    pdf.as_deref_mut(),
+                    &mut backups,
+                    &mut drawing,
+                )? {
                     retained.insert(change.chunks().ok_or(INVALID)?.digest, bytes.into());
                 }
                 if let Some(known) = self.paths.get(name).and_then(|m| m.get(r)) {
@@ -1011,6 +1017,10 @@ impl Log {
             named_draft: body.named_draft,
         };
         self.register(rank, receipt);
+        // No rejected packet can leave its proposed rows under this rank.
+        if let Some(replay) = drawing {
+            self.drawing.finish(self, replay);
+        }
         Ok(true)
     }
 

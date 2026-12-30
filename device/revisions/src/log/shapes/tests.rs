@@ -6,6 +6,8 @@ const OVERLAY: &str = "11111111-1111-1111-1111-111111111111/overlay";
 const AUTHOR: &str = "11111111-1111-1111-1111-111111111111";
 
 thread_local! {
+    pub(super) static FINISHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static EDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -190,6 +192,190 @@ fn ink_and_editable_drawing_share_one_incremental_replay() {
 }
 
 #[test]
+fn already_verified_shapes_are_read_once_through_the_next_display() {
+    let (mut book, seed, ink, old) = setup("ab");
+    let shifted = page(&ink, &[14, 15], &[(17, None), (18, None)]);
+    let next = drawing("xy", &[17, 18], 21);
+    let edit = concurrent(&book, 2, 20, &ink, Some(&shifted), &old, Some(&next));
+    assert!(book.pending().is_empty());
+    RECORDS.set(0);
+    FINISHES.set(0);
+    accept(&mut book, &edit);
+    assert_eq!(FINISHES.get(), 1);
+    assert_eq!(RECORDS.get(), 2);
+    assert!(book.pending().is_empty());
+    let display = (read(&book, INK), read(&book, OVERLAY));
+    assert_eq!(FINISHES.get(), 1);
+    assert_eq!(RECORDS.get(), 2);
+    let mut cold = log();
+    accept(&mut cold, &seed);
+    accept(&mut cold, &edit);
+    assert!(cold.pending().is_empty());
+    assert_eq!(display, (read(&cold, INK), read(&cold, OVERLAY)));
+}
+
+#[test]
+fn rejected_overlay_never_seeds_a_valid_replacement_at_the_same_rank() {
+    let (mut book, seed, ink, old) = setup("ab");
+    let change = |opacity: f64| {
+        let mut next = old.clone();
+        next["shapes"][0]["opacity"] = json!(opacity);
+        next["shapes"][0]["opacityVersion"] = json!({"actor":"web","ts":20});
+        concurrent(&book, 2, 20, &ink, None, &old, Some(&next))
+    };
+    let original = change(0.25);
+    let good = change(0.75);
+    let (mut head, mut content, refs) = original.save.open(&book.vault, &original.objects).unwrap();
+    // The first update is valid. Reject only at a later key, after consuming
+    // the proposed drawing. This receipt is genuinely signed.
+    content
+        .edits
+        .insert("zz".into(), content.edits[OVERLAY].clone());
+    let data = wire::encode(&content).unwrap();
+    head.digest = content.digest(&data).unwrap();
+    let rejected = Save::wrap(
+        &book,
+        WriteContext::new(&[2; 32], 1, (0, 0), 20, 0),
+        &head,
+        &data,
+        Objects::new(),
+        refs,
+    )
+    .unwrap();
+    assert_eq!(rejected.save.writer, good.save.writer);
+    assert_eq!(rejected.save.seq, good.save.seq);
+    assert_eq!(rejected.clock, good.clock);
+    assert_ne!(rejected.save.commitment, good.save.commitment);
+    assert!(book.pending().is_empty());
+    let tag = book.tag();
+    RECORDS.set(0);
+    assert!(book.receive(&rejected.save, &rejected.objects).is_err());
+    assert_eq!(RECORDS.get(), 2);
+    assert_eq!(book.tag(), tag);
+    accept(&mut book, &good);
+    let mut cold = log();
+    accept(&mut cold, &seed);
+    accept(&mut cold, &good);
+    // Read the warm book before any other reader can evict its slot.
+    let actual = read(&book, OVERLAY);
+    assert_eq!(actual, read(&cold, OVERLAY));
+    let shown: Value = serde_json::from_slice(&actual).unwrap();
+    assert_eq!(shown["shapes"][0]["opacity"], json!(0.75));
+}
+
+#[test]
+fn only_one_warm_redraw_is_projected_between_reads() {
+    let (mut book, seed, ink, old) = setup("ab");
+    let mut a = old.clone();
+    a["shapes"][0]["opacity"] = json!(0.25);
+    a["shapes"][0]["opacityVersion"] = json!({"actor":"web","ts":20});
+    let one = concurrent(&book, 2, 20, &ink, None, &old, Some(&a));
+    let mut cold = log();
+    accept(&mut cold, &seed);
+    accept(&mut cold, &one);
+    let mut b = a.clone();
+    b["shapes"][0]["opacity"] = json!(0.75);
+    b["shapes"][0]["opacityVersion"] = json!({"actor":"web","ts":30});
+    let two = concurrent(&cold, 3, 30, &ink, None, &a, Some(&b));
+    accept(&mut cold, &two);
+    assert!(book.pending().is_empty());
+    FINISHES.set(0);
+    accept(&mut book, &one);
+    accept(&mut book, &two);
+    assert_eq!(FINISHES.get(), 1);
+    let visible = read(&book, OVERLAY);
+    assert_eq!(FINISHES.get(), 2);
+    assert_eq!(visible, read(&cold, OVERLAY));
+}
+
+#[test]
+fn small_overlay_backlog_waits_for_one_display() {
+    let (mut book, _, ink, old) = setup("ab");
+    let mut page = old.clone();
+    let mut other = drawing("x", &[], 10)["shapes"][0].take();
+    other["shapeId"] = json!("shape:other");
+    other["props"]["text"] = json!("x".repeat(65536));
+    page["shapes"].as_array_mut().unwrap().push(other);
+    let added = concurrent(&book, 2, 20, &ink, None, &old, Some(&page));
+    accept(&mut book, &added);
+    let mut writer = book.clone();
+    let mut backlog = vec![];
+    for i in 3..8 {
+        let mut next = page.clone();
+        next["shapes"][0]["opacity"] = json!(f64::from(i) / 10.);
+        next["shapes"][0]["opacityVersion"] = json!({"actor":"web","ts":10*i});
+        let edit = concurrent(
+            &writer,
+            i,
+            u64::from(10 * i),
+            &ink,
+            None,
+            &page,
+            Some(&next),
+        );
+        accept(&mut writer, &edit);
+        backlog.push(edit);
+        page = next;
+    }
+    assert!(book.pending().is_empty());
+    FINISHES.set(0);
+    for edit in &backlog {
+        accept(&mut book, edit);
+    }
+    assert_eq!(FINISHES.get(), 0);
+    let actual = read(&book, OVERLAY);
+    assert_eq!(FINISHES.get(), 1);
+    assert_eq!(actual, read(&writer, OVERLAY));
+}
+
+#[test]
+fn missing_observed_save_cannot_trigger_a_speculative_projection() {
+    let (mut book, _, ink, old) = setup("ab");
+    let mut writer = book.clone();
+    let mut a = old.clone();
+    a["shapes"][0]["opacity"] = json!(0.125);
+    a["shapes"][0]["opacityVersion"] = json!({"actor":"one","ts":20});
+    let one = concurrent(&writer, 2, 20, &ink, None, &old, Some(&a));
+    accept(&mut writer, &one);
+    let mut b = a.clone();
+    b["shapes"][0]["browserIndex"] = json!("b1");
+    b["shapes"][0]["browserIndexVersion"] = json!({"actor":"two","ts":30});
+    let two = concurrent(&writer, 3, 30, &ink, None, &a, Some(&b));
+    accept(&mut writer, &two);
+    assert!(book.pending().is_empty());
+    FINISHES.set(0);
+    accept(&mut book, &two);
+    assert!(!book.waiting.is_empty());
+    assert_eq!(FINISHES.get(), 0);
+    accept(&mut book, &one);
+    assert!(book.waiting.is_empty());
+    assert_eq!(read(&book, OVERLAY), read(&writer, OVERLAY));
+}
+
+#[test]
+fn later_rank_without_the_displayed_edit_waits_for_normal_replay() {
+    let (mut book, _, ink, old) = setup("ab");
+    let mut a = old.clone();
+    a["shapes"][0]["opacity"] = json!(0.125);
+    a["shapes"][0]["opacityVersion"] = json!({"actor":"one","ts":20});
+    let one = concurrent(&book, 2, 20, &ink, None, &old, Some(&a));
+    let mut b = old.clone();
+    b["shapes"][0]["browserIndex"] = json!("b1");
+    b["shapes"][0]["browserIndexVersion"] = json!({"actor":"two","ts":30});
+    // Both writers saw the seed only. Arrival order alone is insufficient.
+    let two = concurrent(&book, 3, 30, &ink, None, &old, Some(&b));
+    accept(&mut book, &one);
+    assert!(book.pending().is_empty());
+    FINISHES.set(0);
+    accept(&mut book, &two);
+    assert_eq!(FINISHES.get(), 0);
+    let actual: Value = serde_json::from_slice(&read(&book, OVERLAY)).unwrap();
+    assert_eq!(FINISHES.get(), 1);
+    assert_eq!(actual["shapes"][0]["opacity"], json!(0.125));
+    assert_eq!(actual["shapes"][0]["browserIndex"], json!("b1"));
+}
+
+#[test]
 fn a_finished_reader_releases_the_expanded_page_even_if_the_book_remains_open() {
     let (book, ..) = setup("ab");
     let book = std::thread::spawn(move || {
@@ -236,6 +422,42 @@ fn late_assignment_between_visible_ranks_rebuilds_the_exact_selected_drawing() {
     }
     assert_eq!(read(&copy, OVERLAY), before);
     assert!(book.drawing.0.lock().unwrap().is_none());
+}
+
+#[test]
+fn received_legacy_style_cannot_retain_an_oversized_drawing() {
+    let (mut book, _, ink, prior) = setup("a");
+    let mut styled = prior.clone();
+    // A legacy donor has only an object stamp. Independent presentation
+    // fields must each keep that donor's stamp after merging.
+    let row = &mut styled["shapes"][0];
+    row["version"] = json!({"ts": 20, "actor": "w".repeat((1 << 20) + 1)});
+    row["opacity"] = json!(0.5);
+    row["browserIndex"] = json!("b1");
+    assert!(prior.to_string().len() + styled.to_string().len() < 2 << 20);
+    let signed = concurrent(&book, 2, 20, &ink, None, &prior, Some(&styled));
+    assert!(book.pending().is_empty());
+    assert!(book.drawing.0.lock().unwrap().is_some());
+    accept(&mut book, &signed);
+    // Check immediately. Reading the new display would enforce the ordinary
+    // size limit and could mask an oversized intermediate cache entry.
+    let retained = book
+        .drawing
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|r| r.drawing.finish(None).unwrap().bytes.len());
+    let display = read(&book, OVERLAY);
+    assert!(display.len() > 2 << 20);
+    let actual: Value = serde_json::from_slice(&display).unwrap();
+    for field in ["opacityVersion", "browserIndexVersion"] {
+        assert_eq!(actual["shapes"][0][field], styled["shapes"][0]["version"]);
+    }
+    assert!(
+        retained.is_none_or(|bytes| bytes <= 2 << 20),
+        "{retained:?}"
+    );
 }
 
 #[test]
