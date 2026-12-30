@@ -2077,7 +2077,30 @@ mod tests {
                 )?);
                 prior = next;
             }
-            assert!(book.update(local).await?);
+            // The watcher can report a directory rename only after all
+            // writes, at the final pre-reload gate. Keep its proof until
+            // then, and relinquish it when the install returns.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let store = state.store.clone();
+            let asset = Path::new(doc).join(&photo);
+            let observed = move |point: &str| {
+                if point == "before-reload" {
+                    tx.send([
+                        store.published_event(asset.parent().unwrap()),
+                        store.published_event(&asset),
+                    ])
+                    .unwrap();
+                }
+            };
+            assert!(
+                delivery::EDIT_DURING_INSTALL
+                    .scope(Box::new(observed), book.update(local))
+                    .await?
+            );
+            if scene == placement {
+                assert_eq!(rx.try_recv().unwrap(), [true, true]);
+                assert!(!state.store.published_event(&Path::new(doc).join(page)));
+            }
             scenes.push(scene);
             let projected =
                 assert_native_projection(&book.journal.lock().unwrap(), &prior, &ink, &scenes);

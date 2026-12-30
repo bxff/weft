@@ -3,7 +3,7 @@ use crate::{
     native_capture::{
         directory, exchange_entries, hash_payload, remove_at, rename_new, MAX_ASSET_BYTES,
     },
-    store::{atomic_write_checked, install_new_file, sha256_hex, Store},
+    store::{atomic_write_checked, sha256_hex, Store},
 };
 use sha2::{Digest, Sha256};
 use weft_revisions::catalogue::{document_order, metadata_parent, valid_image, PageChanges};
@@ -591,6 +591,10 @@ impl Notebook {
                 part.continued.is_none()
                     && matches!(part.target_file, Target::Ink(_) | Target::Metadata(_))
             });
+        // Bound open descriptors even during a large catch-up. Late events
+        // from earlier page folders take the normal writer quiet period.
+        let mut new_document = None;
+        let mut new_page_folder = None;
         let (catalogue, complete, completed_pages) = tokio::task::block_in_place(|| {
             #[cfg(target_os = "linux")]
             let locks = store.lock_editor_page(doc)?;
@@ -665,7 +669,7 @@ impl Notebook {
                 let folder = store.xochitl_dir.join(doc);
                 if restore::absent(&folder)? {
                     verify_session()?;
-                    fs::create_dir(folder)?;
+                    new_document = store.publish_directory(&folder)?;
                 }
                 sync_directory(&store.xochitl_dir)?;
             }
@@ -712,10 +716,10 @@ impl Notebook {
                         let path = root.join(&key);
                         let dir = path.parent().ok_or_else(invalid)?;
                         if restore::absent(dir)? {
-                            fs::create_dir(dir)?;
+                            new_page_folder = store.publish_directory(dir)?;
                             sync_directory(&root)?;
                         }
-                        install_new_file(&path, &bytes, 0o666, || {
+                        store.publish_file(&path, &bytes, true, || {
                             verify_session()?;
                             if inventory(store, doc)? != expected {
                                 return Err(invalid());
@@ -798,7 +802,11 @@ impl Notebook {
                     ),
                 };
                 if let Target::Asset(page, file) = c.target_file {
-                    store.write_asset_if(doc, page, file, &bytes, verify)?;
+                    if let Some(folder) =
+                        store.write_asset_if(doc, page, file, &bytes, c.prior.is_none(), verify)?
+                    {
+                        new_page_folder = Some(folder);
+                    }
                 } else {
                     // A title or catalogue rename wakes the same watcher as ink.
                     // Only the exact installed file can bypass the editor quiet gate.
@@ -906,6 +914,7 @@ impl Notebook {
             #[cfg(test)]
             exit_after("reload");
         }
+        drop((new_document, new_page_folder));
         let signalled = state.dbus.is_some() && !paths.is_empty();
         let _lock = confirm_reload(signalled, || {
             local.verify_document(doc)?;
