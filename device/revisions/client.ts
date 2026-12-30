@@ -386,6 +386,10 @@ const activityKey = (key: NotebookKey) => 'activity/' + key.relay + '/' + key.li
 const scopeBatch = 8192
 type WindowAction = { request: string } | { open: string[]; openedAt: number }
 type ActiveEditor = { document: string; book: Notebook }
+type ForegroundRead = ActiveEditor & {
+    relistRequested?(): boolean
+    onRead(changed: boolean): Promise<void>
+}
 const windowControl = Symbol()
 const verifyImport = Symbol()
 const usage = Symbol()
@@ -1080,10 +1084,9 @@ export class Library {
         return read(tip)
     }
 
-    async refresh(signal?: AbortSignal, editor?: ActiveEditor & {
+    async refresh(signal?: AbortSignal, editor?: ForegroundRead & {
         hinted?: boolean
         onHint?(start: () => void): () => void
-        onRead(changed: boolean): Promise<void>
     }) {
         if (!editor) return this.#refreshListing(signal)
         const onRace = this.foregroundRead(editor, signal)
@@ -1154,11 +1157,18 @@ export class Library {
         }, signal)
     }
 
-    foregroundRead(editor: ActiveEditor & { onRead(changed: boolean): Promise<void> }, signal?: AbortSignal) {
+    foregroundRead(editor: ForegroundRead, signal?: AbortSignal) {
         const { eligible, session } = this.#foreground(editor, signal)
         const { book } = editor
         return async () => {
             if (!eligible()) return
+            // A long sibling drain can overlap a visit or a pause. Pull
+            // only for a new directory notice, then recheck the original
+            // registration. A failed relist must fail this turn.
+            if (editor.relistRequested?.()) {
+                await this.#pullDirectory(signal)
+                if (!eligible()) return
+            }
             // Inventory, saves and objects each check current relay access and
             // tablet holds. No outbox or visit may run before policy succeeds.
             const read = syncPass(signal)?.fork()
@@ -1172,6 +1182,7 @@ export class Library {
                 if (code === 401 || code === 403 || code === 426) throw error
                 return
             } finally { read?.close() }
+            if (editor.relistRequested?.()) await this.#pullDirectory(signal)
             const entry = eligible()
             if (entry?.book && book.coversProof(session.proof) &&
                 book.covers(entry.book.revision, entry.indexed ?? entry.book.revision)) {

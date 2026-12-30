@@ -97,12 +97,12 @@ async function held(page: Page, timeout = 5000) {
     await expect.poll(() => page.evaluate(() => window.weftWatch.held && !window.weftWatch.hold), { timeout }).toBe(true)
 }
 
-async function holdDirectory(page: Page) {
-    return page.evaluate(() => {
+async function holdRead(page: Page, request: 'directory' | 'inventory') {
+    return page.evaluate(request => {
         const { bookReads, bookReplies, appends } = window.weftWatch
-        window.weftWatch.hold = 'directory'
+        window.weftWatch.hold = request
         return { bookReads, bookReplies, appends }
-    })
+    }, request)
 }
 
 async function holdUntilDeadline(page: Page) {
@@ -509,6 +509,69 @@ test('a visible tab retries a failed directory check after missing an edit while
     } finally { await peer.close() }
 })
 
+test('a pause during foreground read while a sibling drains blocks visible adoption', async ({ page, context, browser }) => {
+    await observe(page)
+    const code = await createLibrary(page)
+    const creating = page.waitForRequest('**/api/encrypted/v3/commit')
+    await createItem(page, 'Queued')
+    const queued = (await creating).postDataJSON().items.find((item: { tag: string | null }) => item.tag === null).stream
+    await createItem(page, 'Foreground')
+    await openNotebook(page, 'Foreground')
+    await feeds(page, 2)
+    const peer = await browser.newPage()
+    const slow = Promise.withResolvers<void>()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Foreground')
+        const sender = await context.newPage()
+        await observe(sender, 'wire')
+        await sender.goto('/library')
+        await openNotebook(sender, 'Queued')
+        await expect(sender.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+        await Promise.all([quiet(page), quiet(sender)])
+        let waiting = 0
+        await page.route('**/' + queued + '/inventory', async route => {
+            waiting++
+            await slow.promise
+            await route.continue().catch(() => {})
+        })
+        await sender.route('**/api/encrypted/v3/*/append', r => r.abort())
+        await countOutboxWrites(sender)
+        await writeLabel(sender, 'Preserved offline', 260)
+        await expect.poll(() => count(sender, 'writes')).toBeGreaterThan(0)
+        await sender.close()
+        await expect.poll(() => waiting).toBe(1)
+        // The primary exchange is complete. The next GET runs inside
+        // resumeEdits, with a separate deadline and read-only handoff.
+        await holdRead(page, 'inventory')
+        await label(peer, 'Do not install')
+        await held(page)
+        await button(peer, 'Close').click()
+        await peer.goto('/settings')
+        await button(peer, 'Storage & sync').click()
+        const choice = peer.getByRole('checkbox', { name: 'Sync Foreground' })
+        await expect(choice).toBeChecked()
+        const notices = () => page.evaluate(() => window.weftWatch.changed - window.weftWatch.notebookChanges)
+        const before = await notices()
+        const paused = peer.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit'))
+        await choice.click()
+        await paused
+        await expect(choice).not.toBeChecked()
+        await expect.poll(notices).toBeGreaterThan(before)
+        await page.evaluate(() => {
+            new MutationObserver(() => {
+                if (document.querySelector('.tl-shape[data-shape-type=text]')) document.body.dataset.staleAdoption = 'yes'
+            }).observe(document.body, { childList: true, subtree: true })
+            window.weftWatch.release!()
+        })
+        slow.resolve()
+        await expect(page.getByText('Sync is off. Edits stay in this browser.')).toBeVisible()
+        await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveCount(0)
+        expect(await page.evaluate(() => document.body.dataset.staleAdoption)).toBeUndefined()
+    } finally { slow.resolve(); await peer.close() }
+})
+
 test('an idle poll without a notebook hint checks the directory first', async ({ page }) => {
     await observe(page)
     await page.clock.install()
@@ -517,7 +580,7 @@ test('an idle poll without a notebook hint checks the directory first', async ({
     await openNotebook(page, 'Quiet')
     await feeds(page, 2)
     await quiet(page)
-    const { bookReads } = await holdDirectory(page)
+    const { bookReads } = await holdRead(page, 'directory')
     await page.clock.fastForward(30_100)
     await held(page)
     expect(await count(page, 'bookReads')).toBe(bookReads)
@@ -539,7 +602,7 @@ test('a live page read overlaps the directory check but cannot display or publis
         await unlock(peer, code)
         await openNotebook(peer, 'Together')
         await quiet(page)
-        const before = await holdDirectory(page)
+        const before = await holdRead(page, 'directory')
         await label(peer, 'Across the wire')
         await held(page)
         await expect.poll(() => count(page, 'bookReplies'), { timeout: 2400 }).toBe(before.bookReplies + 1)
@@ -555,10 +618,12 @@ test('a live page read overlaps the directory check but cannot display or publis
     } finally { await peer.close() }
 })
 
-for (const pause of [false, true]) test('a live edit can start during a last-opened check ' +
-    (pause ? 'without bypassing a newer pause' : 'and consumes one verified reply'), async ({ page, browser }) => {
+const policyChanges = ['one visit', 'a pause', 'another visit then pause', 'a pause during download']
+for (const after of policyChanges) test('a live edit follows policy after ' + after, async ({ page, browser }) => {
+    const pause = after !== 'one visit'
     await observe(page)
     const code = await createLibrary(page)
+    if (after === 'another visit then pause') await createItem(page, 'Other')
     await createItem(page, 'Together')
     await openNotebook(page, 'Together')
     await feeds(page, 2)
@@ -567,22 +632,45 @@ for (const pause of [false, true]) test('a live edit can start during a last-ope
         await login(peer)
         await unlock(peer, code)
         await quiet(page)
-        // Arm before opening the peer so its lastOpened, not the later
-        // notebook edit, starts the held directory check.
-        const before = await holdDirectory(page)
-        const visit = peer.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit'))
-        await openNotebook(peer, 'Together')
-        await visit
-        await held(page)
+        const notices = () => page.evaluate(() => window.weftWatch.changed - window.weftWatch.notebookChanges)
+        const visit = (name: string) => Promise.all([
+            peer.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit')),
+            openNotebook(peer, name),
+        ])
+        const download = after === 'a pause during download'
+        if (download) {
+            const listed = page.waitForResponse('**/api/encrypted/v3/' + directoryId(page) + '/inventory')
+            await visit('Together')
+            await listed
+            await quiet(page)
+        }
+        // Delay either the notebook response after a successful listing,
+        // or the first listing triggered by the peer's lastOpened.
+        const before = await holdRead(page, download ? 'inventory' : 'directory')
+        if (!download) {
+            await visit('Together')
+            await held(page)
+        }
         await label(peer, 'Only once')
+        if (download) await held(page)
         await expect.poll(() => count(page, 'bookReplies'), { timeout: 2400 }).toBe(before.bookReplies + 1)
         const text = page.locator('.tl-shape[data-shape-type=text]')
         await expect(text).toHaveCount(0)
         await expect(page.getByText('Synced with Weft.', { exact: true })).toBeHidden()
         if (pause) {
-            const notices = () => page.evaluate(() => window.weftWatch.changed - window.weftWatch.notebookChanges)
-            const previous = await notices()
             await button(peer, 'Close').click()
+            if (after === 'another visit then pause') {
+                const first = await notices()
+                await visit('Other')
+                await expect.poll(notices).toBeGreaterThan(first)
+                await page.evaluate(() => {
+                    window.weftWatch.hold = 'directory'
+                    window.weftWatch.release!()
+                })
+                await held(page)
+                await button(peer, 'Close').click()
+            }
+            const previous = await notices()
             await peer.goto('/settings')
             await button(peer, 'Storage & sync').click()
             const choice = peer.getByRole('checkbox', { name: 'Sync Together' })
@@ -622,7 +710,7 @@ for (const race of ['rejected', 'superseded']) test('a ' + race + ' live read ca
             await openNotebook(peer, 'Overlap')
             await quiet(page)
             if (race === 'rejected') await page.evaluate(() => { window.weftWatch.unavailable = 'notebook' })
-            const before = await holdDirectory(page)
+            const before = await holdRead(page, 'directory')
             await label(peer, 'First')
             await held(page)
             await expect.poll(() => count(page, 'bookReads')).toBe(before.bookReads + 1)
@@ -745,6 +833,114 @@ for (const policy of ['pause', 'move to Trash']) test('a completed notebook read
         } finally { release(); await peer.close() }
     })
 
+for (const hidden of [false, true]) test('a sibling pause invalidates a page download after a missed feed' +
+    (hidden ? ' while switching tabs' : ''), async ({ page, context, browser }) => {
+    await observe(page, 'wire')
+    // Observe the existing notification without exposing its channel name.
+    await page.addInitScript(() => {
+        window.BroadcastChannel = class extends BroadcastChannel {
+            constructor(name: string) {
+                super(name)
+                if (name.startsWith('weft-cards/')) this.addEventListener('message', event => {
+                    if (event.data === 'directory') document.body.dataset.siblingListing = 'yes'
+                })
+            }
+        }
+    })
+    const code = await createLibrary(page)
+    await createItem(page, 'Together')
+    await openNotebook(page, 'Together')
+    await feeds(page, 2)
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await quiet(page)
+        await openNotebook(peer, 'Together')
+        await label(peer, 'Unverified')
+        const settings = await context.newPage()
+        await settings.goto('/settings')
+        await button(settings, 'Storage & sync').click()
+        const choice = settings.getByRole('checkbox', { name: 'Sync Together' })
+        await expect(choice).toBeChecked()
+        await quiet(page)
+        const text = page.locator('.tl-shape[data-shape-type=text]')
+        await expect(text).toHaveCount(0)
+        await holdRead(page, 'inventory')
+        await page.evaluate(() => window.dispatchEvent(new Event('pageshow')))
+        await held(page)
+        if (hidden) {
+            await show(page, false)
+            // No live stream on return. Focus queues a new policy check
+            // but the older download still owns this foreground turn.
+            await page.evaluate(() => { Object.defineProperty(navigator, 'locks', { value: undefined }) })
+        }
+        await page.evaluate(() => { delete document.body.dataset.siblingListing })
+        const paused = settings.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit'))
+        await choice.click()
+        await paused
+        await expect(choice).not.toBeChecked()
+        await page.waitForFunction(() => document.body.dataset.siblingListing === 'yes')
+        if (hidden) await show(page, true)
+        await page.evaluate(() => window.weftWatch.release!())
+        await expect(page.getByText('Sync is off. Edits stay in this browser.')).toBeVisible()
+        await expect(text).toHaveCount(0)
+    } finally { await peer.close() }
+})
+
+for (const hidden of [false, true]) test('directory notices do not starve a closed notebook ' +
+    (hidden ? 'when the owner hides' : 'during a burst'), async ({ page, context, browser }) => {
+    await observe(page, 'wire')
+    const code = await createLibrary(page)
+    await createItem(page, 'Queued')
+    await createItem(page, 'Foreground')
+    // Capture only the directory feed before the notebook opens.
+    await feeds(page, 1)
+    const root = await page.evaluateHandle(() => window.weftWatch.send!)
+    await openNotebook(page, 'Foreground')
+    await feeds(page, 2)
+    const directory = directoryId(page)
+    const sender = await context.newPage()
+    await observe(sender, 'wire')
+    await sender.goto('/library')
+    await openNotebook(sender, 'Queued')
+    await expect(sender.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    await Promise.all([quiet(page), quiet(sender)])
+    const replies: number[] = []
+    page.on('response', r => { if (notebookAppend(r.request(), directory)) replies.push(r.status()) })
+    const changes = await count(page, 'notebookChanges')
+    await holdRead(page, 'directory')
+    // Retain the real, durable edit. Only the surviving tab can send it.
+    await sender.route('**/api/encrypted/v3/*/append', r => r.abort())
+    await countOutboxWrites(sender)
+    await writeLabel(sender, 'Send this once', 260)
+    await expect.poll(() => count(sender, 'writes')).toBeGreaterThan(0)
+    await sender.close()
+    await held(page)
+    // The current listing is valid. Untagged notices can still arrive for
+    // revisions it already includes, without any hint for the active page.
+    for (let i = 0; i < (hidden ? 1 : 3); i++) {
+        const previous = await count(page, 'changed')
+        await root.evaluate(send => send('data: changed\n\n'))
+        await expect.poll(() => count(page, 'changed')).toBeGreaterThan(previous)
+        expect(await count(page, 'notebookChanges')).toBe(changes)
+        if (hidden) await show(page, false)
+        await page.evaluate(again => {
+            if (again) window.weftWatch.hold = 'directory'
+            window.weftWatch.release!()
+        }, !hidden)
+        if (!hidden) await held(page)
+    }
+    // No quiet directory pass or foreground wake may be required.
+    if (hidden) await expect.poll(() => replies, { timeout: 8_000 }).toEqual([200])
+    else {
+        expect(replies).toEqual([200])
+        await page.evaluate(() => window.weftWatch.release!())
+    }
+    await checkFreshReader(browser, code, 'Queued', 'Send this once')
+    expect(replies).toEqual([200])
+})
+
 test('manual sync rechecks Trash before sending a queued edit', async ({ page, browser, context }) => {
     await observe(page)
     const code = await createLibrary(page)
@@ -836,7 +1032,7 @@ test('a second profile wakes the editor while an older verified read is stalled'
         await openNotebook(peer, 'Together')
         await quiet(page)
         const before = await count(page, 'changed')
-        const { bookReads } = await holdDirectory(page)
+        const { bookReads } = await holdRead(page, 'directory')
         await page.evaluate(() => window.dispatchEvent(new Event('focus')))
         await held(page)
         expect(await count(page, 'bookReads')).toBe(bookReads)
@@ -921,7 +1117,7 @@ test('following a private branch tracks its own saves and archive state without 
             await peer.goto(page.url())
             await expect(button(peer, 'Branches')).toContainText('Draft')
             await quiet(page)
-            const { bookReads } = await holdDirectory(page)
+            const { bookReads } = await holdRead(page, 'directory')
             await label(peer, 'Draft only')
             await held(page)
             expect(await count(page, 'bookReads')).toBe(bookReads)
