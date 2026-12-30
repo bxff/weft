@@ -2173,11 +2173,12 @@ test('a long synchronous v2 conversion and signed browser replay keep their idle
     }
 })
 
-test('an import renews the open deadline on substantial streamed download progress', async () => {
+test('an import counts every nonempty chunk, even below the former 16 KiB interval', async () => {
     const packet = 'a'.repeat(64 << 10)
     const content = new ReadableStream<Uint8Array>({
         start(controller) {
             controller.enqueue(Buffer.from('"'))
+            controller.enqueue(new Uint8Array())
             for (let n = 0; n < 128; n++) controller.enqueue(Buffer.from(packet.slice(n * 512, n * 512 + 512)))
             controller.enqueue(Buffer.from('"'))
             controller.close()
@@ -2185,7 +2186,7 @@ test('an import renews the open deadline on substantial streamed download progre
     })
     let progress = 0
     expect(await json<string>(new Response(content), () => progress++)).toBe(packet)
-    expect(progress).toBe(5)
+    expect(progress).toBe(128 + 2)
 })
 
 for (const timing of ['during', 'after']) test('a late edit from an older browser tab is published once ' + timing + ' conversion', () =>
