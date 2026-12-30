@@ -16,7 +16,7 @@ export const protocol = 'weft-mac-page/1'
 export const mountedMode = { partial: 0, editable: 1, preview: 2 } as const
 export type Request =
     | { op: 'open'; sheet: Sheet }
-    | { op: 'flush' | 'closed' }
+    | { op: 'flush' | 'closed' | 'focus' }
     | { op: 'photo'; name: string }
     | { op: 'save'; ink: Uint8Array; overlay: Uint8Array }
     | { op: 'status'; value: Parameters<Actions['status']>[0] }
