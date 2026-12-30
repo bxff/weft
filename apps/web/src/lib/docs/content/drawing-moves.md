@@ -41,7 +41,7 @@ Weft compares one short value for the whole history, called the `tag`, using the
 
 ## What the relay sees
 
-The [append request](/docs/relay#publish-a-save) carries a list called `saves`. Each entry in the JSON API has ten fields. The stream ID comes from the URL and the account comes from authentication.
+The browser tells the relay which notebook to update in the URL. The relay checks the account from the request's credentials. For an [ordinary upload](/docs/relay#publish-a-save), the browser names the writer once, gives the first save number and sends the saves in order. An older relay gets the same information in a JSON list called `saves`. The names below come from that JSON.
 
 ### Who made this edit?
 
@@ -51,7 +51,7 @@ The [append request](/docs/relay#publish-a-save) carries a list called `saves`. 
 
 ### Why is the same key in the request twice?
 
-In this example the browser made the move and encrypted it. The relay **requires** `sealer` to equal `writer` on every append. The JSON carries the same public key twice because it uses a common format for new saves and replacements.
+In this example the browser made the move and encrypted it. The relay **requires** `sealer` to equal `writer` on every append. The JSON carries the same public key twice because it uses a common format for new saves and replacements. The binary append sends one key. The relay uses it for both checks.
 
 The signatures cover different facts. The first stays with the edit. The second lets the relay check the encrypted bytes and their file list. A pending move can need fresh encryption if the library key changes before upload. The original writer can do that without creating another move in History.
 
@@ -145,7 +145,13 @@ The drawing file uses DEFLATE. The movement can travel as raw bytes, LZ4 or DEFL
 
 In the JSON request, encrypted header and body bytes use Base64. Public keys, signatures and fingerprints use hex. The recorded first drag’s **1,330-byte request body** included 508 bytes of encrypted header and body, 258 bytes of identifiers, signatures and two small counters, 428 extra bytes for binary-to-text conversion and 136 bytes of JSON structure. This excludes the original object, HTTP headers, retries and the return trip.
 
+The same drag takes **739 bytes** in the binary upload. Its 508 encrypted bytes stay identical. There are 32 bytes for the writer, 32 for the fingerprint, two 64-byte signatures and 32 for the file ID. Seven more bytes give the generation, first number, counts and lengths. The figure covers the request body for one drag. It excludes the original drawing and the time the tablet spends applying the change.
+
+If this browser has consecutive saves 2, 3 and 4 to upload, it sends its key once, then the numbers 2 and 3, meaning “start at 2, read three saves.” The relay can work out the number for each save. It still checks each signature. If 3 is missing, the browser starts another group for 4. A device never waits for another edit to form a group.
+
 ## Check it yourself
+
+The [upload test](https://github.com/bxff/weft/blob/main/device/revisions/append.test.ts) runs the browser encoder and compares the relay's result with the JSON request, including saved bytes and file IDs. The [wire layout](/docs/relay#binary-append) specifies the exact order.
 
 The [native tests](https://github.com/bxff/weft/blob/main/device/revisions/src/log/shapes/tests/motion.rs) check signed saves, damaged and missing objects, reverse delivery, re-encryption and restart. The [browser tests](https://github.com/bxff/weft/blob/main/e2e/tablet-delivery.e2e.ts) paste generated paths, resize, move, reconnect and undo while comparing the browser’s export to the receiver’s native file.
 

@@ -1,6 +1,6 @@
 import { expect, type Browser, type Page, type Route } from '@playwright/test'
 import { flowSeeds } from '../scripts/flow-seeds'
-import { directoryId, notebookAppend } from './v3'
+import { appendedSaves, directoryId, notebookAppend } from './v3'
 import { button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
 test.use({ serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off' })
@@ -811,7 +811,7 @@ for (const seed of flowSeeds(2)) test(`tab handoff seed ${seed} keeps edits acro
         const writers = new Set<string>(), saves = new Set<number>(), commitments = new Set<string>()
         context.on('response', response => {
             if (!response.ok() || !notebookAppend(response.request(), directory)) return
-            for (const save of response.request().postDataJSON().saves) {
+            for (const save of appendedSaves(response.request())) {
                 writers.add(save.writer)
                 saves.add(save.seq)
                 commitments.add(save.commitment)

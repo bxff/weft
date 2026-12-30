@@ -101,6 +101,112 @@ async function charge() {
   return Number(row.bytes);
 }
 
+// Independent sender for the receiver tests. Limit runs to a single
+// writer here so the expected sequence is explicit at every call site.
+const appendType = "application/vnd.weft.append.v1";
+function numberBytes(n: number) {
+  const bytes = [];
+  while (n >= 128) {
+    bytes.push(n % 128 + 128);
+    n = Math.floor(n / 128);
+  }
+  return Buffer.from([...bytes, n]);
+}
+function run(saves: Save[]) {
+  const first = saves[0]!;
+  return Buffer.concat([hex(first.writer), numberBytes(first.seq), numberBytes(saves.length),
+    ...saves.flatMap(s => [hex(s.commitment), hex(s.signature), hex(s.seal),
+      numberBytes(bytes(s.header).length), bytes(s.header), numberBytes(bytes(s.body).length), bytes(s.body),
+      numberBytes(s.objects.length), ...s.objects.map(hex)])]);
+}
+const packet = (...runs: Save[][]) => Buffer.concat([numberBytes(runs[0]![0]!.generation), ...runs.map(run)]);
+const packed = (data: Buffer, guard?: string, scope = stream, path = "append") =>
+  route(new Request(api(scope, path), {
+    method: "POST", headers: { "content-type": appendType, ...(guard && { "if-match": guard }) }, body: data,
+  }));
+
+test("ordinary saves use one writer per run, with identical signed history and accounting to JSON", async () => {
+  const negotiation = await route(new Request(api(stream, "inventory")));
+  expect(negotiation.headers.get("x-weft-append")).toBe("1");
+  const old = (await negotiation.json() as { tag: string }).tag;
+  const docs = Array.from({ length: 30 }, (_, i) => save(a, stream, i + 1));
+  const extra = save(b, stream, 129);
+  const body = packet(docs, [extra]);
+  expect(body.length).toBeLessThan(JSON.stringify({ saves: [...docs, extra] }).length * .6);
+  expect((await packed(body, old)).status).toBe(200);
+  expect((await packed(body, old)).status).toBe(412);
+  expect((await packed(body)).status).toBe(200);
+  expect((await packed(packet([save(a, stream, 1)]))).status).toBe(409);
+  await append([...docs, extra], 200, bob);
+  expect(await read([a.writer, b.writer])).toEqual(await read([a.writer, b.writer], bob));
+  expect(await json("inventory")).toEqual(await json("inventory", undefined, 200, bob));
+  const [cost] = await sql`SELECT count(DISTINCT bytes) AS costs, min(bytes) > 0 AS charged FROM accounts`;
+  expect([Number(cost.costs), cost.charged]).toEqual([1, true]);
+});
+
+test("the old published example works with gaps, mixed writers and out of order runs", async () => {
+  const prior = await Bun.file(new URL("./pack-v3.json", import.meta.url)).json();
+  const [one, peer, three, two] = prior.saves;
+  expect((await packed(packet([three], [peer], [one, two]), undefined, prior.scope)).status).toBe(200);
+  const current = await json("inventory", undefined, 200, alice, prior.scope);
+  expect(current.tag).toBe(tag(prior.scope, prior.saves));
+  const page = await json("read", { want: [all(one.writer), all(peer.writer)] }, 200, alice, prior.scope);
+  expect(page.saves).toEqual(sorted(prior.saves));
+});
+
+test("an ordinary packet cannot replace another writer or omit a file", async () => {
+  const data = randomBytes(130), id = digest(data);
+  const first = save(a, stream, 1, 0, [id]);
+  expect((await packed(packet([first]))).status).toBe(409);
+  expect((await json("inventory")).have).toEqual([]);
+  await put(data);
+  expect((await packed(packet([first]))).status).toBe(200);
+  const replacement = reseal(b, stream, first, 0, [id]);
+  expect((await packed(packet([replacement]))).status).toBe(400);
+  expect((await packed(packet([replacement]), undefined, stream, "replace")).status).toBe(400);
+  await json("replace", { saves: [replacement] });
+  expect((await read([a.writer])).saves).toEqual([replacement]);
+  expect((await packed(packet([save(a, stream, 2, 1)]))).status).toBe(409);
+});
+
+test("the binary media type always selects the append decoder, including parameters", async () => {
+  const first = save(a, stream, 1);
+  const send = (op: string, body: Buffer | string) => route(new Request(api(stream, op), {
+    method: "POST", body, headers: { "content-type": "Application/Vnd.Weft.Append.V1 ; charset=utf-8" },
+  }));
+  expect((await send("append", JSON.stringify({ saves: [first] }))).status).toBe(400);
+  expect((await send("append", packet([first]))).status).toBe(200);
+  const otherSigner = reseal(b, stream, first, 0);
+  expect((await send("replace", JSON.stringify({ saves: [otherSigner] }))).status).toBe(400);
+  expect((await read([a.writer])).saves).toEqual([first]);
+});
+
+test("truncated, padded, oversized or inconsistent runs never publish a prefix", async () => {
+  const first = save(a, stream, 1), second = save(a, stream, 2);
+  const body = packet([first, second]);
+  const span = packet([first]).length;
+  for (const n of [0, 1, 2, 32, 33, 34, 35, 67, 131, 195, 196, span - 1, span, body.length - 1])
+    expect((await packed(body.subarray(0, n))).status).toBe(400);
+  for (const offset of [1, 33, 35, 67, 131, 196, span - 2, span - 1, body.length - 2]) {
+    const bad = Buffer.from(body);
+    bad[offset] = bad[offset]! ^ 1;
+    expect((await packed(bad)).status).toBe(400);
+  }
+  for (const data of [
+    Buffer.concat([body, Buffer.of(0)]),
+    Buffer.concat([Buffer.of(128, 0), body.subarray(1)]),
+    Buffer.concat([numberBytes(2 ** 32), body.subarray(1)]),
+    Buffer.concat([body.subarray(0, 33), numberBytes(Number.MAX_SAFE_INTEGER), body.subarray(34)]),
+    Buffer.concat([body.subarray(0, 33), Buffer.alloc(24, 255), body.subarray(34)]),
+    Buffer.concat([body.subarray(0, 34), numberBytes(501), body.subarray(35)]),
+    Buffer.concat([body.subarray(0, 34), Buffer.of(0)]),
+    Buffer.concat([body.subarray(0, span - 1), numberBytes(4097)]),
+    packet([first, save(a, stream, 3)]),
+    packet([first, save(b, stream, 2)]),
+  ]) expect((await packed(data)).status).toBe(400);
+  expect((await json("inventory")).have).toEqual([]);
+});
+
 test("the guide’s worked example reads browser 5 and tablet 8 from two packed histories", async () => {
   const guide = new URL("../../web/src/lib/docs/content/sync.md", import.meta.url);
   const article = await Bun.file(guide).text();

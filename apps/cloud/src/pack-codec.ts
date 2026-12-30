@@ -80,14 +80,72 @@ export const order = (a: Entry, b: Entry) => compare(a.writer, b.writer) || a.se
 export const length = (e: Entry) => e.metadata.length + e.body.length + 104 + 8;
 export const block = (seq: number) => Math.floor((seq - 1) / SLOTS);
 
-function entry(stream: string, value: unknown, replace: boolean): Entry {
+type SignedSave = {
+  writer: string; seq: number; generation: number; commitment: string; signature: string;
+  sealer: string; seal: string; header: Buffer; body: Buffer; objects: string[];
+};
+
+function fromJSON(value: unknown): SignedSave {
   const { writer, seq, generation, commitment, signature, sealer, seal, header, body, objects } =
     fields(value, "writer seq commitment signature generation sealer seal header body objects");
   check(isId(writer) && positive(seq) && validGeneration(generation) && isId(commitment) &&
-    signed(signature) && isId(sealer) && signed(seal) && (replace || writer === sealer));
+    signed(signature) && isId(sealer) && signed(seal) && Array.isArray(objects));
+  return { writer, seq, generation, commitment, signature, sealer, seal, objects,
+    header: ciphertext(header, 64 << 10), body: ciphertext(body, CHUNK) };
+}
+
+export const APPEND_TYPE = "application/vnd.weft.append.v1";
+
+// The ordinary upload is a series of writer runs. Only an owner replacement
+// can have a separate sealer, so that operation keeps its explicit record.
+export function unpackAppend(data: Uint8Array): SignedSave[] {
+  const buf = Buffer.from(data.buffer, data.byteOffset, data.length);
+  let pos = 0;
+  function take(n: number) {
+    check(n <= buf.length - pos);
+    const bytes = buf.subarray(pos, pos + n);
+    pos += n;
+    return bytes;
+  }
+  // Canonical postcard unsigned integers, up to 53 bits.
+  function number(max: number) {
+    let result = 0;
+    for (let scale = 1; scale <= max; scale *= 128) {
+      const b = buf[pos++];
+      check(b !== undefined);
+      result += (b & 127) * scale;
+      check(result <= max);
+      if (b < 128) {
+        check(b !== 0 || scale === 1);
+        return result;
+      }
+    }
+    fail(400, "Invalid run length");
+  }
+  const id = () => take(32).toString("hex");
+  const generation = number(0xffffffff);
+  const rows: SignedSave[] = [];
+  while (pos < buf.length) {
+    const writer = id(), first = number(Number.MAX_SAFE_INTEGER), count = number(SLOTS);
+    check(first > 0 && count > 0 && first <= Number.MAX_SAFE_INTEGER - (count - 1) && count <= SLOTS - rows.length);
+    for (let i = 0; i < count; i++) {
+      const commitment = id(), signature = take(64).toString("hex"), seal = take(64).toString("hex");
+      const header = take(number(64 << 10)), body = take(number(CHUNK));
+      check(header.length >= 41 && body.length >= 41);
+      const n = number(4096);
+      check(n * 32 <= buf.length - pos);
+      const objects = Array.from({length: n}, id);
+      rows.push({ generation, writer, seq: first + i, commitment, signature, sealer: writer, seal, header, body, objects });
+    }
+  }
+  check(rows.length);
+  return rows;
+}
+
+function entry(stream: string, save: SignedSave, replace: boolean): Entry {
+  const { writer, seq, generation, commitment, signature, sealer, seal, header: head, body: data, objects } = save;
+  check(replace || writer === sealer);
   const refs = references(objects);
-  const head = ciphertext(header, 64 << 10);
-  const data = ciphertext(body, CHUNK);
   const bodyHash = sha(data);
   check(author(stream, writer, seq, commitment, signature) &&
     packaging(stream, writer, seq, commitment, generation, sealer, seal, head, bodyHash, refs),
@@ -103,7 +161,16 @@ function entry(stream: string, value: unknown, replace: boolean): Entry {
 
 export function prepare(stream: string, values: unknown, replace = false) {
   check(isStream(stream) && Array.isArray(values) && values.length && values.length <= SLOTS);
-  const entries = values.map(value => entry(stream, value, replace)).sort(order);
+  return batch(values.map(value => entry(stream, fromJSON(value), replace)));
+}
+
+export function prepareAppend(stream: string, data: Uint8Array) {
+  check(isStream(stream));
+  return batch(unpackAppend(data).map(save => entry(stream, save, false)));
+}
+
+function batch(entries: Entry[]) {
+  entries.sort(order);
   const unique: Entry[] = [];
   for (const e of entries) {
     const last = unique.at(-1);

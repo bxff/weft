@@ -63,10 +63,33 @@ See [Inside a drawing save](/docs/drawing-moves) for the meaning of each field i
 Use the same [stream prefix](https://github.com/bxff/weft/blob/main/apps/cloud/src/packs.ts) as for `/read`.
 
 1. For each attachment chunk, `PUT /objects/{id}` with up to 4 MiB of encrypted bytes. Uncommitted chunks expire 24 hours after their last upload. Readers fetch them with `GET /objects/{id}`.
-2. `POST /append` with a JSON object containing `saves`, up to 500 signed entries and 8 MiB per request. If the edit depends on an exact history, send its tag in `If-Match`. The transaction pins the chunks and updates the ranges and tag.
+2. `POST /append` with up to 500 signed entries and 8 MiB per request. Send a JSON object containing `saves` or use a [binary append](#binary-append) if the inventory advertises it. If the edit depends on an exact history, send its tag in `If-Match`. The transaction pins the chunks and updates the ranges and tag.
 3. If the reply is lost, retry the same signed save. A different commitment for the same writer and number returns `409`. A stale `If-Match` returns `412`. Fetch the inventory and check the new history before retrying.
 
 For a directory update spanning several streams, `POST /api/encrypted/v3/commit` checks each stream’s tag and writes all changes together.
+
+## Binary append
+
+When the stream's inventory response has `X-Weft-Append: 1`, the browser and tablet can send `Content-Type: application/vnd.weft.append.v1`. The content type identifies the layout. There are no field names in the bytes. The [encoder](https://github.com/bxff/weft/blob/main/device/revisions/src/log/wire/append.rs) and [relay reader](https://github.com/bxff/weft/blob/main/apps/cloud/src/pack-codec.ts) agree on this order.
+
+```text
+generation
+repeat until the request ends
+    writer[32]   first_sequence   count
+    repeat count times
+        commitment[32]   signature[64]   seal[64]
+        header_length    encrypted_header[header_length]
+        body_length      encrypted_body[body_length]
+        object_count     object_id[32] for each object
+```
+
+Brackets give raw byte lengths. Other values use unsigned base-128 integers, lowest seven bits first. A high bit of 1 means another byte follows. Use the shortest encoding. For example, a header length of 125 takes one byte, `7d`. A body length of 383 takes two, `ff 02`, because 127 + 2 × 128 = 383. Hex here is a way to print the bytes.
+
+The generation fits 32 bits. Every group has at least one save. Sequence numbers range from 1 to 2⁵³ − 1. A gap or change of writer starts a new group. Encrypted headers are 41 bytes to 64 KiB, encrypted bodies are 41 bytes to 4 MiB and a save can reference up to 4,096 unique objects in ascending ID order.
+
+Only the original writer can append. The relay takes the signer of the encrypted copy from that writer. Both encodings go through the same checks and produce the same stored records. The owner-only `/replace` can name a different signer and still requires JSON. Reads and multi-stream commits keep their existing formats. An importer can send converted saves through the same negotiated append as any other writer.
+
+The client checks the capability again on each inventory response. If a relay goes back to an earlier version, the next sync can retry unconfirmed saves using JSON. Readers of existing v3 histories need no new decoder for this transport change. A change to the **encrypted drawing itself** has a separate compatibility requirement.
 
 ## Separate accounts and keys
 

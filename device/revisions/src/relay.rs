@@ -259,6 +259,7 @@ fn prefix(have: &[Have]) -> Option<String> {
 struct ResponseFlags {
     wait: bool,
     window: bool,
+    binary_append: bool,
     import_retired: bool,
 }
 
@@ -270,6 +271,7 @@ impl ResponseFlags {
                 .get("preference-applied")
                 .is_some_and(|v| v == CHANGE_WAIT),
             window: headers.get("x-weft-window").is_some_and(|v| v == "1"),
+            binary_append: headers.get("x-weft-append").is_some_and(|v| v == "1"),
             import_retired: values.next().is_some_and(|v| v == "retired")
                 && values.next().is_none(),
         }
@@ -802,7 +804,12 @@ impl Feed {
             // committed. Refresh signed receipts before retrying the gap.
             for attempt in 0..=2 {
                 let result = self
-                    .push(&mut Storage::Local(&mut old), &current, &pending)
+                    .push(
+                        &mut Storage::Local(&mut old),
+                        &current,
+                        &pending,
+                        flags.binary_append,
+                    )
                     .await;
                 let interrupted = match result {
                     Ok(()) => None,
@@ -903,7 +910,7 @@ impl Feed {
         Ok(())
     }
 
-    async fn append(&self, saves: &mut Vec<Save>) -> io::Result<()> {
+    async fn append(&self, saves: &mut Vec<Save>, binary: bool) -> io::Result<()> {
         #[derive(serde::Serialize)]
         struct Append<'a> {
             saves: &'a [Save],
@@ -912,14 +919,21 @@ impl Feed {
         struct Reply {
             ok: bool,
         }
-        let body = serde_json::to_vec(&Append { saves })?;
+        let (mime, body) = if binary {
+            (
+                "application/vnd.weft.append.v1",
+                Save::append_bytes(saves).map_err(io::Error::other)?,
+            )
+        } else {
+            ("application/json", serde_json::to_vec(&Append { saves })?)
+        };
         if body.len() > 8 << 20 {
             return Err(invalid());
         }
         let req = self
             .client
             .post(format!("{}/append", self.url))
-            .header("content-type", "application/json")
+            .header("content-type", mime)
             .body(body);
         let response: Reply = serde_json::from_slice(&self.write(req, 1024, None).await?)?;
         if !response.ok {
@@ -934,16 +948,24 @@ impl Feed {
         disk: &mut Storage<'_>,
         inventory: &Inventory,
         want: &[Have],
+        binary: bool,
     ) -> io::Result<()> {
         let ids = disk.with(|j| Ok(j.ordered(want)))?;
+        // A single pending save cannot be split. Do not build a JSON copy
+        // just to choose a batch boundary that cannot exist.
+        let batching = ids.len() > 1;
         let mut batch = vec![];
         let mut size = 16;
         let mut staged = BTreeSet::new();
         for id in ids {
             let save = disk.with(|j| j.upload(&id, inventory.generation))?;
-            let n = serde_json::to_vec(&save)?.len() + 1;
+            let n = if batching {
+                serde_json::to_vec(&save)?.len() + 1
+            } else {
+                0
+            };
             if flush_before(batch.len(), size, n) {
-                self.append(&mut batch).await?;
+                self.append(&mut batch, binary).await?;
                 size = 16;
             }
             for object in &save.objects {
@@ -958,7 +980,7 @@ impl Feed {
             batch.push(save);
         }
         if !batch.is_empty() {
-            self.append(&mut batch).await?
+            self.append(&mut batch, binary).await?
         }
         Ok(())
     }
@@ -983,7 +1005,9 @@ impl Feed {
         if wanted.is_empty() {
             return Ok((inventory, flags));
         }
-        let result = self.push(&mut disk, &inventory, &wanted).await;
+        let result = self
+            .push(&mut disk, &inventory, &wanted, flags.binary_append)
+            .await;
         if result
             .as_ref()
             .is_err_and(|e| e.kind() != io::ErrorKind::ConnectionAborted)

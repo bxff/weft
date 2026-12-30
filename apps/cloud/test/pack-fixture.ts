@@ -53,11 +53,11 @@ function seal(key: Identity, stream: string, original: Original, generation: num
 }
 
 export function save(key: Identity, stream: string, seq: number, generation = 0,
-                     objects: string[] = [], value: Buffer = Buffer.from("private native ink")) {
+                     objects: string[] = [], value: Buffer = Buffer.from("private native ink"),
+                     header: Buffer = Buffer.from("private timestamp " + seq)) {
   const payload = Buffer.concat([randomBytes(32), value]);
   const commitment = digest(payload);
   const signature = key.sign("weft/save/3", stream, key.writer, seq, commitment);
-  const header = Buffer.from("private timestamp " + seq);
   return seal(key, stream, { writer: key.writer, seq, commitment, signature }, generation, objects, header, payload);
 }
 

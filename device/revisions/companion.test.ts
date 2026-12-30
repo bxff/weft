@@ -17,6 +17,7 @@ import { checkpoint, convert, sendConverted } from './convert'
 import { previousDirectory } from './previous-directory.fixture'
 import { json, Stream } from './stream'
 import { startCloud } from '../../apps/cloud/src/server'
+import { APPEND_TYPE } from '../../apps/cloud/src/pack-codec'
 import { CloudStore } from '../../apps/cloud/src/store'
 import { verifiedFixture } from '../../apps/cloud/test/relay-fixture'
 import { identity, manifest } from '../../apps/cloud/test/pack-fixture'
@@ -319,9 +320,15 @@ test('the companion retains offline undo and distinct peer edits across a lost r
         await tablet.until('local undo', () => records(journal) === 3)
         await tablet.stop()
         let dropped = false, blocked = false
+        const formats: (string | null)[] = []
         intercept(async req => {
             if (blocked) return new Response(null, { status: 503 })
+            if (req.url.endsWith('/append')) formats.push(req.headers.get('content-type'))
             const res = await cloud.fetch(req)
+            // The restarted device sees a relay that no longer advertises
+            // packed appends. It must reconcile the lost receipt before
+            // sending its next stroke in the older format.
+            if (dropped && req.url.endsWith('/inventory')) res.headers.delete('x-weft-append')
             if (!dropped && req.url.endsWith('/append') && res.ok) {
                 dropped = blocked = true
                 return new Response(null, { status: 502 })
@@ -342,6 +349,7 @@ test('the companion retains offline undo and distinct peer edits across a lost r
         await tablet.until('peer page installed', async () => marks(await Bun.file(remote).bytes()).includes(30))
         await tablet.until('offline page published', async () => (await book.pull()).length === 5)
         await tablet.stop()
+        expect(formats).toEqual([APPEND_TYPE, 'application/json'])
         expect(marks(book.read(first + '/ink', peerSave))).toEqual([])
         expect(marks(book.read(first + '/ink'))).toEqual([20])
         expect(marks(book.read(second + '/ink'))).toEqual([30])
