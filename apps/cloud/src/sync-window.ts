@@ -1,6 +1,6 @@
 import type { SQL } from "bun";
 import { verifiedBackup } from "./backup-proof";
-import { containsSave, inventoryTag, isStream, streamProof, type PackContext } from "./packs";
+import { containsSave, inventoryTag, isStream, notifyChanges, streamProof, type PackContext } from "./packs";
 import { RETURN_GRACE, Usage } from "./usage";
 import { withinTransaction } from "./postgres";
 
@@ -120,7 +120,7 @@ export class SyncWindow {
       await this.usage.charge(tx, user, scope, -current.bytes);
     }
     if (expires <= Date.now()) throw retry();
-    return scope;
+    return { scope, online: state === "returning" };
   }
 
   async handle(ctx: PackContext, root: string, input: unknown) {
@@ -132,7 +132,8 @@ export class SyncWindow {
     if (scopes !== undefined && (!Array.isArray(scopes) || scopes.length > 8192 || !scopes.every(isStream))) throw invalid();
     const { user, device } = ctx;
     for (const [key, grant] of this.proofs) if (grant.expires <= Date.now()) this.proofs.delete(key);
-    return ctx.transaction(true, async (tx, _, generation) => {
+    const released: string[] = [];
+    const result = await ctx.transaction(true, async (tx, _, generation) => {
       if (!await this.tracks(user, tx)) return {};
       const plan = await this.usage.plan(user, tx);
       const free = plan === "free" || plan === "unknown";
@@ -162,7 +163,9 @@ export class SyncWindow {
 
       if (confirm !== undefined) {
         if (!device || !Array.isArray(confirm) || confirm.length !== 2 || !isStream(confirm[0]) || !hash(confirm[1])) throw invalid();
-        visible.add(await this.confirm(tx, user, device, root, head, confirm[0], confirm[1], limit, generation));
+        const { scope, online } = await this.confirm(tx, user, device, root, head, confirm[0], confirm[1], limit, generation);
+        visible.add(scope);
+        if (online) released.push(scope);
       } else if (open !== undefined) {
         if (!Array.isArray(open) || open.length !== 3 || !isStream(open[0]) || !hash(open[1]) || !hash(open[2])) throw invalid();
         const [scope, anchor, tip] = open;
@@ -266,6 +269,7 @@ export class SyncWindow {
           if (entry.replica !== replica && !(retired && (entry.charge || await anchored(tx, user, scope, anchor)))) continue;
           if (entry.state === "returning" && retired) {
             await tx`UPDATE sync_window SET replica=${replica},device=${device} WHERE user_id=${user} AND library=${scope}`;
+            released.push(scope);
           } else if (entry.state === "requested" || entry.state === "tablet" && (renewed || action === "resume" || !free)) {
             returns.push(candidate);
           } else if (entry.state === "returning" && entry.device === device) candidates.push(candidate);
@@ -293,6 +297,7 @@ export class SyncWindow {
           }
           await tx`UPDATE sync_window SET state='returning',charge=NULL,returned=${Date.now()},device=${device},replica=${replica}
             WHERE user_id=${user} AND library=${scope}`;
+          released.push(scope);
           slots--;
         }
 
@@ -335,5 +340,9 @@ export class SyncWindow {
       return { free, limit, status, checks, ...(holders && { holders }),
         paused: !!await this.usage.need(tx, user, limit), capacity: this.usage.paused(user) };
     });
+    // A waiting reader can consume the append hint while the notebook is still held.
+    // Recheck visibility only after the holder change or return proof commits.
+    for (const scope of released) notifyChanges(user, scope);
+    return result;
   }
 }

@@ -1,13 +1,14 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, utimesSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { startCloud } from "../src/server";
 import { CloudStore } from "../src/store";
 import { Usage } from "../src/usage";
 import { access, enroll } from "../src/library-access";
 import { SyncWindow } from "../src/sync-window";
 import { authorizeShare, handleShares } from "../src/shares";
-import { exportPacks, inventoryTag, handlePacks, pruneStaged } from "../src/packs";
+import { exportPacks, inventoryTag, handlePacks, pruneStaged, subscribeChanges } from "../src/packs";
 import { proof, seed, sizedSave, entryBytes, verifiedFixture } from "./relay-fixture";
 import { digest, identity, save } from "./pack-fixture";
 import { testDatabase } from "./postgres";
@@ -826,3 +827,89 @@ test("another stream’s staging can prevent a move from funding an otherwise el
   await db.sql`UPDATE pack_objects SET expires_at=now()-interval '1 minute' WHERE user_id=${user} AND stream=${second}`;
   expect((await run(survey)).checks?.map(([scope]) => scope)).toEqual([first]);
 }, 90_000);
+
+test("return proof wakes an online tablet whose wait already checked the hidden signed append", async () => {
+  await using f = await fixture();
+  const original = await seed(f.store, user, first), update = save(identity(), first, 1);
+  const head = await inventoryTag(f.db.sql, user, root), tip = await inventoryTag(f.db.sql, user, first);
+  const options = { CLERK_SECRET_KEY: "sk_test_fixture", WEFT_PASSWORD: undefined, WEFT_BACKUP_DIR: dirname(await f.backup()) };
+  const previous = Object.keys(options).map(k => [k, process.env[k]] as const);
+  const set = (key: string, value?: string) => { if (value === undefined) delete process.env[key]; else process.env[key] = value; };
+  const start = async () => {
+    try {
+      for (const [k, v] of Object.entries(options)) set(k, v);
+      return await startCloud({ port: 0, db: f.db.url, testLocal: true });
+    } finally { for (const [k, v] of previous) set(k, v); }
+  };
+  const cloud = await start();
+  const { store } = cloud;
+  const remove: Array<(() => void) | undefined> = [];
+  try {
+    const writer = await store.mintDeviceToken(user, "holder");
+    const reader = await store.mintDeviceToken(user, "reader");
+    const post = (token: string, path: string, body: unknown, prefer = "") =>
+      fetch("http://127.0.0.1:" + cloud.port + "/api/encrypted/v3/" + path, {
+        method: "POST", headers: { "x-device-token": token, prefer }, body: JSON.stringify(body),
+      });
+    const run = async (input: object, expected = 200) => {
+      const reply = await post(writer, root + "/window", { head, ...input });
+      expect(reply.status).toBe(expected);
+      return await reply.json() as { checks: [string,string][]; status: string[][] };
+    };
+    const survey = (action: string) => run({ items: [[first, original.commitment, replica, old, action]] });
+    const changes = (prefer?: string) => post(reader, "changes", [[first, tip]], prefer);
+    // Observe completed device reads, including a recheck started after the append's own notice.
+    const initial = Promise.withResolvers<void>(), hidden = Promise.withResolvers<void>();
+    let barrier = initial, appending = false, rollBack = false, notices = 0, unrelated = 0;
+    const transaction = store.transaction.bind(store);
+    store.transaction = async (access, write, work) => {
+      const read = barrier;
+      const value = await transaction(access, write, async tx => {
+        const answer = await work(tx);
+        if (rollBack && write) throw Response.json({}, { status: 409 });
+        return answer;
+      });
+      if (access.via === "device" && !write) read.resolve();
+      return value;
+    };
+    remove.push(subscribeChanges(user, { streams: new Set([first]), wake() {
+      notices++;
+      if (appending) barrier = hidden;
+    }}));
+    for (const [owner, scope] of [[user, second], ["other", first]] as const) {
+      remove.push(subscribeChanges(owner, { streams: new Set([scope]), wake() { unrelated++; } }));
+    }
+    expect(remove.every(Boolean)).toBe(true);
+    const pending = changes("wait=9");
+    await initial.promise;
+    const hold = (await survey("seen")).checks[0]![1];
+    expect((await run({ confirm: [hold, proof(hold, [original])] })).status).toEqual([[first, "tablet"]]);
+    expect(notices).toBe(0);
+    expect((await survey("resume")).status).toEqual([[first, "upload"]]);
+    appending = true;
+    expect((await post(writer, first + "/append", { saves: [update] })).status).toBe(200);
+    await hidden.promise;
+    appending = false;
+    expect(await (await changes()).json()).toEqual([]);
+    const beforeProof = notices;
+    const stale = (await survey("resume")).checks[0]![1];
+    await run({ confirm: [stale, proof(stale, [original])] }, 409);
+    const aborted = (await survey("resume")).checks[0]![1];
+    rollBack = true;
+    await run({ confirm: [aborted, proof(aborted, [original, update])] }, 409);
+    rollBack = false;
+    const nonce = (await survey("resume")).checks[0]![1];
+    expect(notices).toBe(beforeProof);
+    expect((await run({ confirm: [nonce, proof(nonce, [original, update])] })).status).toEqual([]);
+    const reply = await pending;
+    expect(reply.headers.get("preference-applied")).toBe("wait=9");
+    expect(await (await changes()).json()).toEqual([first]);
+    expect(await reply.json()).toEqual([first]);
+    expect(beforeProof).toBe(2); // One hint for the holder and one for the append.
+    expect(notices).toBe(3);
+    expect(unrelated).toBe(0);
+  } finally {
+    for (const off of remove) off?.();
+    await cloud.stop();
+  }
+}, 30_000);
