@@ -402,19 +402,20 @@ impl Log {
 
     pub fn read_objects(&self, version: &str, key: &str) -> R<Vec<String>> {
         let have = self.selected(version)?;
-        match self.view(key, have.as_deref())? {
+        self.inspect(key, have.as_deref(), |value| match value {
             delta::Cached::File(delta::File::External(c))
-            | delta::Cached::Opaque(delta::File::External(c)) => Ok(c.ids),
+            | delta::Cached::Opaque(delta::File::External(c)) => Ok(c.ids.clone()),
             _ => Ok(vec![]),
-        }
+        })
     }
     pub fn file_hash(&self, version: &str, key: &str) -> R<Option<String>> {
         let selected = self.selected(version)?;
-        let value = self.view(key, selected.as_deref())?;
-        if !value.present() {
-            return Ok(None);
-        }
-        Ok(Some(hex::encode(value.hash()?)))
+        self.inspect(key, selected.as_deref(), |value| {
+            if !value.present() {
+                return Ok(None);
+            }
+            Ok(Some(hex::encode(value.hash()?)))
+        })
     }
 
     pub fn forwarded(&self, source: &Self, version: &str, guest: bool) -> R<Vec<String>> {

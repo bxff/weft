@@ -57,12 +57,12 @@ impl Log {
         exact.update(b"weft/native-files/3");
         exact.update(&self.vault.scope);
         for name in self.keys("")?.iter().filter(|k| k.ends_with("/ink")) {
-            let digest: [u8; 32] = match self.view(name, None)? {
-                delta::Cached::Page(p) => Sha256::digest(p.delivery_bytes()).into(),
-                delta::Cached::Original(bytes, _) => Sha256::digest(bytes).into(),
-                delta::Cached::Opaque(file) => file.digest(),
-                _ => return Err(INVALID),
-            };
+            let digest = self.inspect(name, None, |value| match value {
+                delta::Cached::Page(p) => Ok(Sha256::digest(p.delivery_bytes()).into()),
+                delta::Cached::Original(bytes, _) => Ok(Sha256::digest(bytes).into()),
+                delta::Cached::Opaque(file) => Ok(file.digest()),
+                _ => Err(INVALID),
+            })?;
             exact.update(&(name.len() as u64).to_be_bytes());
             exact.update(name.as_bytes());
             exact.update(&digest);
@@ -131,6 +131,43 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_agreement_checks_actual_exports_without_copying_the_scenes() -> R<()> {
+        use hmac::{Hmac, Mac};
+        let mut log = cache_tests::notebook()?;
+        let mut exact =
+            Hmac::<Sha256>::new_from_slice(&log.vault.keys.last().unwrap().check).unwrap();
+        exact.update(b"weft/native-files/3");
+        exact.update(&log.vault.scope);
+        for name in log.keys("")? {
+            let exported = log.read("", &name, |_| Err(MISSING))?.unwrap();
+            exact.update(&(name.len() as u64).to_be_bytes());
+            exact.update(name.as_bytes());
+            exact.update(&Sha256::digest(exported));
+        }
+        let expected: [u8; 32] = exact.finalize().into_bytes().into();
+        cache_tests::COPIED.set(0);
+        let hashes = log.result_hashes()?;
+        assert_eq!(hashes.exact, expected);
+        assert_eq!(hex::encode(hashes.normalized), log.state_hash()?);
+        let report = log.agreement(&[3; 32], 0)?;
+        assert_eq!(log.compare(&report)?, Comparison::Equal);
+        // Keep the normalized checkpoint digest, change only the export.
+        let raw = log
+            .cache
+            .get_mut()
+            .values_mut()
+            .find_map(|value| match value {
+                delta::Cached::Original(bytes, _) => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        raw.push(0);
+        assert_eq!(log.compare(&report)?, Comparison::NormalizedOnly);
+        assert_eq!(cache_tests::COPIED.get(), 0);
+        Ok(())
+    }
 
     #[test]
     fn compare_the_same_selection_across_replay_checkpoint_and_wrong_results() {

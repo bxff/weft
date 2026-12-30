@@ -448,9 +448,10 @@ fn fold_selected(
             if !projection.claims.is_empty() {
                 let id = name.strip_suffix("/overlay").ok_or(INVALID)?;
                 let ink = format!("{id}/ink");
-                let view = log.view(&ink, source)?;
-                let original = matches!(view, Cached::Original(..));
-                let page = view.bytes(log, |_| Err(UNREADABLE))?.ok_or(UNREADABLE)?;
+                let (page, original) = log.inspect(&ink, source, |view| {
+                    let page = view.bytes(log, |_| Err(UNREADABLE))?.ok_or(UNREADABLE)?;
+                    Ok((page, matches!(view, Cached::Original(..))))
+                })?;
                 if let Err(error) = projection.check(&page, original) {
                     projection.bytes = projection
                         .witnessed_erases(log, path, &ink, have, &page)

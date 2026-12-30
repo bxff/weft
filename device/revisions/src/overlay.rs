@@ -1149,7 +1149,14 @@ fn project(
         return Some((page, changed));
     }
     let before = crate::ink::live_lines(current_ink)?;
-    let after = crate::ink::live_lines(merged_ink)?;
+    // A journal validation compares the very same slice. Still parse it
+    // and check every claimed line, but build the projection only once.
+    let other = if std::ptr::eq(current_ink, merged_ink) {
+        None
+    } else {
+        Some(crate::ink::live_lines(merged_ink)?)
+    };
+    let after = other.as_ref().unwrap_or(&before);
     let mut seen = HashSet::new();
     // A bound arrow recomputes its endpoints from the target shape. Moving
     // one without the other could put the browser and tablet out of step.
@@ -1285,6 +1292,31 @@ fn two_strokes() -> (Vec<u8>, Vec<u8>, &'static str) {
         {"authorUuid":"11111111-1111-1111-1111-111111111111","clock":14},
         {"authorUuid":"11111111-1111-1111-1111-111111111111","clock":15}]}]}]}"#;
     (both, ink, old)
+}
+
+#[test]
+fn same_page_reconciliation_still_checks_ownership_and_framing() {
+    let (both, first, overlay) = two_strokes();
+    let overlay = overlay.as_bytes();
+    let check = |page: &[u8], shapes: &[u8]| {
+        let result = reconcile_overlay(page, page, shapes);
+        assert_eq!(result, reconcile_overlay(page, &page.to_vec(), shapes));
+        result
+    };
+    assert_eq!(check(&both, overlay).as_deref(), Some(overlay));
+    assert_ne!(check(&first, overlay).as_deref(), Some(overlay));
+    assert!(check(&both[..both.len() - 1], overlay).is_none());
+    let mut duplicate: Value = serde_json::from_slice(overlay).unwrap();
+    let items = &mut duplicate["shapes"][0]["rendered"][0]["items"];
+    items[1] = items[0].clone();
+    assert!(check(&both, &serde_json::to_vec(&duplicate).unwrap()).is_none());
+
+    // A shorter slice of the same allocation can be a genuine erase.
+    let shorter = &both[..first.len()];
+    assert_eq!(shorter, first);
+    let erased = reconcile_overlay(&both, shorter, overlay).unwrap();
+    assert_ne!(erased, overlay);
+    assert_eq!(erased, reconcile_overlay(&both, &first, overlay).unwrap());
 }
 
 #[test]

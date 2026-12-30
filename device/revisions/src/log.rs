@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod agreement;
 mod backups;
 mod branch;
+#[cfg(test)]
+mod cache_tests;
 mod checkpoint;
 mod delta;
 mod fields;
@@ -1190,7 +1192,7 @@ impl Log {
         fetch: impl FnMut(&str) -> R<Vec<u8>>,
     ) -> R<Option<Vec<u8>>> {
         let selected = self.selected(version)?;
-        self.view(key, selected.as_deref())?.bytes(self, fetch)
+        self.inspect(key, selected.as_deref(), |v| v.bytes(self, fetch))
     }
 
     fn page_boundary(&self, key: &str, have: Option<&[Have]>) -> Option<(&Rank, &Located)> {
@@ -1486,7 +1488,8 @@ impl Log {
                 if k.starts_with("native/") {
                     local.get(k.as_str()) != Some(&true)
                 } else {
-                    matches!(self.view(k, None), Err(_) | Ok(delta::Cached::Opaque(_)))
+                    self.inspect(k, None, |v| Ok(matches!(v, delta::Cached::Opaque(_))))
+                        .unwrap_or(true)
                 }
             })
             .collect()
@@ -1502,8 +1505,7 @@ impl Log {
         for key in self.keys("")? {
             h.update(&(key.len() as u64).to_be_bytes());
             h.update(key.as_bytes());
-            let value = self.view(&key, None)?;
-            h.update(&value.hash()?);
+            h.update(&self.inspect(&key, None, delta::Cached::hash)?);
         }
         Ok(hex::encode(h.finalize().into_bytes()))
     }
@@ -1514,6 +1516,37 @@ impl Log {
 
     fn view(&self, name: &str, have: Option<&[Have]>) -> R<delta::Cached> {
         self.view_with_archive(name, have, None)
+    }
+
+    fn require_link(&self) -> R<()> {
+        if self.fork.is_some() && self.linked.is_none() {
+            return Err("Open the frozen Main selection first");
+        }
+        Ok(())
+    }
+
+    // A read, status check or digest can inspect a warm checkpoint in place.
+    // Drop the borrow on a miss (folding can read other keys) or before
+    // fetching an external file (the caller may itself open another key).
+    fn inspect<T>(
+        &self,
+        name: &str,
+        have: Option<&[Have]>,
+        inspect: impl FnOnce(&delta::Cached) -> R<T>,
+    ) -> R<T> {
+        use delta::{Cached, File};
+        if have.is_none() {
+            self.require_link()?;
+            if let Some(value) = self.cache.borrow().get(name) {
+                if !matches!(
+                    value,
+                    Cached::File(File::External(_)) | Cached::Opaque(File::External(_))
+                ) {
+                    return inspect(value);
+                }
+            }
+        }
+        inspect(&self.view(name, have)?)
     }
 
     pub(crate) fn archived_ink(&self, version: &str, key: &str) -> R<ink::NativeCheckpoint> {
@@ -1575,12 +1608,12 @@ impl Log {
         have: Option<&[Have]>,
         archive: Option<(&[u8], &mut bool)>,
     ) -> R<delta::Cached> {
-        if self.fork.is_some() && self.linked.is_none() {
-            return Err("Open the frozen Main selection first");
-        }
+        self.require_link()?;
         let cache = have.is_none() && archive.is_none();
         if cache {
             if let Some(value) = self.cache.borrow().get(name) {
+                #[cfg(test)]
+                cache_tests::copied(value);
                 return Ok(value.clone());
             }
         }

@@ -105,6 +105,61 @@ fn setup(text: &str) -> (Log, Package, Vec<u8>, Value) {
     (base, p, ink, overlay)
 }
 
+#[test]
+fn checking_the_current_overlay_borrows_the_warm_scene() {
+    use crate::log::cache_tests::COPIED;
+    let (mut log, _, _, _) = setup("abc");
+    let scene = read(&log, INK);
+    log.cache.get_mut().remove(OVERLAY);
+    COPIED.set(0);
+    assert!(log.pending().is_empty());
+    assert_eq!(read(&log, INK), scene);
+    assert_eq!(COPIED.get(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_claims_do_not_release_an_invalid_arrow_or_missing_placement() -> std::io::Result<()> {
+    let (base, seed, ink, overlay) = setup("a");
+    // Keep the label bound to its real line throughout. Change only a link
+    // that isn't a rendered line claim, then compare the warm and cold page.
+    for case in ["valid", "bad-link", "missing-target"] {
+        let mut edited = overlay.clone();
+        let mut arrow = json!({
+            "shapeId": "shape:arrow", "kind": "arrow", "state": "live",
+            "x": 8, "y": 1, "rotation": 0, "rendered": [], "renderRevision": "a",
+            "version": {"ts": 11, "actor": "web"},
+            "props": {"weftArrowLinks": [{"toId": "shape:label"}]}
+        });
+        if case == "bad-link" {
+            arrow["props"]["weftArrowLinks"][0]["toId"] = json!(42);
+        }
+        if case == "missing-target" {
+            arrow["inkTargets"] = json!([{
+                "shapeId": "shape:lost", "item": {"authorUuid": AUTHOR, "clock": 88}
+            }]);
+        }
+        edited["shapes"].as_array_mut().unwrap().push(arrow);
+        let change = concurrent(&base, 2, 20, &ink, None, &overlay, Some(&edited));
+        let dir = tempfile::tempdir()?;
+        let open = || crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
+        let mut j = open()?;
+        j.receive(&seed.save, &seed.objects)?;
+        assert!(j.pending_keys().is_empty());
+        j.receive(&change.save, &change.objects)?;
+        let check = |j: &crate::Journal| {
+            assert!(j.log().pending().is_empty(), "{case}");
+            assert_eq!(j.pending_keys().contains(INK), case != "valid", "{case}");
+            assert_eq!(j.check_page("", AUTHOR).is_ok(), case == "valid", "{case}");
+            assert_eq!(read(j.log(), INK), read(&base, INK));
+        };
+        check(&j);
+        drop(j);
+        check(&open()?);
+    }
+    Ok(())
+}
+
 fn concurrent(
     log: &Log,
     who: u8,
