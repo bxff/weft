@@ -80,8 +80,8 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
     ctx.transaction(false, async (tx, _, generation) =>
       fn(tx, await authority(tx, ctx, stream, generation)), stream);
   if (op === "inventory" && get) {
-    return view(async (tx, { generation, revision }) => {
-      const state = await inventory(tx, ctx.user, stream);
+    return view(async (tx, { generation, revision, tag }) => {
+      const state = await inventory(tx, ctx.user, stream, tag);
       const want = recent(req.headers.get("x-weft-have"), state.have);
       const page = want && await read(tx, ctx.user, stream, want, false);
       const reply = json({ generation, ...state, ...(page && { page }) });
@@ -159,7 +159,7 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
     const guard = req.headers.get("if-match");
     await ctx.transaction(true, async (tx, admit, generation) => {
       const state = await authority(tx, ctx, stream, generation, true);
-      if (guard !== null && guard !== await inventoryTag(tx, ctx.user, stream)) fail(412, "History changed");
+      if (guard !== null && guard !== (state.tag ?? await inventoryTag(tx, ctx.user, stream))) fail(412, "History changed");
       await commit(tx, ctx, admit, stream, state, batch, replace);
     }, stream);
     notifyChanges(ctx.user, stream);

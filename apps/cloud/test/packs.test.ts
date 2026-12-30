@@ -1099,3 +1099,35 @@ test("a warm inventory includes only missing signed saves under the normal read 
   await append([save(a, stream, 3), ...Array.from({ length: 18 }, (_, i) => save(a, stream, i + 5))]);
   expect(await get(have)).toEqual(await json("inventory"));
 });
+
+test("inventory and guarded appends use the tag of the same authorized stream", async () => {
+  let lookups = 0;
+  const viewer: PackContext = {
+    ...alice,
+    transaction(write, fn, scope) {
+      return alice.transaction(write, (tx, admit, generation) => fn(new Proxy(tx, {
+        apply(target, self, args) {
+          if (Array.isArray(args[0]) && /(?:FROM|JOIN) pack_streams\b/.test(args[0].join("?"))) lookups++;
+          return Reflect.apply(target, self, args);
+        },
+      }), admit, generation), scope);
+    },
+  };
+  const empty = tag(stream, []);
+  expect((await json("inventory", undefined, 200, viewer)).tag).toBe(empty);
+  await put(randomBytes(20)); // The stream exists with no published tag.
+  expect((await json("inventory", undefined, 200, viewer)).tag).toBe(empty);
+  const one = save(a, stream, 1), two = save(a, stream, 2);
+  await append([one], 200, viewer, stream, empty);
+  const current = tag(stream, [one]);
+  lookups = 0;
+  expect((await json("inventory", undefined, 200, viewer)).tag).toBe(current);
+  expect(lookups).toBe(1);
+  lookups = 0;
+  await append([two], 412, viewer, stream, empty);
+  expect(lookups).toBe(1);
+  lookups = 0;
+  await append([two], 200, viewer, stream, current);
+  expect(lookups).toBe(1);
+  expect((await json("inventory")).tag).toBe(tag(stream, [one, two]));
+});
