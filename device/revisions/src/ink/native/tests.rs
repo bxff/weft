@@ -3622,3 +3622,80 @@ fn checked_suffix_never_certifies_another_opening() {
     }
     assert!(accepted > 0 && declined > 0);
 }
+
+
+#[test]
+fn singleton_projection_ranges_match_the_full_oracle() {
+    fn compare(page: &Page<'_>) -> Option<()> {
+        let mut fresh = page.clone();
+        let mut full = page.clone();
+        let expected = scene::projection_ranges_full(&mut full);
+        assert_eq!(scene::projection_ranges(&mut fresh), expected);
+        assert!(fresh.items == full.items && fresh.order == full.order);
+        expected
+    }
+
+    for size in [1, 16, 256, 1024] {
+        let mut w = page(2);
+        let mut left = END;
+        for i in 0..size {
+            let id = (1 + (i % 2) as Slot, 15 + (i as u64) * 3);
+            stroke(&mut w, id, left, 1, i % 7 == 4);
+            left = id;
+        }
+        let parsed = read(&w.data);
+        assert!(parsed.text.is_none());
+        assert_eq!(compare(&parsed), Some(()));
+
+        // Non-system declaration on an existing item must still fail.
+        let id = (1, 15);
+        let layer = parsed.layers.first().unwrap().1.clone();
+        let tree = *parsed.trees.first().unwrap().1;
+        let mut collision = parsed.clone();
+        collision.layers.insert(id, layer.clone());
+        assert_eq!(compare(&collision), None);
+        let mut collision = parsed.clone();
+        collision.trees.insert(id, tree);
+        assert_eq!(compare(&collision), None);
+
+        // One layer/tree may declare the same unused ID, and system IDs
+        // are explicitly excluded by the original check.
+        let mut declaration = parsed.clone();
+        declaration.layers.insert((2, 6000), layer.clone());
+        declaration.trees.insert((2, 6000), tree);
+        assert_eq!(compare(&declaration), Some(()));
+        let system = parsed.items.keys().copied().find(|id| id.0 == 0).unwrap();
+        declaration.layers.insert(system, layer);
+        declaration.trees.insert(system, tree);
+        assert_eq!(compare(&declaration), Some(()));
+
+        // Wide intervals have no fast-path proof. Compare the original
+        // overlap and exact non-overlap behavior without assuming success.
+        for deleted in [2, 3, 4, 10] {
+            let mut wide = parsed.clone();
+            let item = wide.items.get_mut(&id).unwrap();
+            item.value = Value::Empty;
+            item.links.deleted = deleted;
+            compare(&wide);
+        }
+    }
+
+    // All parseable checked-in native .rm fixtures retain exactly the
+    // same range result (including root text, photos, moves and erases).
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(fixtures).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|x| x.to_str()) != Some("rm") {
+            continue;
+        }
+        let bytes = std::fs::read(path).unwrap();
+        if let Some(table) = authors(&bytes) {
+            if let Some(page) = Page::view(&bytes, &Slots::new(&table, &table).unwrap(), &table) {
+                compare(&page);
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0);
+}

@@ -94,6 +94,27 @@ fn collapse(page: &mut Page, spans: &Ranges, count: usize) {
 // Overlay ownership is a read-only query. Use the same list boundaries
 // as the merger without interpreting a crossed erase as a missing pen.
 pub(super) fn projection_ranges(page: &mut Page) -> Option<()> {
+    // The freshly parsed item map already proves unique keys. With no
+    // root text and only singleton intervals, distinct keys cannot overlap.
+    // check_ranges(Display) adds just the distinct non-system layer/tree
+    // IDs; their only possible conflict is an existing item key. Do not
+    // build a second sorted copy of the entire pen list to prove this.
+    if page.text.is_none()
+        && page.items.iter().all(|(id, item)| {
+            id.1.checked_add(1).is_some_and(|end| item.end() == end)
+        })
+    {
+        return require(
+            page.layers.keys().chain(page.trees.keys())
+                .all(|id| id.0 == 0 || !page.items.contains_key(id)),
+        );
+    }
+    projection_ranges_full(page)
+}
+
+// Wide tombstones, root text and legacy layer crossings still need the
+// complete range logic, including its temporary index repair.
+pub(super) fn projection_ranges_full(page: &mut Page) -> Option<()> {
     if let Some(spans) = ranges(&page.items) {
         return page.check_ranges(spans, RangeUse::Display);
     }

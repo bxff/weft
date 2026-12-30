@@ -25,6 +25,11 @@ pub(super) struct CheckedInk {
     digest: [u8; 32],
 }
 
+#[cfg(test)]
+thread_local! {
+    static TARGET_DIGEST_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The actual .rm installed before an upgrade, bound to one pending delivery.
 /// Keep its spelling local so the next capture sends only the new strokes.
 pub struct OriginalInk {
@@ -195,7 +200,7 @@ impl Journal {
                 return Err(stale());
             }
         }
-        if tip.is_empty() && ink.is_some() {
+        if tip.is_empty() && self.view(tip).is_none() && ink.is_some() {
             let mut recent = self.checked_ink.borrow_mut();
             let tag = self.log.tag();
             if recent
@@ -213,6 +218,36 @@ impl Journal {
             }
         }
         Ok(())
+    }
+
+    /// Read the exact target bytes and their physical delivery digest.
+    /// The checked current logical ink already supplied this hash. Use it
+    /// only for a fresh install, never a physical view or historical tip.
+    pub fn read_with_digest(
+        &self,
+        tip: &str,
+        key: &str,
+        fresh: bool,
+    ) -> io::Result<Option<(Vec<u8>, String)>> {
+        let Some(bytes) = self.read(tip, key)? else {
+            return Ok(None);
+        };
+        let checked = key
+            .strip_suffix("/ink")
+            .filter(|_| fresh && self.view(tip).is_none() && tip == self.log.tag())
+            .and_then(|page| {
+                self.checked_ink
+                    .borrow()
+                    .iter()
+                    .find(|row| row.tag == tip && row.page == page)
+                    .map(|row| row.digest)
+            });
+        let digest = checked.unwrap_or_else(|| {
+            #[cfg(test)]
+            TARGET_DIGEST_HASHES.set(TARGET_DIGEST_HASHES.get() + 1);
+            Sha256::digest(&bytes).into()
+        });
+        Ok(Some((bytes, hex::encode(digest))))
     }
 
     /// Compare against the exact prior file during installation. The journal
@@ -1117,6 +1152,76 @@ fn checked_ink_is_bound_to_the_exact_selection_and_physical_copy() -> io::Result
     let log = open()?;
     assert!(log.checked_ink.borrow().is_empty());
     assert_eq!(log.prior_ink_digest(&before, &key)?, original);
+    Ok(())
+}
+
+#[test]
+fn target_digest_uses_only_the_checked_current_logical_projection() -> io::Result<()> {
+    const PAGE: &str = "00000000-0000-4000-8000-000000000001";
+    let key = format!("{PAGE}/ink");
+    let writer = "02".repeat(16);
+    let dir = tempfile::tempdir()?;
+    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+    let mut log = open()?;
+    let raw = include_bytes!("../../../../fixtures/ferrari-poc-append-history.rm");
+    let edit = |log: &mut Journal, bytes: &[u8]| -> io::Result<()> {
+        let mut b = Batch::default();
+        b.put(key.clone(), log.read("", &key)?, Some(bytes.to_vec()))
+            .unwrap();
+        log.publish("edit", b)?;
+        log.confirm(&log.inventory())
+    };
+    let check =
+        |log: &Journal, tip: &str, key: &str, fresh: bool, hashes: usize| -> io::Result<()> {
+            let actual = log.read(tip, key)?.map(|bytes| {
+                let digest = hex::encode(Sha256::digest(&bytes));
+                (bytes, digest)
+            });
+            TARGET_DIGEST_HASHES.set(0);
+            assert_eq!(log.read_with_digest(tip, key, fresh)?, actual);
+            assert_eq!(TARGET_DIGEST_HASHES.get(), hashes);
+            Ok(())
+        };
+
+    edit(&mut log, &raw[..2450])?;
+    let before = log.inventory().tag;
+    assert!(log.pending_keys().is_empty());
+    log.attach(&writer, Provenance::Editor, Some(&before))?;
+    edit(&mut log, &raw[..3437])?;
+    let next = log.delivery(&writer, false)?.unwrap();
+    let source = &next.source;
+    assert_eq!(source, &log.log.tag());
+    assert!(log.view(source).is_none());
+    check(&log, source, &key, true, 0)?;
+    check(&log, source, &key, true, 0)?;
+    check(&log, source, &key, false, 1)?; // resumed path, even if warm
+    check(&log, &before, &key, true, 1)?; // historical/physical
+    check(&log, "", &key, true, 1)?; // no explicit selection tag
+    check(&log, source, "another/ink", true, 0)?; // missing
+
+    // A physical view aliasing the current tag overrides even a warm
+    // proof: this page has a different physical selection or is absent.
+    let view = &mut log.state.copies.get_mut(&writer).unwrap().view;
+    view.id.clone_from(source);
+    view.files.insert(key.clone(), Value::At(before.clone()));
+    check(&log, source, &key, true, 1)?;
+    let view = &mut log.state.copies.get_mut(&writer).unwrap().view;
+    view.files.insert(key.clone(), Value::Missing);
+    check(&log, source, &key, true, 0)?;
+    let view = &mut log.state.copies.get_mut(&writer).unwrap().view;
+    view.id.clone_from(&before);
+    view.files.remove(&key);
+
+    log.stage_delivery(&next)?;
+    drop(log);
+    let log = open()?;
+    let resumed = log.delivery(&writer, true)?.unwrap();
+    assert_eq!(&resumed.source, source);
+    check(&log, source, &key, false, 1)?;
+    check(&log, source, &key, true, 1)?; // cold
+    assert!(log.pending_keys().is_empty());
+    check(&log, source, &key, true, 0)?; // new validation
+    check(&log, source, &key, false, 1)?;
     Ok(())
 }
 

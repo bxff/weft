@@ -1318,7 +1318,8 @@ impl Notebook {
                 }
                 digest
             };
-            let Some(bytes) = log.read(&delivery.source, key)? else {
+            let Some((bytes, target)) = log.read_with_digest(&delivery.source, key, !resume)?
+            else {
                 if prior.is_none() {
                     continue;
                 }
@@ -1369,7 +1370,6 @@ impl Notebook {
             // Acknowledge their exact installed bytes without a rewrite or
             // reload, even when an unrelated peer page needs installation.
             // Stock may omit an unused photo, so check that case first.
-            let target = sha256_hex(&bytes);
             let photo = key
                 .split_once('/')
                 .is_some_and(|(_, file)| valid_asset_filename(file));
