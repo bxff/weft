@@ -137,7 +137,7 @@ export async function inventoryTag(tx: SQL, user: string, stream: string) {
   return (await inventoryTags(tx, user, [stream]))[0]!;
 }
 
-export async function inventory(tx: SQL, user: string, stream: string) {
+export async function inventory(tx: SQL, user: string, stream: string, tag?: string | null) {
   const writers = await tx`SELECT writer,coverage::text FROM pack_writers
     WHERE user_id=${user} AND stream=${stream} ORDER BY writer`;
   const manifests = await tx`SELECT id FROM pack_checkpoints
@@ -146,7 +146,7 @@ export async function inventory(tx: SQL, user: string, stream: string) {
     version: 3 as const,
     have: writers.map((w: {writer: string; coverage: string}) => ({ writer: w.writer, ranges: ranges(w.coverage) })),
     checkpoints: manifests.map((m: {id: string}) => m.id),
-    tag: await inventoryTag(tx, user, stream),
+    tag: tag ?? await inventoryTag(tx, user, stream),
   };
 }
 
