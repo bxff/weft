@@ -102,7 +102,7 @@ pub(super) struct Disk {
     data: File,
     data_version: (u64, i64, i64),
     dirty: bool,
-    stamp: Option<[u8; 32]>,
+    stamp: Option<([u8; 32], usize)>,
 }
 
 impl Disk {
@@ -221,7 +221,7 @@ impl Disk {
             }
             Err(e) => return Err(e),
         };
-        self.stamp = Some(Sha256::digest(&bytes).into());
+        self.stamp = Some((Sha256::digest(&bytes).into(), bytes.len()));
         let plain = vault
             .decrypt(Kind::Data, &bytes, "journal/3")
             .map_err(io::Error::other)?;
@@ -248,6 +248,27 @@ impl Disk {
         Ok((Some(state), prefix, unresolved))
     }
 
+    // This is a bound on the *prospective* sealed state, not merely a
+    // heuristic. A bounded inventory needs at most 4096 * (65 + 3)
+    // writer/count bytes + 32768 * 20 range bytes + <128 tag/vector
+    // bytes (even counting worst-case u64 varints). The receive path
+    // changes only the record boundary, issued sequence and progress;
+    // warm same-key receipt confirmation can grow by <128 other bytes.
+    // Less than 1 MiB total, including a possible envelope header change.
+    // Enforce wire limits here too, independent of the caller.
+    #[cfg(feature = "relay")]
+    pub(super) fn room_for_receipt(&self, head: &Inventory) -> bool {
+        self.stamp
+            .is_some_and(|(_, size)| size <= FILE_LIMIT - (1 << 20))
+            && head.tag.len() == 64
+            && head.have.len() <= 4096
+            && head
+                .have
+                .iter()
+                .all(|h| h.writer.len() == 64 && h.ranges.len() <= 4096)
+            && head.have.iter().map(|h| h.ranges.len()).sum::<usize>() <= 32768
+    }
+
     pub(super) fn commit(&mut self, vault: &Vault, state: &State) -> io::Result<()> {
         let plain = postcard::to_allocvec(&(state, &state.origins)).map_err(io::Error::other)?;
         let bytes = vault
@@ -256,7 +277,7 @@ impl Disk {
         if bytes.len() > FILE_LIMIT {
             return Err(invalid());
         }
-        if let Some(old) = self.stamp {
+        if let Some((old, _)) = self.stamp {
             if <[u8; 32]>::from(Sha256::digest(bounded(&self.root.join(STATE), FILE_LIMIT)?)) != old
             {
                 return Err(stale());
@@ -267,7 +288,7 @@ impl Disk {
             self.dirty = false;
         }
         self.write(STATE, &bytes, self.stamp.is_some())?;
-        self.stamp = Some(Sha256::digest(bytes).into());
+        self.stamp = Some((Sha256::digest(&bytes).into(), bytes.len()));
         Ok(())
     }
 
@@ -674,5 +695,224 @@ fn directory_sync_failure_after_install_requires_reopening_the_journal() -> io::
         assert!(j.delivery(&writer, true)?.is_none());
         assert_eq!(j.ids().len(), 2);
     }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn offered_save_cannot_publish_an_uncertain_receipt_or_displace_a_staged_install() -> io::Result<()>
+{
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let source = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let open = || Journal::open(home.path(), vault.clone());
+    let mut sender = Journal::open(source.path(), vault.clone())?;
+    let put = |j: &mut Journal, key: &str| {
+        let mut batch = Batch::default();
+        batch.put(key.to_owned(), None, Some(vec![1])).unwrap();
+        j.publish("edit", batch)
+    };
+    let base = put(&mut sender, "api/first")?;
+    let mut local = open()?;
+    local.receive(&sender.save(&base)?, &Objects::new())?;
+    let initial = sender.inventory();
+    local.confirm(&initial)?;
+    let branch = "02".repeat(16);
+    local.attach(&branch, Provenance::Editor, Some(&initial.tag))?;
+    let before = local.progress();
+    let next = put(&mut sender, "api/next")?;
+    let save = sender.save(&next)?;
+    let target = sender.inventory();
+
+    // Swap the encrypted state after opening. The append reaches the data
+    // file, but publishing the combined boundary must fail without a retry.
+    let path = home.path().join(STATE);
+    let durable = fs::read(&path)?;
+    fs::write(&path, b"changed")?;
+    let page = std::slice::from_ref(&save);
+    assert!(local.receive_page(page, Some(&target)).is_err());
+    assert!(local.check_root().is_err());
+    assert_eq!(local.frontier(), [initial.tag.clone()]);
+    assert!(!local.is_confirmed(&next));
+    assert_eq!(local.progress(), before + 1);
+    assert_eq!(fs::read(&path)?, b"changed");
+    drop(local);
+
+    // Reopening the last durable state ignores the uncommitted suffix.
+    fs::write(&path, durable)?;
+    let mut local = open()?;
+    assert_eq!(local.progress(), before);
+    assert!(local.ids().eq([&base]));
+    local.receive_page(page, Some(&target))?;
+    assert_eq!(local.progress(), before + 1);
+    let delivery = local.delivery(&branch, false)?.unwrap();
+    local.stage_delivery(&delivery)?;
+
+    // A newer receipt does not complete or replace an earlier native handoff.
+    let third = put(&mut sender, "api/third")?;
+    let head = sender.inventory();
+    local.receive_page(&[sender.save(&third)?], Some(&head))?;
+    drop(local);
+    let mut recovered = open()?;
+    assert!(recovered.ids().eq([&base, &next, &third]));
+    assert_eq!(recovered.frontier(), [head.tag]);
+    assert!(recovered.delivery(&branch, true)?.as_ref() == Some(&delivery));
+    recovered.finish_delivery(&delivery, || Ok(()))?;
+    let remaining = recovered.delivery(&branch, false)?.unwrap();
+    assert_eq!(remaining.source, sender.inventory().tag);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn a_full_journal_retains_the_old_two_step_boundary() -> io::Result<()> {
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let source = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let mut sender = Journal::open(source.path(), vault.clone())?;
+    let mut local = Journal::open(home.path(), vault.clone())?;
+    let mut first = Batch::default();
+    first.put("api/first".into(), None, Some(vec![1])).unwrap();
+    let prior = sender.publish("edit", first)?;
+    local.receive(&sender.save(&prior)?, &Objects::new())?;
+    local.confirm(&sender.inventory())?;
+    let mut second = Batch::default();
+    second.put("api/next".into(), None, Some(vec![1])).unwrap();
+    let next = sender.publish("edit", second)?;
+
+    // Exercise the cutoff without allocating a 32 MiB journal in every test.
+    local.disk.stamp.as_mut().unwrap().1 = FILE_LIMIT - (1 << 20);
+    assert!(local.disk.room_for_receipt(&sender.inventory()));
+    local.disk.stamp.as_mut().unwrap().1 += 1;
+    let before = local.progress();
+    local.receive_page(&[sender.save(&next)?], Some(&sender.inventory()))?;
+    drop(local);
+    let mut recovered = Journal::open(home.path(), vault)?;
+    assert!(recovered.contains(&next) && !recovered.is_confirmed(&next));
+    assert_eq!(recovered.progress(), before + 1);
+    recovered.confirm(&sender.inventory())?;
+    assert_eq!(recovered.progress(), before + 2);
+    assert!(recovered.fully_confirmed());
+    Ok(())
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn invalid_combined_inventory_preserves_verified_saves_but_never_confirms_a_draft() -> io::Result<()>
+{
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let source = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let mut sender = Journal::open(source.path(), vault.clone())?;
+    let mut local = Journal::open(home.path(), vault.clone())?;
+    let mut first = Batch::default();
+    first.put("api/file".into(), None, Some(vec![1])).unwrap();
+    let base = sender.publish("edit", first)?;
+    local.receive(&sender.save(&base)?, &Objects::new())?;
+    let prior = sender.inventory();
+    local.confirm(&prior)?;
+    let before = local.progress();
+
+    // Same coverage, but a named draft does not identify Main's selection.
+    let mut draft = Batch::default();
+    let alias = "1".repeat(64);
+    draft.import(&alias, [7; 32], [3; 32]).unwrap();
+    draft.named_draft = Some("legacy".into());
+    draft
+        .put("api/file".into(), Some(vec![1]), Some(vec![2]))
+        .unwrap();
+    let id = sender.publish("import", draft)?;
+    let head = sender.inventory();
+    let mut bad = head.clone();
+    bad.tag = id.clone();
+    local.receive_page(&[sender.save(&id)?], Some(&bad))?;
+    assert_eq!(local.progress(), before + 1);
+    assert!(local.confirm(&bad).is_err());
+    assert_eq!(local.frontier(), [prior.tag.clone()]);
+    drop(local);
+
+    let mut local = Journal::open(home.path(), vault)?;
+    assert!(local.ids().eq([&base, &id]));
+    assert_eq!(local.frontier(), [prior.tag]);
+    assert!(!local.is_confirmed(&id));
+    local.confirm(&head)?;
+    assert_eq!(local.progress(), before + 2);
+    assert!(local.fully_confirmed());
+    Ok(())
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn invalid_combined_tail_keeps_the_durable_verified_prefix() -> io::Result<()> {
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let source = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let mut sender = Journal::open(source.path(), vault.clone())?;
+    let mut local = Journal::open(home.path(), vault.clone())?;
+    let put = |j: &mut Journal, key: &str| {
+        let mut batch = Batch::default();
+        batch.put(key.into(), None, Some(vec![1])).unwrap();
+        j.publish("edit", batch)
+    };
+    let base = put(&mut sender, "api/first")?;
+    let prior = sender.inventory();
+    local.receive(&sender.save(&base)?, &Objects::new())?;
+    local.confirm(&prior)?;
+    let before = local.progress();
+    let next = put(&mut sender, "api/second")?;
+    let third = put(&mut sender, "api/third")?;
+    let head = sender.inventory();
+    let mut bad = serde_json::to_value(sender.save(&third)?)?;
+    bad["signature"] = serde_json::json!("0".repeat(128));
+    let bad: Save = serde_json::from_value(bad)?;
+    assert!(local
+        .receive_page(&[sender.save(&next)?, bad], Some(&head))
+        .is_err());
+    assert_eq!(local.progress(), before + 1);
+    drop(local);
+
+    let mut local = Journal::open(home.path(), vault)?;
+    assert!(local.ids().eq([&base, &next]));
+    assert_eq!(local.frontier(), [prior.tag]);
+    assert!(!local.is_confirmed(&next));
+    local.receive_page(&[sender.save(&third)?], Some(&head))?;
+    assert_eq!(local.progress(), before + 2);
+    assert!(local.fully_confirmed());
+    Ok(())
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn bounded_combined_receipt_cannot_exceed_its_reserved_state_growth() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let mut local = Journal::open(dir.path(), vault)?;
+    local.disk.stamp.as_mut().unwrap().1 = FILE_LIMIT - (1 << 20);
+    let mut head = local.inventory();
+    head.tag = "f".repeat(64);
+    // Count even the maximum possible postcard u64 encoding (the actual
+    // verified relay sequence bound is smaller).
+    head.have = (0..4096)
+        .map(|i| Have {
+            writer: format!("{i:064x}"),
+            ranges: vec![(u64::MAX, u64::MAX); 8],
+        })
+        .collect();
+    assert!(local.disk.room_for_receipt(&head));
+    let bytes = postcard::to_allocvec(&Selection {
+        tag: head.tag.clone(),
+        have: head.have.clone(),
+    })
+    .unwrap();
+    assert!(bytes.len() + 128 < 1 << 20);
+
+    head.have.last_mut().unwrap().ranges.push((1, 1));
+    assert!(!local.disk.room_for_receipt(&head));
+    head.have.last_mut().unwrap().ranges.pop();
+    head.have[0].writer.push('a');
+    assert!(!local.disk.room_for_receipt(&head));
+    head.have[0].writer.pop();
+    head.tag.push('a');
+    assert!(!local.disk.room_for_receipt(&head));
     Ok(())
 }

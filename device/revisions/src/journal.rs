@@ -1013,7 +1013,11 @@ impl Journal {
     /// Group a verified relay page under a single durable boundary. A
     /// malformed tail cannot discard the preceding complete saves.
     #[cfg(feature = "relay")]
-    pub(crate) fn receive_page(&mut self, saves: &[Save]) -> io::Result<()> {
+    pub(crate) fn receive_page(
+        &mut self,
+        saves: &[Save],
+        offered: Option<&Inventory>,
+    ) -> io::Result<()> {
         let mut changed = false;
         for save in saves {
             match self.write(save, &Objects::new()) {
@@ -1030,7 +1034,28 @@ impl Journal {
             }
         }
         if changed {
-            self.commit()?
+            // A complete warm answer can confirm the head in this same
+            // durable state write. Keep the normal two-step boundary for
+            // generation changes, imports, rewinds, or large state files.
+            if let Some(head) = offered.filter(|head| {
+                self.state.receipt.is_some()
+                    && !self.state.rewound
+                    && !self.state.fresh_import
+                    && !self.awaiting_key()
+                    && self.state.generation == head.generation
+                    && self.state.key == self.log.generation()
+                    && self.state.previous_seeds.is_empty()
+                    && self.disk.room_for_receipt(head)
+            }) {
+                match self.commit_receipt(head) {
+                    Ok(true) => return Ok(()),
+                    // A mismatched inventory must not discard the separately
+                    // verified saves. Never retry an uncertain write.
+                    Err(error) if self.uncertain => return Err(error),
+                    _ => (),
+                }
+            }
+            self.commit()?;
         }
         Ok(())
     }
@@ -1050,6 +1075,12 @@ impl Journal {
     /// acknowledged boundary. Keep old receipts across a relay rewind.
     pub fn confirm(&mut self, inventory: &Inventory) -> io::Result<()> {
         self.check_root()?;
+        self.commit_receipt(inventory).map(drop)
+    }
+
+    /// Verify the inventory fingerprint before changing the durable receipt.
+    /// Return false when the receipt was already confirmed.
+    fn commit_receipt(&mut self, inventory: &Inventory) -> io::Result<bool> {
         let Inventory {
             version,
             generation,
@@ -1077,27 +1108,41 @@ impl Journal {
             && self.state.generation == *generation
             && (!self.awaiting_key() || self.archive_pending())
         {
-            return Ok(());
+            return Ok(false);
         }
         self.log
             .remember_inventory(inventory)
             .map_err(io::Error::other)?;
-        if self.log.have() == *have {
-            self.state.previous_seeds.clear()
-        }
+        let previous_seeds =
+            (self.log.have() == *have).then(|| std::mem::take(&mut self.state.previous_seeds));
+        let previous_generation = self.state.generation;
+        let previous_key = self.state.key;
+        let previous_fresh_import = self.state.fresh_import;
         self.state.generation = *generation;
         if !self.archive_pending() {
             self.state.key = self.log.generation();
         }
-        self.state.receipt = Some(Selection {
+        let prior_receipt = self.state.receipt.replace(Selection {
             tag: tag.clone(),
             have: have.clone(),
         });
-        self.state.rewound = false;
+        let previous_rewound = std::mem::take(&mut self.state.rewound);
         if self.state.migrated && !have.is_empty() {
             self.state.fresh_import = false;
         }
-        self.commit()
+        if let Err(error) = self.commit() {
+            // Even advisory access must not expose an uncertain receipt.
+            self.state.receipt = prior_receipt;
+            self.state.rewound = previous_rewound;
+            self.state.generation = previous_generation;
+            self.state.key = previous_key;
+            self.state.fresh_import = previous_fresh_import;
+            if let Some(seeds) = previous_seeds {
+                self.state.previous_seeds = seeds;
+            }
+            return Err(error);
+        }
+        Ok(true)
     }
 
     /// A single new local record can use the last verified receipt as a

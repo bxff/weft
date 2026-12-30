@@ -628,7 +628,7 @@ impl Feed {
         disk: &mut Storage<'_>,
     ) -> io::Result<Vec<Have>> {
         let (want, saves, more) = self.page::<Save>(want, false).await?;
-        self.receive(want, generation, disk, Page { saves, more })
+        self.receive(want, generation, disk, Page { saves, more }, None)
             .await
     }
 
@@ -638,6 +638,7 @@ impl Feed {
         generation: u32,
         disk: &mut Storage<'_>,
         page: Page<Save>,
+        offered: Option<&Inventory>,
     ) -> io::Result<Vec<Have>> {
         let Page { saves, more } = page;
         if saves.is_empty() || saves.len() > 500 {
@@ -682,7 +683,7 @@ impl Feed {
         {
             return Err(invalid());
         }
-        disk.with(|j| j.receive_page(&saves))?;
+        disk.with(|j| j.receive_page(&saves, offered.filter(|_| !more)))?;
         Ok(arrived)
     }
 
@@ -720,7 +721,13 @@ impl Feed {
                     .all(|s| log::includes(&want, &s.writer, s.seq))
         }) {
             let arrived = self
-                .receive(want.clone(), inventory.generation, disk, page)
+                .receive(
+                    want.clone(),
+                    inventory.generation,
+                    disk,
+                    page,
+                    Some(&inventory),
+                )
                 .await?;
             want = log::missing(&want, &arrived).map_err(io::Error::other)?;
         }
@@ -1413,6 +1420,8 @@ mod retirement {
             source.receive(entry, &log::Objects::new())?;
         }
         receiver.receive(&first, &log::Objects::new())?;
+        receiver.confirm(&receiver.inventory())?;
+        let before_progress = receiver.progress();
         let inventory = source.inventory();
         let mut wire = serde_json::to_value(&inventory)?;
         wire["page"] = json!({"saves": [last], "more": false});
@@ -1438,11 +1447,15 @@ mod retirement {
                         snapshot.inventory.generation,
                         &mut Storage::Local(&mut receiver),
                         snapshot.page.unwrap(),
+                        Some(&snapshot.inventory),
                     )
                     .await;
                 if valid {
                     assert_eq!(result?, want);
+                    assert!(receiver.fully_confirmed());
+                    assert_eq!(receiver.progress(), before_progress + 1);
                     receiver.confirm(&snapshot.inventory)?;
+                    assert_eq!(receiver.progress(), before_progress + 1);
                 } else {
                     assert!(result.is_err());
                     assert_eq!(receiver.inventory().tag, before);
