@@ -10,7 +10,14 @@ import { MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/s
 import { pause, temporarilyUnavailable } from './offline'
 import { disputedSlot, receiptError } from './stream-proof'
 import type { Guard } from './branches'
-import { syncPass } from './transfer'
+import { syncPass, type SyncPass } from './transfer'
+
+// One response for the open editor's next sync. A pass never spans
+// accounts, survives navigation or lends the reply to a background pull.
+const editorReads = new WeakMap<SyncPass, {
+    stream: Stream
+    take(prefix: string | undefined): Promise<Response> | undefined
+}>()
 
 type Have = { writer: string; ranges: [number, number][] }
 type Agreement = { generation: number; tag: string; writer: string; sealed: string }
@@ -419,13 +426,47 @@ export class Stream {
         if (hint.length <= 2048) return hint
     }
 
-    async inventory(signal?: AbortSignal, prefix?: string) {
+    private requestInventory(signal?: AbortSignal, prefix?: string) {
+        return this.request(this.path + 'inventory', {
+            signal: signal ?? null, ...(prefix && { headers: { 'x-weft-have': prefix } }),
+        })
+    }
+
+    // Start only the authenticated GET. Parsing, installing saves, comparing
+    // receipts and sending the outbox all wait for the full policy check.
+    prepareRead(signal: AbortSignal, eligible: () => boolean) {
+        const pass = syncPass(signal)
+        const c = this.connection, prior = this.verifiedView
+        if (!pass || editorReads.has(pass) || !c.editor || c.guest || c.shared || c.lineage || c.budget ||
+            !prior || this.last !== prior || this.verifiedEpoch === undefined || !eligible()) return
+        const prefix = this.prefix()
+        if (!prefix || this.log.needs_originals() || this.log.tag() !== prior.tag) return
+        const stop = new AbortController()
+        const response = this.requestInventory(AbortSignal.any([signal, stop.signal]), prefix)
+        // The directory may be slower, fail, or remove this notebook.
+        // Leave the original rejection for sync() if it consumes this read.
+        void response.catch(() => {})
+        const prepared = { stream: this, take: (current: string | undefined) => {
+            if (prefix === current && this.last === prior && this.verifiedView === prior &&
+                this.generation === prior.generation && eligible()) return response
+            stop.abort()
+        } }
+        editorReads.set(pass, prepared)
+        return () => {
+            if (editorReads.get(pass) === prepared) editorReads.delete(pass)
+            stop.abort()
+        }
+    }
+
+    inventory(signal?: AbortSignal) {
+        return this.readInventory(signal)
+    }
+
+    private async readInventory(signal?: AbortSignal, prefix?: string, prepared?: Promise<Response>) {
         // A relay rollback can reject this header at CORS preflight.
         // Re-negotiate on the next plain request if no response arrives.
         if (prefix) this.inlineReads = false
-        const response = await this.request(this.path + 'inventory', {
-            signal: signal ?? null, ...(prefix && { headers: { 'x-weft-have': prefix } }),
-        })
+        const response = await (prepared ?? this.requestInventory(signal, prefix))
         // Only a hinted inventory can carry a signed page. Observe it
         // exactly like /read, including the first nonempty chunk.
         type Reply = Inventory & { page?: { saves: Save[] } }
@@ -904,11 +945,18 @@ export class Stream {
         this.last = view
     }
 
-    private async refresh(signal?: AbortSignal, submitted?: Save) {
+    private async refresh(signal?: AbortSignal, submitted?: Save, sync = false) {
         // A warm response can carry the first encrypted page. Keep the
         // ordinary range, signature, object and fingerprint checks below.
         const prefix = submitted ? undefined : this.prefix()
-        const view = await this.inventory(signal, prefix)
+        const pass = sync ? syncPass(signal) : undefined
+        const prepared = pass && editorReads.get(pass)
+        let request: Promise<Response> | undefined
+        if (pass && prepared?.stream === this) {
+            editorReads.delete(pass)
+            request = prepared.take(prefix)
+        }
+        const view = await this.readInventory(signal, prefix, request)
         const saves = view.page?.saves
         const inline = prefix && Array.isArray(saves) && saves.length > 0 && saves.length <= 16 &&
             prefix === this.prefix() ? saves : undefined
@@ -1079,7 +1127,7 @@ export class Stream {
     async sync(signal?: AbortSignal) {
         await this.guard(async () => {
             await this.local()
-            let view = await this.refresh(signal)
+            let view = await this.refresh(signal, undefined, true)
             const pending = await this.cache.pending()
             if (this.connection.guest === 'view' && pending.length) throw Error('Read-only link')
             const send: Save[] = []
