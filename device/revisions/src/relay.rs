@@ -127,9 +127,8 @@ impl Connection {
         self.check_changes(reports, false).await.map(|(ids, _)| ids)
     }
 
-    /// A tablet can keep one advisory request open for the whole library.
-    /// The second result is true only when the server accepted the wait.
-    /// Older relays and multi-batch libraries keep the ordinary poll cadence.
+    /// Ask the relay to wait on one batch. The second result is true only
+    /// when it accepted the wait. Larger inputs use ordinary paged checks.
     pub async fn watch_changes(
         &self,
         reports: &[(String, Vec<String>)],
@@ -240,7 +239,8 @@ struct Feed {
     directory: Option<Box<dyn Fn() -> io::Result<String> + Send + Sync>>,
 }
 
-const CHANGE_BATCH: usize = 512;
+/// Maximum number of independent stream tags in one change request.
+pub const CHANGE_BATCH: usize = 512;
 const CHANGE_WAIT: &str = "wait=9";
 
 #[derive(Deserialize)]

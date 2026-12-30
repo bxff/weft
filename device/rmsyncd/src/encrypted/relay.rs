@@ -2,6 +2,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
+use weft_revisions::relay::CHANGE_BATCH;
 pub(super) use weft_revisions::relay::{Connection, Relay, StorageLimit};
 
 // Bound simultaneous downloads on startup without blocking local saves.
@@ -108,6 +109,18 @@ struct Report {
     // The worker already knows about this mismatch. A new receipt or
     // the next repair interval makes the book eligible for another hint.
     retry: Option<Instant>,
+    // Only wake a wait that actually omitted this writer. A quick transfer
+    // can finish before the next request has even been prepared.
+    resume: Option<Arc<Notify>>,
+}
+
+impl Report {
+    fn rearm(&mut self) {
+        self.retry = None;
+        if let Some(wait) = self.resume.take() {
+            wait.notify_waiters();
+        }
+    }
 }
 
 impl Signal {
@@ -138,6 +151,7 @@ impl Signal {
             report: Mutex::new(Report {
                 tips: log.frontier(),
                 retry: None,
+                resume: None,
             }),
         })
     }
@@ -156,8 +170,9 @@ impl Signal {
             self.wake.notify_waiters();
         } else {
             self.wake.notify_one();
-            self.recheck.notify_waiters();
         }
+        // Pausing a writer can also move another across a watch boundary.
+        self.recheck.notify_waiters();
     }
 
     // A change to Free availability must never release a private notebook.
@@ -213,8 +228,8 @@ impl Signal {
     pub(super) fn finish_transfer(&self, guard: tokio::sync::MutexGuard<'_, ()>, ok: bool) {
         let mut report = self.report.lock().unwrap();
         drop(guard);
-        if ok && report.retry.take().is_some() {
-            self.recheck.notify_waiters();
+        if ok {
+            report.rearm();
         }
     }
 
@@ -300,9 +315,7 @@ impl Signal {
             return false;
         }
         report.tips = next;
-        if report.retry.take().is_some() {
-            self.recheck.notify_waiters();
-        }
+        report.rearm();
         true
     }
 
@@ -410,73 +423,137 @@ fn retry_change_check(failures: &mut u32) -> Duration {
     delay.min(POLL_INTERVAL)
 }
 
-pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
-    let mut refresh = false;
-    let mut failures = 0;
-    loop {
-        let revised = registry.recheck.notified();
-        let now = Instant::now();
-        let mut sent = Vec::new();
-        let mut reports = Vec::new();
-        for (doc, (id, signal)) in registry.lock().unwrap().iter() {
-            if signal.paused() {
-                continue;
-            }
-            let report = signal.report.lock().unwrap();
-            if report.retry.is_some_and(|t| t > now) {
-                continue;
-            }
-            sent.push((doc.clone(), signal.registration));
-            reports.push((id.clone(), report.tips.clone()));
-        }
-        if reports.is_empty() {
-            let _ = tokio::time::timeout(POLL_INTERVAL, revised).await;
+const POLL_ONLY: usize = 2 * CHANGE_BATCH;
+
+#[derive(Default, PartialEq)]
+struct Batch {
+    sent: Vec<(String, usize)>,
+    reports: Vec<(String, Vec<String>)>,
+}
+
+// A failed exchange temporarily suppresses its own hint. Keep its place
+// until the writer pauses, so a retry cannot move unrelated subscriptions.
+fn batch(registry: &Registry, start: usize, resume: &Arc<Notify>) -> Batch {
+    let current = registry.lock().unwrap();
+    let mut batch = Batch::default();
+    if current.len() <= start {
+        return batch;
+    }
+    let now = Instant::now();
+    let limit = if start == POLL_ONLY {
+        usize::MAX
+    } else {
+        CHANGE_BATCH
+    };
+    for (doc, (id, signal)) in current
+        .iter()
+        .filter(|(_, (_, signal))| !signal.paused())
+        .skip(start)
+        .take(limit)
+    {
+        let mut report = signal.report.lock().unwrap();
+        if report.retry.is_some_and(|t| t > now) {
+            report.resume = Some(resume.clone());
             continue;
         }
-        // A new writer or the return of a temporarily excluded book can
-        // replace an advisory wait. Never cancel a transfer, or cancel two
-        // queries in succession while a large library is opening.
-        let result = if refresh {
-            connection.changed(&reports).await.map(|ids| (ids, false))
-        } else {
-            tokio::select! {
-                biased;
-                result = connection.watch_changes(&reports) => result,
-                _ = revised => {
-                    refresh = true;
-                    tokio::time::sleep(WATCH_INTERVAL.saturating_sub(now.elapsed())).await;
-                    continue;
+        report.resume = None;
+        batch.sent.push((doc.clone(), signal.registration));
+        batch.reports.push((id.clone(), report.tips.clone()));
+    }
+    batch
+}
+
+pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
+    // Each wait advances independently. Bound our share of the relay's
+    // listener budget even when a tablet has thousands of books.
+    tokio::join!(
+        poll_batch(&connection, &registry, 0),
+        poll_batch(&connection, &registry, CHANGE_BATCH),
+        poll_batch(&connection, &registry, POLL_ONLY),
+    );
+}
+
+async fn poll_batch(connection: &Connection, registry: &Registry, start: usize) {
+    let resume = Arc::new(Notify::new());
+    let mut refresh = false;
+    let mut failures = 0;
+    'poll: loop {
+        // Arm both before sampling. Transfer completion only wakes the
+        // affected batch. Additions and pauses can move a batch boundary.
+        let mut revised = registry.recheck.notified();
+        let resumed = resume.notified();
+        let now = Instant::now();
+        let active = batch(registry, start, &resume);
+        let Batch { sent, reports } = &active;
+        let changed = async {
+            tokio::pin!(resumed);
+            loop {
+                tokio::select! {
+                    _ = &mut resumed => return,
+                    _ = revised => {}
+                }
+                revised = registry.recheck.notified();
+                if reports.is_empty() || active != batch(registry, start, &resume) {
+                    return;
                 }
             }
         };
+        if reports.is_empty() {
+            refresh = false;
+            let _ = tokio::time::timeout(POLL_INTERVAL, changed).await;
+            continue;
+        }
+        tokio::pin!(changed);
         let mut delay = POLL_INTERVAL;
         let mut catch_up = false;
-        match result {
-            Ok((changed, watching)) => {
-                failures = 0;
-                let changed = changed.into_iter().collect();
-                let checked = observe(
-                    &registry,
-                    &sent,
-                    &reports,
-                    Some(&changed),
-                    watching || refresh,
-                );
-                crate::timing::book_check(|| checked);
-                if watching || refresh {
-                    delay = WATCH_INTERVAL.saturating_sub(now.elapsed());
+        // Only overflow can have multiple chunks. Dispatch each answer
+        // immediately, so a later failure cannot discard earlier hints.
+        for (sent, reports) in sent.chunks(CHANGE_BATCH).zip(reports.chunks(CHANGE_BATCH)) {
+            let result = if refresh || start == POLL_ONLY {
+                connection.changed(reports).await.map(|ids| (ids, false))
+            } else {
+                // Never cancel a transfer or two checks in succession
+                // while a large library is opening.
+                tokio::select! {
+                    biased;
+                    result = connection.watch_changes(reports) => result,
+                    _ = &mut changed => {
+                        refresh = true;
+                        tokio::time::sleep(WATCH_INTERVAL.saturating_sub(now.elapsed())).await;
+                        continue 'poll;
+                    }
+                }
+            };
+            match result {
+                Ok((ids, watching)) => {
+                    let ids = ids.into_iter().collect();
+                    let rearm = watching || refresh && start != POLL_ONLY;
+                    let checked = observe(registry, sent, reports, Some(&ids), rearm);
+                    crate::timing::book_check(|| checked);
+                    if rearm {
+                        delay = WATCH_INTERVAL.saturating_sub(now.elapsed());
+                    }
+                }
+                Err(e) => {
+                    use io::ErrorKind::{ConnectionAborted, PermissionDenied, WouldBlock};
+                    eprintln!("Encrypted change check pending: {}", e.kind());
+                    match e.kind() {
+                        ConnectionAborted => catch_up = true,
+                        PermissionDenied | WouldBlock => {
+                            catch_up = false;
+                            break;
+                        }
+                        _ => {
+                            observe(registry, sent, reports, None, false);
+                        }
+                    }
                 }
             }
-            Err(e) => {
-                use io::ErrorKind::{ConnectionAborted, PermissionDenied, WouldBlock};
-                eprintln!("Encrypted change check pending: {}", e.kind());
-                if e.kind() == ConnectionAborted {
-                    delay = retry_change_check(&mut failures);
-                    catch_up = true;
-                } else if !matches!(e.kind(), PermissionDenied | WouldBlock) {
-                    observe(&registry, &sent, &reports, None, false);
-                }
-            }
+        }
+        if catch_up {
+            delay = retry_change_check(&mut failures);
+        } else {
+            failures = 0;
         }
         refresh = catch_up;
         tokio::time::sleep(delay).await;
@@ -616,8 +693,12 @@ async fn change_hints_follow_the_submitted_writer_receipt_and_transfer() -> io::
     assert!(signal.wake.notified().now_or_never().is_none());
     assert!(signal.report.lock().unwrap().retry.is_some());
     assert!(!signal.report(&log));
+    let resume = Arc::new(Notify::new());
+    let omitted = resume.notified();
+    assert!(batch(&registry, 0, &resume).reports.is_empty());
     signal.finish_transfer(transfer, true);
-    assert!(revised.now_or_never().is_some());
+    assert!(omitted.now_or_never().is_some());
+    assert!(revised.now_or_never().is_none());
     assert!(signal.report.lock().unwrap().retry.is_none());
 
     // Without a negotiated wait there is no immediate recheck.
@@ -662,6 +743,153 @@ fn dropped_watch_recovers_fast_and_limits_offline_retries() {
     }
     failures = u32::MAX;
     assert_eq!(retry_change_check(&mut failures), POLL_INTERVAL);
+}
+
+#[tokio::test]
+async fn change_waits_cross_the_batch_boundary_independently() -> io::Result<()> {
+    use axum::{body::Bytes, http::HeaderMap, routing::post, Json, Router};
+    use futures_util::FutureExt;
+    use tokio::sync::{mpsc, oneshot};
+
+    struct Check {
+        ids: Vec<String>,
+        wait: bool,
+        reply: oneshot::Sender<(Vec<String>, bool)>,
+    }
+
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/api/encrypted/v3/changes",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let tx = tx.clone();
+            async move {
+                let rows: Vec<(String, Option<String>)> = serde_json::from_slice(&body).unwrap();
+                let (reply, rx) = oneshot::channel();
+                let wait = headers.get("prefer").is_some_and(|v| v == "wait=9");
+                let ids = rows.into_iter().map(|(id, _)| id).collect();
+                tx.send(Check { ids, wait, reply }).unwrap();
+                let (changed, accepted) = rx.await.unwrap_or_default();
+                let mut headers = HeaderMap::new();
+                if wait && accepted {
+                    headers.insert("preference-applied", "wait=9".parse().unwrap());
+                }
+                (headers, Json(changed))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let connection: Connection = serde_json::from_value(serde_json::json!({
+        "relay":format!("http://{}", listener.local_addr()?),
+        "token":format!("che_{}", "1".repeat(64)), "replica":"02".repeat(16),
+    }))?;
+    let dir = tempfile::tempdir()?;
+    let log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let registry = Registry::default();
+    let scope = |i: usize| format!("{i:032x}");
+    let signals: Vec<_> = (0..=2050)
+        .map(|i| {
+            let signal = Signal::watch(&log, registry.recheck.clone());
+            signal.pause(!(1..=512).contains(&i));
+            registry
+                .lock()
+                .unwrap()
+                .insert(scope(i), (scope(i), signal.clone()));
+            signal
+        })
+        .collect();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = tokio::spawn(poll(Arc::new(connection), registry.clone()));
+    let mut phase = "initial wait";
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        // A paused backlog must not consume any of the 512 slots.
+        let first = requests.recv().await.unwrap();
+        assert!(first.wait);
+        assert_eq!(first.ids, (1..=512).map(scope).collect::<Vec<_>>());
+        phase = "independent second wait";
+        signals[513].pause(false);
+        signals[513].wake.notified().await; // consume the local resume
+        let tail = requests.recv().await.unwrap();
+        assert_eq!(tail.ids.len(), 1);
+        assert_eq!(tail.ids, [scope(513)]);
+        assert!(tail.wait && !first.reply.is_closed());
+        phase = "second wait rearmed after transfer";
+        tail.reply.send((vec![scope(513)], true)).unwrap();
+        signals[513].wake.notified().await;
+        // The next wait must omit the busy book, then include it again
+        // without disturbing the full first batch.
+        signals[514].pause(false);
+        let waiting = requests.recv().await.unwrap();
+        assert!(waiting.wait);
+        assert_eq!(waiting.ids, [scope(514)]);
+        signals[513].finish_transfer(signals[513].mark_transfer().await, true);
+        let heads = requests.recv().await.unwrap();
+        assert!(!heads.wait);
+        assert_eq!(heads.ids, [scope(513), scope(514)]);
+        heads.reply.send((vec![], false)).unwrap();
+        let tail = requests.recv().await.unwrap();
+        assert!(tail.wait && !first.reply.is_closed());
+        assert_eq!(tail.ids, heads.ids);
+
+        // Pausing an earlier writer moves the last book back across the
+        // boundary. Refresh these heads before negotiating another wait.
+        phase = "shifted membership after pause";
+        signals[514].pause(true);
+        signals[1].pause(true);
+        let shifted = requests.recv().await.unwrap();
+        assert_eq!(shifted.ids, (2..=513).map(scope).collect::<Vec<_>>());
+        shifted.reply.send((vec![], false)).unwrap();
+        let first = requests.recv().await.unwrap();
+        assert!(first.wait);
+        assert_eq!(first.ids, shifted.ids);
+
+        // Even an unanswered overflow check cannot block either wait.
+        phase = "two waits and overflow";
+        for signal in &signals[514..] {
+            signal.pause(false);
+        }
+        signals[1026].wake.notified().await; // consume the local resume
+        signals[2050].wake.notified().await;
+        let a = requests.recv().await.unwrap();
+        let b = requests.recv().await.unwrap();
+        let (second, extra) = if a.wait { (a, b) } else { (b, a) };
+        assert!(second.wait && !extra.wait);
+        assert_eq!(second.ids, (514..=1025).map(scope).collect::<Vec<_>>());
+        assert_eq!(extra.ids, (1026..=1537).map(scope).collect::<Vec<_>>());
+
+        // A legacy reply must queue a wake even during a transfer, but
+        // never for a replacement writer that did not submit these tips.
+        phase = "legacy response";
+        let replacement = Signal::watch(&log, registry.recheck.clone());
+        registry
+            .lock()
+            .unwrap()
+            .insert(scope(2), (scope(2), replacement.clone()));
+        let _transfer = signals[3].mark_transfer().await;
+        first.reply.send((vec![scope(2), scope(3)], false)).unwrap();
+        signals[3].wake.notified().await;
+        assert!(replacement.wake.notified().now_or_never().is_none());
+        assert!(signals[3].report.lock().unwrap().retry.is_none());
+        phase = "overflow response";
+        extra.reply.send((vec![scope(1026)], false)).unwrap();
+        signals[1026].wake.notified().await;
+        // A response naming an unrequested scope is invalid. It must not
+        // suppress the preceding hint or block the next ordinary chunk.
+        let bad = requests.recv().await.unwrap();
+        assert!(!bad.wait);
+        assert_eq!(bad.ids, (1538..=2049).map(scope).collect::<Vec<_>>());
+        bad.reply.send((vec![scope(2)], false)).unwrap();
+        let last = requests.recv().await.unwrap();
+        assert!(!last.wait);
+        assert_eq!(last.ids, [scope(2050)]);
+        last.reply.send((vec![scope(2050)], false)).unwrap();
+        signals[2050].wake.notified().await;
+        assert!(!second.reply.is_closed());
+    })
+    .await;
+    client.abort();
+    server.abort();
+    outcome.unwrap_or_else(|_| panic!("timed out during {phase}"));
+    Ok(())
 }
 
 #[tokio::test]

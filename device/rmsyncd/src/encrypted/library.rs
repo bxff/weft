@@ -1184,6 +1184,7 @@ impl Directory {
                     let _ = task.await;
                 }
                 registry.lock().unwrap().remove(doc);
+                registry.recheck.notify_waiters();
                 self.reopening.insert(doc.clone(), book.clone());
             } else if let Some(pin) = self.reopening.get_mut(doc) {
                 if pin.key != book.key {
