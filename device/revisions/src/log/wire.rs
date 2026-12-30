@@ -1,5 +1,7 @@
 //! Only routing, signed commitments and ciphertext are exposed. A save's
 //! commitment stays fixed when an unlocked client replaces its packaging.
+#[cfg(any(test, target_arch = "wasm32", all(unix, feature = "relay")))]
+mod append;
 mod motion;
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};

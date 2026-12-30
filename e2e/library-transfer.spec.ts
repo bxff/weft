@@ -1,14 +1,71 @@
-import { expect } from '@playwright/test'
-import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
-import { directoryId, notebookAppend } from './v3'
+import { expect, type Request } from '@playwright/test'
+import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
+import { APPEND_TYPE } from '../apps/cloud/src/pack-codec'
+import { appendedSaves, directoryId, notebookAppend } from './v3'
 
 test.use({ trace: 'off', video: 'off', screenshot: 'off', serviceWorkers: 'block' })
 
+test('a relay rollback retries the same signed stroke using the advertised format', async ({ page, browser }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Mixed versions')
+    await openNotebook(page, 'Mixed versions')
+    const directory = directoryId(page)
+    const attempts: { type: string; id: string; size: number }[] = []
+    let legacy = false
+    await page.route('**/inventory', async route => {
+        if (!legacy) return route.continue()
+        const response = await route.fetch()
+        const headers = response.headers()
+        delete headers['x-weft-append']
+        await route.fulfill({ response, headers })
+    })
+    await page.route('**/append', async route => {
+        const r = route.request()
+        if (!notebookAppend(r, directory)) return route.continue()
+        const type = r.headers()['content-type']!
+        const rows = appendedSaves(r)
+        expect(rows).toHaveLength(1)
+        attempts.push({ type, id: rows[0]!.commitment, size: r.postDataBuffer()!.length })
+        if (legacy) return route.continue()
+        legacy = true
+        // An old relay knows only the JSON parser, even though this tab
+        // successfully negotiated binary just before the rollback.
+        const response = await route.fetch({ headers: { ...r.headers(), 'content-type': 'application/json' } })
+        expect(response.status()).toBe(400)
+        await route.fulfill({ response })
+    })
+    const box = (await canvas(page).boundingBox())!
+    const x = box.x + box.width / 2
+    await page.keyboard.press('d')
+    await page.mouse.move(x, box.y + 200)
+    await page.mouse.down()
+    await page.mouse.move(x + 80, box.y + 230, { steps: 5 })
+    await page.mouse.up()
+    await expect.poll(() => attempts.length, { timeout: 12_000 }).toBe(2)
+    await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    expect(attempts.map(a => a.type)).toEqual([APPEND_TYPE, 'application/json'])
+    expect(attempts[0]!.id).toEqual(attempts[1]!.id)
+    expect(attempts[0]!.size).toBeLessThan(attempts[1]!.size)
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Mixed versions')
+        await expect(peer.locator('.tl-shape[data-shape-type=draw]')).toHaveCount(1)
+    } finally { await peer.close() }
+})
+
 test('a returning browser sends its offline edit after another browser changes the library key',
     async ({ page, browser }) => {
+        let replacements = 0
+        const count = (r: Request) => {
+            if (r.url().endsWith('/replace')) replacements++
+        }
+        page.on('request', count)
         const initial = await createLibrary(page)
         await createItem(page, 'Field notes')
         const away = await browser.newPage()
+        away.on('request', count)
         try {
             await login(away)
             await unlock(away, initial)
@@ -34,7 +91,7 @@ test('a returning browser sends its offline edit after another browser changes t
             const generations = new Set<number>()
             away.on('request', request => {
                 if (notebookAppend(request, directory))
-                    for (const save of request.postDataJSON().saves) generations.add(save.generation)
+                    for (const save of appendedSaves(request)) generations.add(save.generation)
             })
             await away.goto('/library')
             await unlock(away, replacement)
@@ -50,6 +107,7 @@ test('a returning browser sends its offline edit after another browser changes t
                 await unlock(fresh, replacement)
                 await openNotebook(fresh, 'Field notes')
                 await expect(fresh.locator(text)).toHaveText('Recorded before the change')
+                expect(replacements).toBe(0)
             } finally { await fresh.close() }
         } finally { await away.close() }
     })

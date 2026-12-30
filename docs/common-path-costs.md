@@ -18,6 +18,10 @@ This distinction matters in three places.
 - **On disk** the relay groups saves by writer. Its packed metadata still starts each entry with the 32-byte key of the device that signed the encrypted copy. That is a separate storage cost. Changing HTTP alone cannot remove it. Neither figure measures the size of a PostgreSQL row on disk.
 - **During verification** the same key checks two different statements. One binds a writer and number to an edit. The other binds that edit to particular encrypted bytes and file references. Removing a repeated key must leave both checks intact. Old replacements can still have different keys.
 
+The [binary append](../apps/web/src/lib/docs/content/relay.md#binary-append) now sends that key once per sequence of consecutive saves from one writer. The relay advertises support in the inventory it already returns. This avoids a permanent table of writer numbers or a request to agree on its contents. Old relays still get JSON. The change applies to ordinary appends. It leaves the database, reads and directory commits alone.
+
+To reproduce the comparison, build the bindings with `sh device/revisions/build.sh` and run `bun test device/revisions/append.test.ts`. The test compares a real v3 fixture, 30 consecutive saves and 500 mixed entries through both encodings. It counts each writer and checks every stored entry. The [tablet test](../device/revisions/companion.test.ts) loses an upload response, restarts with a relay that no longer advertises the binary format and checks that only the new edit is sent in JSON. The test removes the capability header on the current server to exercise this transition. The [browser test](../e2e/library-transfer.spec.ts) rolls back between negotiation and the first write.
+
 This accounts for a small, repeated cost. It cannot explain a minute of waiting. Diagnose the wait by timing the whole action through delivery.
 
 ## Decide what a check proves

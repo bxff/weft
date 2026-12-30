@@ -2,9 +2,15 @@ import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
 import { promisify } from 'node:util'
 import type { Page, Request } from '@playwright/test'
+import { APPEND_TYPE, unpackAppend } from '../apps/cloud/src/pack-codec'
 import { button } from './notebook'
 
 export const commit = '**/api/encrypted/v3/commit'
+
+export function appendedSaves(request: Request): { writer: string; seq: number; generation: number; commitment: string }[] {
+    return request.headers()['content-type'] === APPEND_TYPE
+        ? unpackAppend(request.postDataBuffer()!) : request.postDataJSON().saves
+}
 
 export function directoryId(page: Page) {
     const id = new URL(page.url()).hash.slice(1).split('/')[0]

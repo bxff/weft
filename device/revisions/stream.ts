@@ -1,7 +1,7 @@
 // One encrypted stream. Only writer coverage and the locations of sealed
 // bytes are public. Wall time, file names and branch links stay inside saves.
 import {
-    Vault, Blobs, ClientLog, EditSet, compiled_module, missing_ranges,
+    Vault, Blobs, ClientLog, EditSet, compiled_module, encode_append, missing_ranges,
     type ObsoleteCheckpoint, type Outgoing,
 } from '../target/revisions/weft_revisions.js'
 import { origin } from './relay-access'
@@ -273,6 +273,7 @@ export class Stream {
     private state: ClientLog
     private last?: Inventory
     private inlineReads = false
+    private binaryAppend = false
     private readLimit: number | undefined
     private epoch: Uint8Array | null | undefined
     // A failed IDB transaction leaves the verified save in memory. Remember
@@ -424,6 +425,7 @@ export class Stream {
         // A relay rollback can reject this header at CORS preflight.
         // Re-negotiate on the next plain request if no response arrives.
         if (prefix) this.inlineReads = false
+        this.binaryAppend = false
         const response = await this.request(this.path + 'inventory', {
             signal: signal ?? null, ...(prefix && { headers: { 'x-weft-have': prefix } }),
         })
@@ -435,6 +437,7 @@ export class Stream {
             ? await pass.read(progress => json<Reply>(download(response, progress, 16 << 10)))
             : await json<Reply>(response, prefix ? this.connection.replayProgress?.transferred : undefined)
         this.inlineReads = response.headers.get('x-weft-inline') === '1'
+        this.binaryAppend = response.headers.get('x-weft-append') === '1'
         if (!prefix) delete view.page
         if (Number.isSafeInteger(view.version) && view.version > 3) throw new UpdateRequired()
         if (view.version !== 3 || !Number.isSafeInteger(view.generation) || view.generation < 0 ||
@@ -1012,6 +1015,18 @@ export class Stream {
         })
     }
 
+    // Reuse the exact JSON already checked against the outbox or counted for
+    // batching. Only a legacy relay needs to receive that representation.
+    private appendRequest(rows: string[], signal?: AbortSignal): RequestInit {
+        const saves = '[' + rows.join(',') + ']'
+        return {
+            method: 'POST', signal: signal ?? null,
+            headers: { 'content-type': this.binaryAppend ? 'application/vnd.weft.append.v1' : 'application/json' },
+            // wasm-bindgen returns an owned slice outside WebAssembly memory.
+            body: this.binaryAppend ? encode_append(saves) as Uint8Array<ArrayBuffer> : '{"saves":' + saves + '}',
+        }
+    }
+
     private uploaded(save: Save) {
         const pinned = this.uploadedObject
         return !!pinned && save.generation === pinned.generation &&
@@ -1040,7 +1055,7 @@ export class Stream {
                     string(save) !== candidate.encoded || save.generation !== candidate.parent.generation || this.mismatch ||
                     this.needsRefill || this.unsaved.size || this.log.held() || this.log.needs_originals() ||
                     !this.log.receipt(save.writer, BigInt(save.seq), save.commitment, save.signature)) return
-                const request = post({ saves: [save] }, signal)
+                const request = this.appendRequest([candidate.encoded], signal)
                 const headers = new Headers(request.headers)
                 headers.set('if-match', candidate.parent.tag)
                 headers.set('x-weft-directory', selection)
@@ -1062,16 +1077,16 @@ export class Stream {
     async send(rows: Save[], signal?: AbortSignal) {
         for (let at = 0; at < rows.length;) {
             let size = 0
-            const saves: Save[] = []
+            const saves: string[] = []
             do {
-                const next = rows[at++]!
-                size += string(next).length + 1
+                const next = string(rows[at++]!)
+                size += next.length + 1
                 // Each receipt advances a resumable prefix. Leave a single
                 // large signed save intact up to the relay's 8 MiB limit.
                 if (size > (1 << 20) - 128 && saves.length) { at--; break }
                 saves.push(next)
             } while (at < rows.length && saves.length < 500)
-            const request = await json<{ ok: true }>(await this.request(this.path + 'append', post({ saves }, signal)))
+            const request = await json<{ ok: true }>(await this.request(this.path + 'append', this.appendRequest(saves, signal)))
             if (request.ok !== true) throw Error('Missing upload receipt')
             this.connection.replayProgress?.transferred?.()
             syncPass(signal)?.progress()

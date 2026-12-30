@@ -1,6 +1,6 @@
 import type { SQL } from "bun";
 import {
-  check, checkpoint, CHUNK, fail, fields, isId, isStream, prepare, privateHeaders, requested, sha,
+  APPEND_TYPE, check, checkpoint, CHUNK, fail, fields, isId, isStream, prepare, prepareAppend, privateHeaders, requested, sha,
 } from "./pack-codec";
 import {
   authority, type Charge, commit, commitStreams, getObject, inventory, inventoryTag, type PackContext, publishCheckpoint, read, stage,
@@ -86,6 +86,7 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
       const page = want && await read(tx, ctx.user, stream, want, false);
       const reply = json({ generation, ...state, ...(page && { page }) });
       reply.headers.set("x-weft-inline", "1");
+      reply.headers.set("x-weft-append", "1");
       reply.headers.set("x-weft-revision", String(revision));
       return reply;
     });
@@ -154,8 +155,10 @@ export async function handlePacks(req: Request, ctx: PackContext): Promise<Respo
   if ((op === "append" || op === "replace") && post) {
     const replace = op === "replace";
     if (replace && !owner(ctx)) denied();
-    const { saves } = fields(await readJson(req, 8 << 20), "saves");
-    const batch = prepare(stream, saves, replace);
+    const binary = req.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === APPEND_TYPE;
+    check(!binary || !replace);
+    const batch = binary ? prepareAppend(stream, await readBytes(req, 8 << 20))
+      : prepare(stream, fields(await readJson(req, 8 << 20), "saves").saves, replace);
     const guard = req.headers.get("if-match");
     await ctx.transaction(true, async (tx, admit, generation) => {
       const state = await authority(tx, ctx, stream, generation, true);

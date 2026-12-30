@@ -12,6 +12,11 @@ fn parse<'a, T: Deserialize<'a>>(s: &'a str) -> R<T> {
 }
 
 #[wasm_bindgen]
+pub fn encode_append(saves: &str) -> R<Vec<u8>> {
+    Save::append_bytes(&parse::<Vec<Save>>(saves)?)
+}
+
+#[wasm_bindgen]
 #[derive(Default)]
 pub struct Blobs(Objects);
 #[wasm_bindgen]

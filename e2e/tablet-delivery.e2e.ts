@@ -8,13 +8,14 @@ import { once } from 'node:events'
 import { zip } from '../fixtures/archive'
 import { ebook } from '../fixtures/epub'
 import { applyOps } from '../packages/sync-engine/src/apply-ops'
+import { APPEND_TYPE } from '../apps/cloud/src/pack-codec'
 import { place } from '../apps/web/src/lib/library-link'
 import { flowSeeds } from '../scripts/flow-seeds'
 import { type CrdtId, crdtId, Pen, PenColor, RmDocument, uuidToBytesLE, writeBlocks } from '../packages/rm-format/src/index'
 import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { RefResolver } from '../packages/sync-engine/src/refs'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
-import { directoryId, notebookAppend } from './v3'
+import { appendedSaves, directoryId, notebookAppend } from './v3'
 import { relayLink } from './relay-link'
 import { coldReceiver } from './cold-receiver'
 import { saveThroughReader } from './page-resave'
@@ -906,7 +907,7 @@ timed('a directory race and offline moves reuse the confirmed drawing', async ({
         page.on('response', r => {
             if (!notebookAppend(r.request(), directory)) return
             statuses.push(r.status())
-            if (r.ok()) sizes.push(r.request().postDataJSON().saves.length)
+            if (r.ok()) sizes.push(appendedSaves(r.request()).length)
         })
         await preparePaste(page)
         await page.mouse.move(canvas.x + canvas.width / 2, canvas.y + canvas.height / 2)
@@ -965,7 +966,7 @@ timed('a directory race and offline moves reuse the confirmed drawing', async ({
         await page.route('**/append', route => {
             const request = route.request()
             if (!notebookAppend(request, directory)) return route.continue()
-            const [save] = request.postDataJSON().saves
+            const save = appendedSaves(request)[0]!
             if (uploads.length === 1) {
                 if (!request.headers()['if-match']) refused = save.commitment
                 return route.fulfill({ status: 409, json: { error: 'Unavailable encrypted object' } })
@@ -1001,7 +1002,10 @@ timed('irregular mouse paths survive two resizes and two translations on the nat
         const saves: number[] = []
         const directory = directoryId(page)
         page.on('request', r => {
-            if (notebookAppend(r, directory)) saves.push(r.postDataBuffer()!.length)
+            if (notebookAppend(r, directory)) {
+                expect(r.headers()['content-type']).toBe(APPEND_TYPE)
+                saves.push(r.postDataBuffer()!.length)
+            }
             if (r.method() === 'PUT' && new URL(r.url()).pathname.includes('/objects/'))
                 uploads.push(r.postDataBuffer()!.length)
         })
@@ -1186,7 +1190,8 @@ timed('an offline edit reaches a second browser after a slow 748-shape download'
         } finally { await peer.close() }
     })
 
-test('a new notebook survives unrelated cold reads, a missing native photo and restart', async ({ page, browser, baseURL }) => {
+for (const lost of [false, true]) test('a new notebook survives unrelated cold reads, a missing native photo and restart' +
+    (lost ? ' before the pen acknowledgement' : ' after the pen acknowledgement'), async ({ page, browser, baseURL }) => {
     test.setTimeout(100_000)
     const code = await createLibrary(page)
     async function create(name: string) {
@@ -1288,12 +1293,22 @@ test('a new notebook survives unrelated cold reads, a missing native photo and r
             const browserInk = pens(await exported(page))
             expect(browserInk).toHaveLength(1)
             expect(pens(readFileSync(file))).toEqual(browserInk)
-            const edited = penDocument(RmDocument.parse(readFileSync(file)))
+            // A lower author ID forces the verified pen into a different
+            // native slot. If the reply is lost that one install is still
+            // due on restart. A higher ID needs no rewrite at all.
+            const edited = penDocument(RmDocument.parse(readFileSync(file)), fixture(lost ? 0 : 1).authorUuid)
+            const target = expectedInstall(edited, edited, false)
+            expect(!target.equals(edited)).toBe(lost)
+            const index = (bytes: Buffer) => Buffer.concat([Buffer.from(path + '\0\0 '), digest(bytes)])
+            const checkPen = () => expect(link.appends.filter(a => a.scope === stream))
+                .toEqual([{ scope: stream, status: 200, held: lost }])
+            const initial = refreshes(spot.id).length
+            if (lost) link.holdReply(stream)
             const all = pens(edited)
             expect(all).toHaveLength(2)
             writeFileSync(join(root, 'pen'), edited)
             renameSync(join(root, 'pen'), file)
-            writeFileSync(tree, Buffer.concat([Buffer.from(path + '\0\0 '), digest(edited)]))
+            writeFileSync(tree, index(edited))
             await expect(page.locator('.tl-shape[data-shape-type=draw]')).toHaveCount(2, { timeout })
             expect(pens(await exported(page))).toEqual(all)
             expect(await pending()).toBe(1)
@@ -1303,11 +1318,17 @@ test('a new notebook survives unrelated cold reads, a missing native photo and r
             writeFileSync(missing, png)
             await expect.poll(pending, { timeout }).toBeUndefined()
             await expect.poll(() => documents.every(doc => existsSync(join(native, doc + '.content'))), { timeout }).toBe(true)
+            checkPen()
+            if (!lost) await cleanRestart(health)
             await drain(1)
-            const firstBoot = refreshes(spot.id).length
+            expect(readFileSync(file)).toEqual(edited)
+            expect(refreshes(spot.id)).toHaveLength(initial)
             await cleanRestart(await start())
             await drain(2)
-            expect(refreshes(spot.id)).toHaveLength(firstBoot)
+            checkPen()
+            expect(refreshes(spot.id)).toHaveLength(initial + Number(lost))
+            expect(readFileSync(file)).toEqual(target)
+            expect(readFileSync(tree).includes(index(target))).toBe(true)
             expect(documents.every(doc => existsSync(join(native, doc + '.content')))).toBe(true)
             intact()
             expect(readFileSync(missing)).toEqual(png)
