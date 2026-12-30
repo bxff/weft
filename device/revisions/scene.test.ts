@@ -538,11 +538,44 @@ function columnRows(doc: RmDocument) {
     ])).sort()
 }
 
+// Keep compare-format-exports strict. Here we also need to detect a reader
+// that loses the same letter on every peer, even before the first pen edit.
+function neighbouringDisplays(name: string, doc: RmDocument, exported: [string, number][]) {
+    const displays: ReturnType<typeof letters>[] = [exported]
+    // On fourteen synthetic pages the Paper Pro omitted literals with a
+    // later right neighbour. The only other reading we allow keeps every
+    // live literal, in source order. The fixtures erase A, B or C from ABC.
+    // Check the parser too. The joined cases store BC as a single row.
+    const cut = /^separate-[13]-(?:true|false)-(start|mid|tail)-true$/.exec(name)?.[1]
+    if (cut || /^save-[13]-join$/.test(name)) {
+        const required = !cut ? ['BC'] : cut === 'start' ? ['B', 'C'] : cut === 'mid' ? ['A', 'C'] : ['A', 'B']
+        const live = doc.rootTextBlock!.textItems.flatMap(row =>
+            !row.deletedLength && typeof row.value === 'string' ? [row.value] : [])
+        expect(live, name).toEqual(required)
+        displays.push(Array.from(required.join(''), letter => [letter, 0]))
+    }
+    // In four more exports one style boundary falls inside a pair. Only
+    // that letter and bit can differ. No missing or extra glyphs here.
+    const pair = /^separate-([13])-true-(start|tail)-false$/.exec(name)
+    if (pair) {
+        const boundary = pair[2] === 'start' ? 'C' : 'B'
+        const bit = pair[1] === '1' ? 1 : 2
+        displays.push(exported.map(([letter, style]) => [letter, letter === boundary ? style ^ bit : style]))
+    }
+    return displays
+}
+
 test('neighbouring text runs retain every reference and both pen edits across each handoff', () => {
-    for (const [name, encoded] of exportedColumns('format-neighbours', 40)) {
+    const cases = exportedColumns('format-neighbours', 40)
+    // 5d552473 mergeRootTextInto(A, ABC), both runs at (1,100). The writer
+    // produced B.right=C and C.left=B. Hiding forward references loses B.
+    const merged = readFileSync(new URL('../../fixtures/format-weft-v1-merge.rm', import.meta.url))
+    cases.push(['Weft v1 merge', merged.toString('base64'), [['A', 0], ['B', 0], ['C', 0]]])
+    for (const [name, encoded, expected] of cases) {
         const base = Buffer.from(encoded, 'base64')
         const original = RmDocument.parse(base)
         const text = letters(original), rows = columnRows(original)
+        expect(neighbouringDisplays(name, original, expected), name).toContainEqual(text)
         const local = RmDocument.parse(base), head = RmDocument.parse(base)
         local.appendLine(line(20), { authorUuid: tablet })
         head.appendLine(line(40), { authorUuid: relay })
