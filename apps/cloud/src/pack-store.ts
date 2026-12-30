@@ -390,30 +390,58 @@ async function unpackNeighbors(tx: SQL, user: string, stream: string, updates: E
     FROM jsonb_to_recordset(${windows(updates)}::jsonb) AS t(writer text,base bigint,edits text,adjacent text)
     JOIN pack_writers w ON w.user_id=${user} AND w.stream=${stream} AND w.writer=t.writer
   )
-  SELECT t.writer,p.first_seq,p.bytes,t.edits && p.span AS overlap
+  SELECT t.writer,p.first_seq,p.n,p.bytes,p.first_bytes,t.edits && p.span AS overlap
     FROM targets t CROSS JOIN LATERAL (
-      SELECT first_seq,generation,int8range(first_seq,first_seq+n) AS span,
+      SELECT first_seq,n,generation,int8range(first_seq,first_seq+n) AS span,
+        head_offsets[2]+body_offsets[2]+112 AS first_bytes,
         octet_length(metadata)+octet_length(bodies)+n*112 AS bytes
       FROM pack_runs WHERE user_id=${user} AND stream=${stream} AND writer=t.writer AND prior=0
         AND first_seq BETWEEN t.base+1 AND t.base+500 ORDER BY first_seq LIMIT 500
     ) p WHERE t.edits && p.span OR p.generation=${updates[0]!.generation} AND t.neighbors @> p.span
     ORDER BY overlap DESC,t.writer,p.first_seq LIMIT 2048`;
+  if (!rows.length) return [];
+  // runs() packs greedily. A run that starts on a fresh boundary and
+  // cannot fit the next record will be reinserted byte for byte. Leave
+  // it in place, but count it against the same compaction budget.
+  const slot = (writer: string, seq: number) => writer + ":" + seq;
+  const starts = new Map<string, number>(), follows = new Set<string>();
+  for (const e of updates) {
+    starts.set(slot(e.writer, e.seq), length(e));
+    follows.add(slot(e.writer, e.seq + 1));
+  }
+  for (const row of rows) starts.set(slot(row.writer, Number(row.first_seq)), row.first_bytes);
   const chosen = [];
-  let budget = 16 << 20;
+  let budget = 16 << 20, kept = 0;
   for (const row of rows) {
     if (row.overlap) {
       intact(replace);
       if (row.bytes > budget) fail(413, "Replace fewer saves at once");
     } else if (row.bytes >= PACK || row.bytes > budget) continue;
     budget -= row.bytes;
-    chosen.push({ writer: row.writer, first_seq: row.first_seq });
+    const first = Number(row.first_seq), end = slot(row.writer, first + row.n);
+    const keep = !row.overlap && !follows.has(slot(row.writer, first)) && row.bytes + (starts.get(end) ?? PACK) > PACK;
+    if (keep) kept++;
+    else follows.add(end);
+    chosen.push({ writer: row.writer, first_seq: row.first_seq, keep });
   }
   if (!chosen.length) return [];
+  // For retained rows, check the same sequence and offsets as entries().
+  // Materialize exactly slots 1..n+1 once. Slicing the entire array would
+  // silently rebase a malformed index, and per-slot TOAST reads are costly.
+  // Returning any malformed row fails the count and rolls back the append.
   const old = await tx`DELETE FROM pack_runs p
-    USING jsonb_to_recordset(${chosen}::jsonb) AS t(writer text,first_seq bigint)
+    USING jsonb_to_recordset(${chosen}::jsonb) AS t(writer text,first_seq bigint,keep boolean)
     WHERE p.user_id=${user} AND p.stream=${stream} AND p.writer=t.writer AND p.prior=0 AND p.first_seq=t.first_seq
+      AND (NOT t.keep OR EXISTS (
+        WITH checked AS MATERIALIZED (
+          SELECT substring(p.evidence FROM 1) AS e,p.head_offsets[1:p.n+1] AS h,p.body_offsets[1:p.n+1] AS b
+        )
+        SELECT 1 FROM checked,generate_series(1,p.n) i
+        WHERE substring(e FROM 104*(i-1)+1 FOR 8) <> int8send(p.first_seq+i-1)
+          OR (h[i]<h[i+1] AND b[i]<b[i+1]) IS NOT TRUE
+      ))
     RETURNING p.*`;
-  intact(old.length === chosen.length);
+  intact(old.length === chosen.length - kept);
   const result: Entry[] = [];
   for (const row of old) result.push(...entries(row));
   return result;
