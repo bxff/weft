@@ -810,7 +810,6 @@ export class Library {
             try {
                 await this.#save(tip, entries.map(entry => changes.has(entry)
                     ? { ...entry, metadata: changes.get(entry)! } : entry), undefined, signal)
-                this.#directoryChanged = true
             } catch (error) {
                 signal.throwIfAborted()
                 if ((error as { status?: number })?.status !== 412) throw error
@@ -823,6 +822,10 @@ export class Library {
                 if (this.#current.tip === tip) throw error
                 await this.#checkWindow(undefined, signal)
                 return this.#flushActivity(signal, new Map(selected.map(entry => [entry.document, entry])))
+            } finally {
+                // The relay may have accepted this visit before a foreground
+                // action interrupted its response or the new local listing.
+                this.#directoryChanged = true
             }
         }
         // A second tab can finish the upload or open the same item again
@@ -1077,6 +1080,11 @@ export class Library {
         }
         if (proof && pin === proof.key.revision && tip !== pin) await read(pin)
         return read(tip)
+    }
+
+    refreshPendingDirectory(signal: AbortSignal) {
+        const { root, tip } = this.#current
+        return this.#directoryChanged || root.directoryHead(tip) !== tip ? this.refresh(signal) : false
     }
 
     async refresh(signal?: AbortSignal, editor?: ActiveEditor & { hinted?: boolean; onRead(changed: boolean): Promise<void> }) {
