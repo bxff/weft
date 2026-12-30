@@ -499,3 +499,116 @@ fn old_inventory_registration_recovers_only_its_verified_append_prefix() -> io::
     assert_eq!(j.read(&tag, "api/file")?, Some(vec![1]));
     Ok(())
 }
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn a_named_draft_is_a_selection_but_not_an_inventory_receipt() -> io::Result<()> {
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let source = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let open = || Journal::open(home.path(), vault.clone());
+    let mut sender = Journal::open(source.path(), vault.clone())?;
+    let mut first = Batch::default();
+    first.put("api/file".into(), None, Some(vec![1])).unwrap();
+    let base = sender.publish("edit", first)?;
+    let prior = sender.inventory();
+    let mut local = open()?;
+    local.receive(&sender.save(&base)?, &Objects::new())?;
+    local.confirm(&prior)?;
+    let before = local.progress();
+
+    let mut draft = Batch::default();
+    let alias = "1".repeat(64);
+    draft.import(&alias, [7; 32], [3; 32]).unwrap();
+    draft.named_draft = Some("legacy".into());
+    draft
+        .put("api/file".into(), Some(vec![1]), Some(vec![2]))
+        .unwrap();
+    let id = sender.publish("import", draft)?;
+    let head = sender.inventory();
+    let mut bad = head.clone();
+    bad.tag = id.clone();
+    assert_ne!(head.tag, id);
+    local.receive(&sender.save(&id)?, &Objects::new())?;
+    assert!(local.confirm(&bad).is_err());
+    assert_eq!(local.progress(), before + 1);
+    drop(local);
+
+    let mut local = open()?;
+    assert!(local.ids().eq([&base, &id]));
+    assert_eq!(local.frontier(), [prior.tag]);
+    assert!(!local.is_confirmed(&id));
+    for pin in [&id, &alias] {
+        local
+            .log
+            .remember(pin, &head.have)
+            .map_err(io::Error::other)?;
+        assert_eq!(local.read(pin, "api/file")?, Some(vec![2]));
+        bad.tag.clone_from(pin);
+        assert!(local.confirm(&bad).is_err());
+    }
+    // An ordinary signed row and an unrelated 64-hex tag are also not receipts.
+    for tag in [base, "0".repeat(64)] {
+        bad.tag = tag;
+        assert!(local.confirm(&bad).is_err());
+    }
+    assert_eq!(local.progress(), before + 1);
+    assert_eq!(local.read("", "api/file")?, Some(vec![1]));
+    local.confirm(&head)?;
+    drop(local);
+    let local = open()?;
+    assert!(local.fully_confirmed());
+    assert_eq!(local.read(&head.tag, "api/file")?, Some(vec![1]));
+    assert_eq!(local.read(&id, "api/file")?, Some(vec![2]));
+    Ok(())
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn an_old_draft_receipt_preserves_coverage_until_the_relay_reconfirms() -> io::Result<()> {
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let home = tempfile::tempdir()?;
+    let open = || Journal::open(home.path(), vault.clone());
+    let mut local = open()?;
+    let empty = local.inventory();
+    let mut draft = Batch::default();
+    draft.named_draft = Some("legacy".into());
+    draft.put("api/draft".into(), None, Some(vec![2])).unwrap();
+    let id = local.publish("edit", draft)?;
+    let head = local.inventory();
+    // Recreate an older, properly sealed journal with the exact draft selection.
+    local.state.receipt = Some(Selection {
+        tag: id.clone(),
+        have: head.have.clone(),
+    });
+    local.commit()?;
+    let before = local.progress();
+    drop(local);
+
+    let mut local = open()?;
+    assert_eq!(local.progress(), before);
+    assert_eq!(local.read(&id, "api/draft")?, Some(vec![2]));
+    assert!(local.frontier().is_empty());
+    assert!(local.confirmed_head().is_none());
+    assert!(!local.is_confirmed(&id));
+    assert_eq!(local.receipt(), head.have);
+    assert!(local.confirm(&empty).is_err());
+    let mut bad = head.clone();
+    bad.tag = id.clone();
+    assert!(local.confirm(&bad).is_err());
+    local.confirm(&head)?;
+    drop(local);
+
+    let mut local = open()?;
+    assert_eq!(local.frontier(), [head.tag]);
+    assert!(local.fully_confirmed() && local.is_confirmed(&id));
+    // A draft without its exact authenticated coverage remains a hard error.
+    local.state.receipt = Some(Selection {
+        tag: id,
+        have: vec![],
+    });
+    local.commit()?;
+    drop(local);
+    assert!(open().is_err());
+    Ok(())
+}
