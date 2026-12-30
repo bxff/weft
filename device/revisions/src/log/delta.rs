@@ -502,11 +502,24 @@ fn fold_selected(
                             // semantics without parsing identical ink twice.
                             #[cfg(unix)]
                             if source.is_none() && matches!(view, Cached::Page(_)) {
-                                proof.0 = projection.checked_simple_sheet()
-                                    || crate::overlay::checked_bound_overlay(
+                                proof.0 = projection.checked_simple_sheet();
+                                if !proof.0 {
+                                    let mut checked = 0;
+                                    proof.0 = crate::overlay::checked_bound_overlay(
                                         &projection.bytes,
-                                        |id| projection.claims.contains_key(&id),
+                                        |id| {
+                                            checked += 1;
+                                            projection.claims.contains_key(&id)
+                                        },
                                     );
+                                    if proof.0 {
+                                        // The exact canonical sheet was already
+                                        // decoded for this current native page.
+                                        // Do not make the next append decode it
+                                        // again solely to certify the old rows.
+                                        log.drawing.certify_current(name, &projection, checked);
+                                    }
+                                }
                             }
                             Ok(None)
                         }

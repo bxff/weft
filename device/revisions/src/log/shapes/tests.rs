@@ -1759,6 +1759,85 @@ fn suffix_reuse_does_not_reserve_padded_wire_bytes_or_retain_oversized_sheets() 
 
 #[cfg(unix)]
 #[test]
+fn current_whole_sheet_check_certifies_first_append_without_reparse() {
+    let (mut book, seed, ink, initial) = setup("a");
+    // Move from original retention to a materialized native checkpoint, as
+    // the receiver does before its first browser append.
+    let current = page(&ink, &[], &[(17, None)]);
+    let advance = concurrent(&book, 2, 15, &ink, Some(&current), &initial, None);
+    accept(&mut book, &advance);
+    assert!(book.pending().is_empty());
+    assert!(book.checked_current_overlay(OVERLAY));
+    assert!(book.drawing.0.lock().unwrap().as_ref().unwrap()
+        .flat.as_ref().unwrap().checked_simple_sheet());
+    let prior = book.pin();
+    let prior_overlay = read(&book, OVERLAY);
+
+    let after = page(&current, &[], &[(18, None), (19, None)]);
+    let next = suffix_claim(&suffix_claim(&initial, "shape:z", 18), "shape:a", 19);
+    let edit = concurrent(&book, 3, 20, &current, Some(&after), &initial, Some(&next));
+    SHEET_CHECKS.set(0);
+    ROW_WRITES.set(0);
+    accept(&mut book, &edit);
+    assert!(book.pending().is_empty());
+    assert_eq!(SHEET_CHECKS.get(), 0, "reparsed already checked seed sheet");
+    assert_eq!(ROW_WRITES.get(), 2);
+    let mut cold = log();
+    for packet in [&seed, &advance, &edit] {
+        accept(&mut cold, packet);
+    }
+    assert_eq!(read(&book, OVERLAY), read(&cold, OVERLAY));
+    assert_eq!(read(&book, INK), read(&cold, INK));
+    assert_eq!(book.state_hash().unwrap(), cold.state_hash().unwrap());
+
+    // An exact old page remains readable, but a historical projection may
+    // not gain the current-sheet certificate just by being read.
+    assert_eq!(book.read(&prior, OVERLAY, |_| Err(MISSING)).unwrap().unwrap(), prior_overlay);
+    assert!(!book.drawing.0.lock().unwrap().as_ref().unwrap()
+        .flat.as_ref().unwrap().checked_simple_sheet());
+}
+
+#[cfg(unix)]
+#[test]
+fn whole_sheet_certificate_refuses_inexact_cache_identity() {
+    let mut d = Drawing::default();
+    let id = "shape:old";
+    let shape = suffix_row(id, 14, "text");
+    let u = suffix_update(id, &shape);
+    suffix_add(&mut d, id, shape, &u);
+    let exact = d.finish(None).unwrap();
+    let cache = Cache::default();
+    cache.keep(Replay { key: OVERLAY.into(), drawing: d, flat: Some(exact.clone()), ..Default::default() });
+    let certified = || cache.0.lock().unwrap().as_ref().unwrap().flat.as_ref().unwrap().checked_simple_sheet();
+    cache.certify_current("wrong/overlay", &exact, exact.claims.len());
+    assert!(!certified());
+    cache.certify_current(OVERLAY, &exact, 0);
+    assert!(!certified());
+    let mut other = exact.clone();
+    other.bytes[0] = b'[';
+    cache.certify_current(OVERLAY, &other, other.claims.len());
+    assert!(!certified());
+    let mut other = exact.clone();
+    *other.claims.values_mut().next().unwrap() += 1;
+    cache.certify_current(OVERLAY, &other, other.claims.len());
+    assert!(!certified());
+    let mut other = exact.clone();
+    other.rows.as_mut().unwrap()[0].end -= 1;
+    cache.certify_current(OVERLAY, &other, other.claims.len());
+    assert!(!certified());
+    let mut other = exact.clone();
+    other.layers[0] = Some(([0;16], 77));
+    cache.certify_current(OVERLAY, &other, other.claims.len());
+    assert!(!certified());
+    cache.certify_current(OVERLAY, &exact, exact.claims.len());
+    assert!(certified());
+    cache.0.lock().unwrap().take();
+    cache.certify_current(OVERLAY, &exact, exact.claims.len());
+    assert!(cache.0.lock().unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
 fn suffix_reuse_multiple_new_labels_reuses_old_rows() {
     let (mut book, seed, ink, initial) = setup("a");
     let next = suffix_claim(&suffix_claim(&initial, "shape:z", 17), "shape:a", 18);

@@ -903,6 +903,26 @@ impl Cache {
         Ok(replay)
     }
 
+    /// Reuse only an already-completed whole-sheet structure check. Native
+    /// validity is still established afresh by the ordinary delivery path.
+    #[cfg(unix)]
+    pub(super) fn certify_current(&self, key: &str, projection: &Projection, checked: usize) {
+        let Some(rows) = projection.rows.as_ref().filter(|_| checked == projection.claims.len()) else {
+            return;
+        };
+        let mut slot = self.0.lock().unwrap();
+        let Some(flat) = slot.as_mut().filter(|r| r.key == key).and_then(|r| r.flat.as_mut()) else {
+            return; // evicted, or a different selection/page was materialized
+        };
+        if flat.rows.as_ref() == Some(rows)
+            && flat.bytes == projection.bytes
+            && flat.claims == projection.claims
+            && flat.layers == projection.layers
+        {
+            flat.checked_rows = true;
+        }
+    }
+
     fn keep(&self, replay: Replay) {
         // Do not retain every open notebook's expanded drawing. Only a Log
         // owns its data. Each worker remembers a weak eviction handle for
