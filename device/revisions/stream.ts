@@ -1018,6 +1018,11 @@ export class Stream {
             save.objects.length === 1 && save.objects[0] === pinned.id
     }
 
+    // A scheduling hint only. publishFresh must still verify the outbox and policy.
+    hasFresh(commitment: string) {
+        return this.fresh?.commitment === commitment
+    }
+
     // A single sealed local edit can be submitted against both previously
     // verified inventories. The relay checks them in the append transaction.
     // Even a successful HTTP response leaves the outbox intact for sync(),
