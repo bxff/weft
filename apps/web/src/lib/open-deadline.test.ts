@@ -55,6 +55,56 @@ test('replaying the same local prefix on fallback does not renew a stalled open'
     expect(vi.getTimerCount()).toBe(0)
 })
 
+test('one encrypted save can take longer than the idle window to arrive and verify', async () => {
+    const { stop, replay, verified, finish, open } = pending()
+    for (let i = 0; i < 3; i++) {
+        vi.advanceTimersByTime(15_000)
+        replay.transferred?.()
+    }
+    vi.advanceTimersByTime(15_000)
+    verified(1)
+    finish()
+    await open
+    expect(stop.signal.aborted).toBe(false)
+    expect(replay).toEqual({})
+    expect(vi.getTimerCount()).toBe(0)
+})
+
+test('a partial download still expires after 20 idle seconds and late bytes cannot extend a retry', async () => {
+    for (const cancel of [false, true]) {
+        const { stop, replay, open } = pending()
+        const late = replay.transferred
+        vi.advanceTimersByTime(15_000)
+        replay.transferred?.()
+        vi.advanceTimersByTime(19_999)
+        expect(stop.signal.aborted).toBe(false)
+        if (cancel) stop.abort()
+        else vi.advanceTimersByTime(1)
+        await expect(open).rejects.toMatchObject({ name: cancel ? 'AbortError' : 'TimeoutError' })
+        expect(replay).toEqual({})
+        const retry = pending()
+        vi.advanceTimersByTime(15_000)
+        late?.()
+        vi.advanceTimersByTime(5_000)
+        await expect(retry.open).rejects.toMatchObject({ name: 'TimeoutError' })
+        expect(vi.getTimerCount()).toBe(0)
+    }
+})
+
+test('a continuous download cannot postpone the absolute notebook deadline', async () => {
+    const { stop, replay, open } = pending()
+    for (let i = 0; i < 7; i++) {
+        vi.advanceTimersByTime(15_000)
+        replay.transferred?.()
+    }
+    vi.advanceTimersByTime(14_999)
+    expect(stop.signal.aborted).toBe(false)
+    vi.advanceTimersByTime(1)
+    await expect(open).rejects.toMatchObject({ name: 'TimeoutError' })
+    expect(replay).toEqual({})
+    expect(vi.getTimerCount()).toBe(0)
+})
+
 test('progress cannot extend a notebook attempt past two minutes', async () => {
     const { stop, verified, open } = pending()
     for (let n = 1; n < 12; n++) {

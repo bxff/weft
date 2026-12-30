@@ -238,16 +238,15 @@ export function post(data: unknown, signal?: AbortSignal): RequestInit {
 }
 // An import page can contain a single 32 MiB save in base64. Renew the
 // idle deadline while bytes arrive, with a bounded budget per response.
-function download(response: Response, transferred?: () => void, first = 1) {
+function download(response: Response, transferred?: () => void) {
     if (!transferred || !response.body) return response
-    let received = 0, next = first
+    let received = 0
     return new Response(response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
             received += chunk.byteLength
-            if (received >= next && received <= 64 << 20) {
-                next = received + (16 << 10)
-                transferred()
-            }
+            // A slow connection can take longer than the idle window to
+            // deliver 16 KiB. The observer updates one deadline per pass.
+            if (chunk.byteLength && received <= 64 << 20) transferred()
             controller.enqueue(chunk)
         },
     })))
@@ -427,13 +426,12 @@ export class Stream {
         const response = await this.request(this.path + 'inventory', {
             signal: signal ?? null, ...(prefix && { headers: { 'x-weft-have': prefix } }),
         })
-        // A normal inventory alone cannot renew a sync pass. Count large
-        // inline responses, which can include complete signed saves.
+        // Only a hinted inventory can carry a signed page. Observe it
+        // exactly like /read, including the first nonempty chunk.
         type Reply = Inventory & { page?: { saves: Save[] } }
-        const pass = prefix ? syncPass(signal) : undefined
-        const view = pass
-            ? await pass.read(progress => json<Reply>(download(response, progress, 16 << 10)))
-            : await json<Reply>(response, prefix ? this.connection.replayProgress?.transferred : undefined)
+        const view = prefix
+            ? await this.receive(signal, progress => json<Reply>(response, progress))
+            : await json<Reply>(response)
         this.inlineReads = response.headers.get('x-weft-inline') === '1'
         if (!prefix) delete view.page
         if (Number.isSafeInteger(view.version) && view.version > 3) throw new UpdateRequired()
