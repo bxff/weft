@@ -66,6 +66,15 @@ enum Publication {
 }
 
 impl Publication {
+    fn live_at(&self, until: Instant, now: Instant) -> bool {
+        match self {
+            Self::File(_) => now < until,
+            // The enrolling writer owns the folder witness. A large or
+            // slow restore can take longer than the native quiet period.
+            Self::Folder(folder) => folder.strong_count() != 0,
+        }
+    }
+
     // Do not follow a replaced folder to the very same ink inode.
     fn matches(&self, root: &Path, relative: &Path) -> Option<bool> {
         use crate::native_capture::{optional_directory, regular_file};
@@ -234,7 +243,9 @@ impl Store {
         let Some((stamp, until)) = published.names.get(relative) else {
             return false;
         };
-        if Instant::now() < *until && stamp.matches(&self.xochitl_dir, relative) == Some(true) {
+        if stamp.live_at(*until, Instant::now())
+            && stamp.matches(&self.xochitl_dir, relative) == Some(true)
+        {
             return true;
         }
         published.names.remove(relative);
@@ -277,7 +288,9 @@ impl Store {
             let until = now + Store::QUIET;
             // Sweep once per window, not once per page of a large restore.
             if published.sweep.is_none_or(|at| at <= now) {
-                published.names.retain(|_, (_, end)| *end > now);
+                published
+                    .names
+                    .retain(|_, (witness, end)| witness.live_at(*end, now));
                 published.sweep = Some(until);
             }
             let witness = match &folder {
@@ -1164,6 +1177,39 @@ mod tests {
         assert!(!installed("book/page.rm"));
         drop(enrollment);
         assert!(!installed("book"));
+        Ok(())
+    }
+
+    #[test]
+    fn folder_echo_lives_for_enrollment_not_the_quiet_period() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned());
+        let dir = File::open(root.path())?;
+        let stage = tempfile::tempdir_in(root.path())?;
+        let relative = Path::new("book");
+        let folder = root.path().join(relative);
+        let enrollment = store.publish_new(&dir, stage.path(), &folder, &stamp(stage.path()))?;
+        let page = Path::new("book/page.rm");
+        store.publish_file(&root.path().join(page), b"ink", true, || Ok(()))?;
+        {
+            // Expire both records deterministically, without a wall-clock sleep.
+            let mut published = store.published.lock().unwrap();
+            let expired = Instant::now() - Duration::from_secs(1);
+            published.names.get_mut(relative).unwrap().1 = expired;
+            published.names.get_mut(page).unwrap().1 = expired;
+            published.sweep = None;
+        }
+        // A later publication sweeps expired records. Keep only the live
+        // enrollment witness, never an old file echo.
+        store.publish_file(&root.path().join("other"), b"other", true, || Ok(()))?;
+        assert!(store.published_event(relative));
+        assert!(!store.published_event(page));
+        std::fs::write(folder.join("new.rm"), b"native")?;
+        // A native child is still a separate event, even while the old
+        // folder witness is alive.
+        assert!(!store.published_event(Path::new("book/new.rm")));
+        drop(enrollment);
+        assert!(!store.published_event(relative));
         Ok(())
     }
 
