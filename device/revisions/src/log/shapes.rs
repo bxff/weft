@@ -177,6 +177,10 @@ impl Update {
 pub(super) struct Projection {
     pub bytes: Vec<u8>,
     pub claims: BTreeMap<Portable, usize>,
+    // Offsets originate only from this projection's own canonical serializer.
+    // They are not a proof of native ownership or page validity.
+    #[cfg(unix)]
+    rows: Option<Vec<std::ops::Range<usize>>>,
     layers: Vec<Option<Portable>>,
     obsolete: Retired,
 }
@@ -488,6 +492,172 @@ struct Binding {
     alternatives: Vec<Shape>,
 }
 
+// The fast path is restricted to uncomplicated live rows. The ordinary
+// serializer, binding recovery and historical selection handle all other cases.
+#[cfg(unix)]
+impl Binding {
+    fn simple(&self) -> bool {
+        let data = &self.current.data;
+        self.alternatives.is_empty()
+            && data["state"] == "live"
+            && data["kind"] != "arrow"
+            && data["kind"] != "group"
+            && data.get("shapeId").is_none()
+            && data.get("props").is_none()
+            && plain(data, 8)
+    }
+}
+
+#[cfg(unix)]
+fn plain(value: &Value, depth: u8) -> bool {
+    match value {
+        Value::Object(fields) => {
+            depth > 0
+                && fields
+                    .iter()
+                    .all(|(k, v)| !k.starts_with('$') && plain(v, depth - 1))
+        }
+        Value::Array(rows) => depth > 0 && rows.iter().all(|v| plain(v, depth - 1)),
+        _ => true,
+    }
+}
+
+#[cfg(unix)]
+const MAX_SHEET: usize = 2 << 20;
+#[cfg(unix)]
+const MAX_ROWS: usize = 32768;
+
+#[cfg(unix)]
+enum Row<'a> {
+    Existing(&'a [u8]),
+    Added(&'a Shape),
+}
+
+#[cfg(unix)]
+fn sheet<'a>(
+    rows: impl ExactSizeIterator<Item = Row<'a>>,
+    capacity: usize,
+) -> Option<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
+    use std::io::{self, Write};
+
+    // Do not build an oversized speculative buffer before falling back to
+    // the ordinary serializer. Bound bytes while writing, not wire sizes.
+    struct Limit(Vec<u8>);
+    impl Write for Limit {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let size = self
+                .0
+                .len()
+                .checked_add(bytes.len())
+                .filter(|size| *size <= MAX_SHEET)
+                .ok_or_else(|| io::Error::other("oversized speculative sheet"))?;
+            if size > self.0.capacity() {
+                let capacity = self.0.capacity().saturating_mul(2).max(size).min(MAX_SHEET);
+                self.0
+                    .try_reserve_exact(capacity - self.0.len())
+                    .map_err(io::Error::other)?;
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    if rows.len() > MAX_ROWS {
+        return None;
+    }
+    let mut spans = Vec::with_capacity(rows.len());
+    // Reserve only normalized rendered bytes, never the signed wire length.
+    let mut bytes = Limit(Vec::with_capacity(capacity.min(MAX_SHEET)));
+    bytes.write_all(br#"{"shapes":["#).ok()?;
+    for row in rows {
+        if !spans.is_empty() {
+            bytes.write_all(b",").ok()?;
+        }
+        let start = bytes.0.len();
+        match row {
+            Row::Existing(raw) => bytes.write_all(raw).ok()?,
+            Row::Added(s) => {
+                #[cfg(test)]
+                tests::ROW_WRITES.set(tests::ROW_WRITES.get() + 1);
+                serde_json::to_writer(&mut bytes, s).ok()?;
+            }
+        }
+        spans.push(start..bytes.0.len());
+    }
+    bytes.write_all(b"]}").ok()?;
+    Some((bytes.0, spans))
+}
+
+#[cfg(unix)]
+impl Projection {
+    // A directly selected, pure addition cannot change any old row. The
+    // caller still validates the newly assembled projection against the
+    // actual native page before setting the current overlay proof.
+    fn inserted(mut old: Self, drawing: &Drawing, update: &Update) -> Option<Self> {
+        let n = drawing.bindings.len();
+        if update.force
+            || update.edits.is_empty()
+            || update.edits.values().any(|(prior, next)| {
+                prior.shape.is_some()
+                    || prior.deleted.is_some()
+                    || next.shape.is_none()
+                    || next.deleted.is_some()
+            })
+            || !drawing.tombstones.is_empty()
+            || !drawing.obsolete.0.is_empty()
+            || !old.obsolete.0.is_empty()
+            || n != old.layers.len().checked_add(update.edits.len())?
+            || n > MAX_ROWS
+        {
+            return None;
+        }
+        let ranges = old.rows.take()?;
+        if ranges.len() != old.layers.len() {
+            return None;
+        }
+        let mut positions = Vec::with_capacity(old.layers.len());
+        let mut prior = ranges.into_iter().zip(std::mem::take(&mut old.layers));
+        let mut rows = Vec::with_capacity(n);
+        old.layers.reserve(n);
+        for (at, (id, b)) in drawing.bindings.iter().enumerate() {
+            if update.edits.contains_key(id) {
+                if !b.simple() {
+                    return None;
+                }
+                rows.push(Row::Added(&b.current));
+                old.layers.push(b.current.layer());
+            } else {
+                let (raw, layer) = prior.next()?;
+                rows.push(Row::Existing(old.bytes.get(raw)?));
+                old.layers.push(layer);
+                positions.push(at);
+            }
+        }
+        if prior.next().is_some() {
+            return None;
+        }
+        for owner in old.claims.values_mut() {
+            *owner = *positions.get(*owner)?;
+        }
+        for (at, row) in rows.iter().enumerate() {
+            if let Row::Added(s) = row {
+                s.projections(|p| old.claims.insert(p, at).is_none())?;
+            }
+        }
+        if old.claims.len() > 32768 {
+            return None;
+        }
+        let (bytes, ranges) = sheet(rows.into_iter(), old.bytes.len())?;
+        old.bytes = bytes;
+        old.rows = Some(ranges);
+        Some(old)
+    }
+}
+
 // A redraw typically retires a contiguous run of native clocks. Retain
 // the exact set for late concurrent arrivals without keeping one allocation
 // per old stroke. Removing the last bit frees the block.
@@ -638,12 +808,23 @@ impl Cache {
                 key: key.into(),
                 ..Default::default()
             });
-        for (at, located) in visible().skip(replay.ranks.len()) {
-            replay.flat = None;
+        let mut suffix = visible().skip(replay.ranks.len()).peekable();
+        while let Some((at, located)) = suffix.next() {
+            let _prior = replay.flat.take();
             replay.ranks.push(at.clone());
             match &located.data {
                 Change::Remove => replay.drawing = Drawing::default(),
                 Change::Shapes(update) => {
+                    #[cfg(unix)]
+                    let additions = !update.force
+                        && !update.edits.is_empty()
+                        && update.edits.iter().all(|(id, (prior, next))| {
+                            !replay.drawing.bindings.contains_key(id)
+                                && prior.shape.is_none()
+                                && prior.deleted.is_none()
+                                && next.shape.is_some()
+                                && next.deleted.is_none()
+                        });
                     for (id, (prior, next)) in &update.edits {
                         replay.drawing.edit(
                             id,
@@ -653,6 +834,13 @@ impl Cache {
                             prior.read(id)?,
                             next.read(id)?,
                         )?;
+                    }
+                    // Only one new visible suffix is eligible. Never materialize
+                    // every intermediate save in a backlog.
+                    #[cfg(unix)]
+                    if additions && suffix.peek().is_none() {
+                        replay.flat =
+                            _prior.and_then(|p| Projection::inserted(p, &replay.drawing, update));
                     }
                 }
                 _ => return Err(INVALID),
@@ -814,8 +1002,14 @@ impl Drawing {
         let mut owners = BTreeMap::new();
         let mut layers = vec![];
         let mut origins = None;
+        #[cfg(unix)]
+        let mut simple = self.tombstones.is_empty() && self.obsolete.0.is_empty();
         for (id, binding) in &self.bindings {
             let mut shape = Cow::Borrowed(&binding.current);
+            #[cfg(unix)]
+            if simple {
+                simple = binding.simple();
+            }
             let affected = |s: &Shape| s.projections(|p| !erased.contains(&p)).is_none();
             if !binding.alternatives.is_empty() && affected(&shape) {
                 obsolete.extend(claims(&shape)?);
@@ -858,17 +1052,32 @@ impl Drawing {
         }
         #[derive(Serialize)]
         struct Sheet<'a> {
-            shapes: Vec<Cow<'a, Shape>>,
+            shapes: &'a [Cow<'a, Shape>],
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             tombstones: &'a BTreeMap<String, Value>,
         }
-        let bytes = serde_json::to_vec(&Sheet {
-            shapes: rows,
-            tombstones: &tombstones,
-        })
-        .map_err(|_| INVALID)?;
+        let encode = || {
+            serde_json::to_vec(&Sheet {
+                shapes: &rows,
+                tombstones: &tombstones,
+            })
+            .map_err(|_| INVALID)
+        };
+        #[cfg(unix)]
+        let (bytes, ranges) = if simple && !owners.is_empty() {
+            match sheet(rows.iter().map(|s| Row::Added(s)), 0) {
+                Some((bytes, ranges)) => (bytes, Some(ranges)),
+                None => (encode()?, None),
+            }
+        } else {
+            (encode()?, None)
+        };
+        #[cfg(not(unix))]
+        let bytes = encode()?;
         Ok(Projection {
             bytes,
+            #[cfg(unix)]
+            rows: ranges,
             claims: owners,
             layers,
             obsolete,

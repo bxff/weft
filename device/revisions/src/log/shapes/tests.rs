@@ -7,6 +7,8 @@ const AUTHOR: &str = "11111111-1111-1111-1111-111111111111";
 
 thread_local! {
     pub(super) static FINISHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(unix)]
+    pub(super) static ROW_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static EDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1418,4 +1420,299 @@ fn a_late_remap_rechecks_links_even_when_the_winning_catalogue_is_identical() ->
         assert!(warm.is_empty(), "{warm:?}");
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn suffix_claim(before: &Value, id: &str, clock: u8) -> Value {
+    let mut next = before.clone();
+    let mut row = drawing("x", &[clock], 20)["shapes"][0].take();
+    row["shapeId"] = json!(id);
+    row["props"]["extra"] = json!([{"literal": "🖋, ]} shapes", "z": -0.0}]);
+    next["shapes"].as_array_mut().unwrap().push(row);
+    next
+}
+
+#[cfg(unix)]
+#[test]
+fn suffix_reuse_rechecks_actual_native_claims_and_order() {
+    for id in ["shape:a", "shape:middle", "shape:zz"] {
+        let (mut book, seed, ink, initial) = setup("a");
+        let other = suffix_claim(&initial, "shape:z", 15);
+        let first = concurrent(&book, 2, 20, &ink, None, &initial, Some(&other));
+        accept(&mut book, &first);
+        let after = page(&ink, &[], &[(17, None)]);
+        let changed = suffix_claim(&other, id, 17);
+        let update = concurrent(&book, 3, 30, &ink, Some(&after), &other, Some(&changed));
+        let old_view = read(&book, OVERLAY);
+        let seen = book.have();
+        FINISHES.set(0);
+        ROW_WRITES.set(0);
+        accept(&mut book, &update);
+        assert!(!book.checked_current_overlay(OVERLAY));
+        let actual = read(&book, OVERLAY);
+        assert_eq!(FINISHES.get(), 0, "rebuilt prior bindings for {id}");
+        assert_eq!(ROW_WRITES.get(), 1);
+        assert!(book.pending().is_empty());
+
+        let mut cold = log();
+        for packet in [&seed, &first, &update] {
+            accept(&mut cold, packet);
+        }
+        assert_eq!(actual, read(&cold, OVERLAY));
+        assert_eq!(book.state_hash().unwrap(), cold.state_hash().unwrap());
+        let past = fold(
+            &book,
+            OVERLAY,
+            &book.paths[OVERLAY],
+            Some(&seen),
+            Some(&seen),
+        )
+        .unwrap();
+        assert_eq!(past.bytes, old_view);
+        assert_eq!(read(&book, OVERLAY), actual);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn suffix_reuse_rejects_missing_duplicate_and_wrong_layer_claims() {
+    for failure in ["missing", "duplicate", "layer"] {
+        let (mut book, seed, ink, original) = setup("a");
+        let first = concurrent(
+            &book,
+            2,
+            20,
+            &ink,
+            None,
+            &original,
+            Some(&suffix_claim(&original, "shape:z", 15)),
+        );
+        // Sign independent assignment against same seed; neither source alone
+        // would claim the other shape's native stroke.
+        let mut row = suffix_claim(
+            &original,
+            "shape:a",
+            match failure {
+                "missing" => 17,
+                "duplicate" => 15,
+                _ => 16,
+            },
+        );
+        if failure == "layer" {
+            row["shapes"][1]["layer"] = json!({"authorUuid":null,"clock":29});
+        }
+        let second = concurrent(&book, 3, 30, &ink, None, &original, Some(&row));
+        accept(&mut book, &first);
+        assert!(book.pending().is_empty());
+        accept(&mut book, &second);
+        assert!(!book.checked_current_overlay(OVERLAY));
+        assert_eq!(
+            book.read("", OVERLAY, |_| Err("missing")),
+            Err(UNREADABLE),
+            "{failure}"
+        );
+        assert_eq!(read(&book, INK), ink);
+        assert!(book.pending().contains(&OVERLAY.to_owned()));
+        let mut cold = log();
+        for packet in [&seed, &second, &first] {
+            accept(&mut cold, packet);
+        }
+        assert_eq!(cold.pending(), book.pending());
+        assert_eq!(cold.read("", OVERLAY, |_| Err("missing")), Err(UNREADABLE));
+    }
+}
+
+#[cfg(unix)]
+fn suffix_row(id: &str, clock: u64, kind: &str) -> Shape {
+    let mut row = drawing("x", &[14], 20)["shapes"][0].take();
+    row["shapeId"] = json!(id);
+    row["rendered"][0]["items"][0]["clock"] = json!(clock);
+    row["kind"] = json!(kind);
+    if kind == "group" {
+        row["rendered"] = json!([]);
+    }
+    let mut shape: Shape = serde_json::from_str(&row.to_string()).unwrap();
+    shape.validate().unwrap();
+    shape
+}
+
+#[cfg(unix)]
+fn suffix_update(id: &str, shape: &Shape) -> Update {
+    Update {
+        force: false,
+        edits: BTreeMap::from([(
+            id.to_owned(),
+            (
+                Record::default(),
+                Record {
+                    shape: Some(serde_json::to_string(shape).unwrap()),
+                    deleted: None,
+                },
+            ),
+        )]),
+    }
+}
+#[cfg(unix)]
+fn suffix_add(d: &mut Drawing, id: &str, shape: Shape, update: &Update) {
+    let (prior, next) = &update.edits[id];
+    d.edit(id, prior, next, update.force, None, Some(shape))
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn suffix_reuse_serializes_one_row_instead_of_749_and_matches_full_serializer() {
+    let mut d = Drawing::default();
+    for i in 0..748 {
+        let id = format!("shape:{:04}", 2 * i);
+        let shape = suffix_row(&id, 100 + i, "text");
+        let u = suffix_update(&id, &shape);
+        suffix_add(&mut d, &id, shape, &u);
+    }
+    let prior = d.finish(None).unwrap();
+    assert_eq!(prior.rows.as_ref().unwrap().len(), 748);
+    let id = "shape:0001";
+    let shape = suffix_row(id, 900, "text");
+    let u = suffix_update(id, &shape);
+    suffix_add(&mut d, id, shape, &u);
+    ROW_WRITES.set(0);
+    let updated = Projection::inserted(prior, &d, &u).unwrap();
+    assert_eq!(ROW_WRITES.get(), 1);
+    ROW_WRITES.set(0);
+    let cold = d.finish(None).unwrap();
+    assert_eq!(ROW_WRITES.get(), 749);
+    assert_eq!(updated.bytes, cold.bytes);
+    assert_eq!(updated.claims, cold.claims);
+    assert_eq!(updated.layers, cold.layers);
+    #[derive(Serialize)]
+    struct Independent<'a> {
+        shapes: Vec<&'a Shape>,
+    }
+    let independent = Independent {
+        shapes: d.bindings.values().map(|b| &b.current).collect(),
+    };
+    assert_eq!(updated.bytes, serde_json::to_vec(&independent).unwrap());
+    for (i, (shape, range)) in independent
+        .shapes
+        .iter()
+        .zip(updated.rows.unwrap())
+        .enumerate()
+    {
+        assert_eq!(serde_json::to_vec(shape).unwrap(), updated.bytes[range]);
+        shape.projections(|id| updated.claims[&id] == i).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn suffix_reuse_falls_back_for_force_tombstones_arrows_groups_and_eviction() {
+    for disallowed in [
+        "force",
+        "tombstone",
+        "arrow",
+        "group",
+        "obsolete",
+        "evicted",
+    ] {
+        let mut d = Drawing::default();
+        let id = "shape:old";
+        let shape = suffix_row(id, 14, "text");
+        let u = suffix_update(id, &shape);
+        suffix_add(&mut d, id, shape, &u);
+        let mut prior = d.finish(None).unwrap();
+        let name = "shape:new";
+        let shape = suffix_row(
+            name,
+            15,
+            if disallowed == "arrow" || disallowed == "group" {
+                disallowed
+            } else {
+                "text"
+            },
+        );
+        let mut u = suffix_update(name, &shape);
+        suffix_add(&mut d, name, shape, &u);
+        match disallowed {
+            "force" => u.force = true,
+            "tombstone" => {
+                d.tombstones
+                    .insert("discarded".into(), json!({"ts":20,"actor":"a"}));
+            }
+            "obsolete" => d.obsolete.extend([([0x11; 16], 90)]),
+            "evicted" => prior.rows = None,
+            _ => {}
+        }
+        assert!(
+            Projection::inserted(prior, &d, &u).is_none(),
+            "{disallowed}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn suffix_reuse_does_not_reserve_padded_wire_bytes_or_retain_oversized_sheets() {
+    let mut d = Drawing::default();
+    let id = "shape:old";
+    let shape = suffix_row(id, 14, "text");
+    let u = suffix_update(id, &shape);
+    suffix_add(&mut d, id, shape, &u);
+    let prior = d.finish(None).unwrap();
+    let id = "shape:new";
+    let shape = suffix_row(id, 15, "text");
+    let mut u = suffix_update(id, &shape);
+    u.edits
+        .get_mut(id)
+        .unwrap()
+        .1
+        .shape
+        .as_mut()
+        .unwrap()
+        .insert_str(1, &" ".repeat(3 << 20));
+    let normalized = u.edits[id].1.read(id).unwrap().unwrap();
+    suffix_add(&mut d, id, normalized, &u);
+    let compact = Projection::inserted(prior, &d, &u).unwrap();
+    assert!(compact.bytes.len() < 4096);
+    assert!(compact.bytes.capacity() <= MAX_SHEET);
+    let id = "shape:large";
+    let shape = suffix_row(id, 16, "text");
+    let mut json = serde_json::to_value(shape).unwrap();
+    json["props"]["text"] = json!("x".repeat(MAX_SHEET));
+    let large: Shape = serde_json::from_str(&json.to_string()).unwrap();
+    let u = suffix_update(id, &large);
+    suffix_add(&mut d, id, large, &u);
+    assert!(Projection::inserted(compact, &d, &u).is_none());
+    let full = d.finish(None).unwrap();
+    assert!(full.bytes.len() > MAX_SHEET && full.rows.is_none());
+    let cache = Cache::default();
+    cache.keep(Replay {
+        drawing: d,
+        flat: Some(full),
+        ..Default::default()
+    });
+    assert!(cache.0.lock().unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn suffix_reuse_multiple_new_labels_reuses_old_rows() {
+    let (mut book, seed, ink, initial) = setup("a");
+    let next = suffix_claim(&suffix_claim(&initial, "shape:z", 17), "shape:a", 18);
+    let after = page(&ink, &[], &[(17, None), (18, None)]);
+    let edit = concurrent(&book, 2, 20, &ink, Some(&after), &initial, Some(&next));
+    assert!(book.pending().is_empty());
+    FINISHES.set(0);
+    ROW_WRITES.set(0);
+    accept(&mut book, &edit);
+    assert!(!book.checked_current_overlay(OVERLAY));
+    assert!(book.pending().is_empty());
+    assert_eq!(FINISHES.get(), 0);
+    assert_eq!(ROW_WRITES.get(), 2);
+    let actual = read(&book, OVERLAY);
+    let mut cold = log();
+    accept(&mut cold, &seed);
+    accept(&mut cold, &edit);
+    assert_eq!(actual, read(&cold, OVERLAY));
+    assert_eq!(read(&book, INK), read(&cold, INK));
+    assert_eq!(book.state_hash().unwrap(), cold.state_hash().unwrap());
 }
