@@ -859,3 +859,95 @@ async fn fresh_ink_does_not_stage_into_a_redirected_directory() -> io::Result<()
         .is_some());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_temp_is_durable_before_publish_and_rejected_after_change() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let page = f.page();
+    let index = f.state.store.xochitl_dir.join(".tree");
+    let prior = fs::read(&page)?;
+    fs::write(&index, tree(&prior))?;
+    let expected = f.projection.clone();
+    let path = page.clone();
+    let log = f.book.journal.clone();
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = reached.clone();
+    let before = prior.clone();
+    let hook = move |point: &str| {
+        if point != "stage" {
+            return;
+        }
+        // This is the actual delivery worker after its existing durable
+        // journal commit. The original physical page must be unchanged.
+        assert!(log.lock().unwrap().delivery(WRITER, true).unwrap().is_some());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let temp = fs::read_dir(path.parent().unwrap()).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|name| name.file_name().unwrap().to_string_lossy()
+                .starts_with(crate::store::DURABLE_TEMP_PREFIX)).unwrap();
+        assert_eq!(fs::read(&temp).unwrap(), expected);
+        fs::write(temp, b"changed after preparation").unwrap();
+        observed.store(true, std::sync::atomic::Ordering::Release);
+    };
+    let err = delivery::EDIT_DURING_INSTALL
+        .scope(Box::new(hook), f.step(&mut Worker::default()))
+        .await.unwrap_err();
+    assert!(reached.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fs::read(&page)?, prior);
+    assert_eq!(fs::read(&index)?, tree(&prior));
+    drop(f.book.journal);
+    let log = Journal::open(&f._temp.path().join("history"), vault())?;
+    assert!(log.delivery(WRITER, true)?.is_some());
+    assert!(log.fully_confirmed());
+    f.book.journal = Arc::new(Mutex::new(log));
+    f.book.stamps.clear();
+    f.step(&mut Worker::default()).await?;
+    assert_eq!(fs::read(&page)?, f.projection);
+    assert_eq!(fs::read(&index)?, tree(&f.projection));
+    assert!(f.book.journal.lock().unwrap().delivery(WRITER, true)?.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapped_temp_directory_sync_failure_replays_pending_ink() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let page = f.page();
+    let prior = fs::read(&page)?;
+    let index = f.state.store.xochitl_dir.join(".tree");
+    fs::write(&index, tree(&prior))?;
+    let parent = page.parent().unwrap().to_owned();
+    let saves = f.book.journal.lock().unwrap().ids().cloned().collect::<Vec<_>>();
+    let hook = move |point: &str| {
+        if point == "stage" {
+            let staged = fs::read_dir(&parent).unwrap().any(|path| {
+                path.unwrap().file_name().to_string_lossy()
+                    .starts_with(crate::store::DURABLE_TEMP_PREFIX)
+            });
+            assert!(staged);
+            crate::store::fail_directory_sync_once(&parent);
+        }
+    };
+    let err = delivery::EDIT_DURING_INSTALL
+        .scope(Box::new(hook), f.step(&mut Worker::default()))
+        .await.unwrap_err();
+    assert_eq!(err.to_string(), "injected asset directory sync failure");
+    // The exact new inode has been published but the directory sync failed.
+    // It may survive the crash, so keep the pending intent and old index.
+    assert_eq!(fs::read(&page)?, f.projection);
+    assert_eq!(fs::read(&index)?, tree(&prior));
+    drop(f.book.journal);
+    let log = Journal::open(&f._temp.path().join("history"), vault())?;
+    assert!(log.delivery(WRITER, true)?.is_some());
+    assert!(log.ids().eq(&saves));
+    f.book.journal = Arc::new(Mutex::new(log));
+    f.book.stamps.clear();
+    f.step(&mut Worker::default()).await?;
+    assert_eq!(fs::read(&page)?, f.projection);
+    assert_eq!(fs::read(&index)?, tree(&f.projection));
+    let log = f.book.journal.lock().unwrap();
+    assert!(log.ids().eq(&saves));
+    assert!(log.delivery(WRITER, true)?.is_none());
+    assert!(log.fully_confirmed());
+    Ok(())
+}

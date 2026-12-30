@@ -341,6 +341,47 @@ impl Store {
         .map(drop)
     }
 
+    pub(crate) fn publish_prepared_page(
+        &self,
+        path: &Path,
+        mut page: PreparedPage,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // Hold the exact stamp from the completed private write, not a
+        // fresh stamp obtained after the potentially slow journal commit.
+        let staged = page.temp.as_ref().unwrap();
+        let named = FileStamp::from_metadata(&staged.path().symlink_metadata()?);
+        if named.as_ref() != Some(&page.stamp) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let file = staged.as_file().try_clone()?;
+        let expected = page.stamp.clone();
+        // Keep the same check-to-rename boundary as the serial writer.
+        // All temporary-file preparation is complete before this check.
+        check()?;
+        self.publish(path, &file, &expected, || {
+            // Check the staged name under the publication lock as well
+            // as its already-open descriptor. Retain guarded cleanup if
+            // the checked rename fails.
+            let name = page.temp.as_ref().unwrap().path();
+            if FileStamp::from_metadata(&name.symlink_metadata()?).as_ref() != Some(&expected) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            match page.temp.take().unwrap().persist(path) {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    page.temp = Some(err.file);
+                    Err(err.error)
+                }
+            }
+        })?;
+        sync_directory(dir)
+    }
+
     pub(crate) fn publish_file(
         &self,
         path: &Path,
@@ -1013,6 +1054,85 @@ pub(crate) fn install_new_file(
 
 pub(crate) const DURABLE_TEMP_PREFIX: &str = ".weft-durable-";
 
+// Disposable fresh replacement. The native name is untouched until the
+// journal's existing pending delivery and the private bytes are durable.
+pub(crate) struct PreparedPage {
+    temp: Option<tempfile::NamedTempFile>,
+    stamp: FileStamp,
+}
+
+impl Drop for PreparedPage {
+    fn drop(&mut self) {
+        if let Some(temp) = &mut self.temp {
+            // The page directory or temporary name may have been replaced
+            // while staging the journal. Never unlink a different inode.
+            let named = temp.path().symlink_metadata().ok()
+                .and_then(|m| FileStamp::from_metadata(&m));
+            if !named.is_some_and(|s| s.device == self.stamp.device
+                && s.inode == self.stamp.inode)
+            {
+                temp.disable_cleanup(true);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NO_PREPARE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static EXIT_AFTER_PRIVATE_TEMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// The caller holds its ordinary native/page guards. Only the private
+// temporary write uses a scoped thread; the caller owns stage_delivery.
+// A failed spawn executes the old serial path exactly once.
+pub(crate) fn stage_with_page_temp(
+    path: &Path,
+    bytes: &[u8],
+    stage: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<PreparedPage>> {
+    #[cfg(test)]
+    if NO_PREPARE_THREAD.with(|v| v.get()) {
+        stage()?;
+        return Ok(None);
+    }
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+            let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut temp = tempfile::Builder::new()
+                .prefix(DURABLE_TEMP_PREFIX).tempfile_in(dir)?;
+            temp.write_all(bytes)?;
+            temp.as_file().sync_all()?;
+            let stamp = FileStamp::from_metadata(&temp.as_file().metadata()?)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            Ok::<_, io::Error>(PreparedPage { temp: Some(temp), stamp })
+        });
+        let Ok(worker) = worker else {
+            stage()?;
+            return Ok(None);
+        };
+        #[cfg(test)]
+        if EXIT_AFTER_PRIVATE_TEMP.with(|v| v.get()) {
+            // Isolated subprocess: force the allowed schedule where the
+            // private temp is durable before intent commit begins.
+            let prepared = worker.join().unwrap()?;
+            assert!(prepared.temp.as_ref().unwrap().path().is_file());
+            std::process::exit(86);
+        }
+        let intent = stage();
+        // Join even when a durable intent failed. A temp failure after a
+        // successful intent leaves the normal durable recovery obligation.
+        let prepared = worker.join()
+            .map_err(|_| io::Error::other("Native temporary write panicked"));
+        intent?;
+        prepared?.map(Some)
+    })
+}
+
+
 #[cfg(test)]
 static DIRECTORY_SYNC_FAILURES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -1086,6 +1206,83 @@ fn write_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_temp_overlap_keeps_private_bytes_and_exact_stamp() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned());
+        let path = root.path().join("one.rm");
+        std::fs::write(&path, b"old")?;
+        let mut staged = 0;
+        let pending = stage_with_page_temp(&path, b"new", || {
+            staged += 1;
+            assert_eq!(std::fs::read(&path)?, b"old");
+            assert!(!store.published_event(Path::new("one.rm")));
+            Ok(())
+        })?.unwrap();
+        assert_eq!(staged, 1);
+        let temporary = pending.temp.as_ref().unwrap().path().to_owned();
+        assert_eq!(std::fs::read(&temporary)?, b"new");
+        assert_eq!(std::fs::read(&path)?, b"old");
+        store.publish_prepared_page(&path, pending, || {
+            assert_eq!(std::fs::read(&path)?, b"old");
+            Ok(())
+        })?;
+        assert_eq!(std::fs::read(&path)?, b"new");
+        assert!(!temporary.exists());
+        assert!(store.published_event(Path::new("one.rm")));
+
+        // Real private temp write concurrent with a failed intent.
+        let error = stage_with_page_temp(&path, b"second", || {
+            Err(io::Error::other("failed durable intent"))
+        }).err().unwrap();
+        assert_eq!(error.to_string(), "failed durable intent");
+        assert_eq!(std::fs::read(&path)?, b"new");
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
+
+        // Failure to prepare a temp after the intent: no target exposed.
+        let missing = root.path().join("missing/one.rm");
+        let error = stage_with_page_temp(&missing, b"second", || {
+            staged += 1;
+            Ok(())
+        }).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(staged, 2);
+        assert!(!missing.exists());
+
+        // Exact identity checked against the earlier durable temp, not
+        // against a new snapshot taken after an intervening modification.
+        let pending = stage_with_page_temp(&path, b"second", || Ok(()))?.unwrap();
+        std::fs::write(pending.temp.as_ref().unwrap().path(), b"hijack")?;
+        assert_eq!(store.publish_prepared_page(&path, pending, || Ok(()))
+            .unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read(&path)?, b"new");
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
+
+        // A replaced temporary name is not an owned cleanup target.
+        let pending = stage_with_page_temp(&path, b"second", || Ok(()))?.unwrap();
+        let temp_name = pending.temp.as_ref().unwrap().path().to_owned();
+        std::fs::remove_file(&temp_name)?;
+        std::fs::write(&temp_name, b"independent")?;
+        assert!(store.publish_prepared_page(&path, pending, || Ok(())).is_err());
+        assert_eq!(std::fs::read(&temp_name)?, b"independent");
+        std::fs::remove_file(&temp_name)?;
+
+        // If a thread cannot be created, stage once and use ordinary
+        // publication. No temp should have been written.
+        NO_PREPARE_THREAD.with(|v| v.set(true));
+        let result = stage_with_page_temp(&path, b"fallback", || {
+            staged += 1;
+            Ok(())
+        });
+        NO_PREPARE_THREAD.with(|v| v.set(false));
+        assert!(result?.is_none());
+        assert_eq!(staged, 3);
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
+        store.publish_file(&path, b"fallback", false, || Ok(()))?;
+        assert_eq!(std::fs::read(&path)?, b"fallback");
+        Ok(())
+    }
 
     #[test]
     fn suppress_only_the_exact_installed_page_echo() -> io::Result<()> {

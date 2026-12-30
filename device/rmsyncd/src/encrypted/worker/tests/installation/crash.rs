@@ -640,3 +640,52 @@ async fn a_second_confirmed_tip_during_reload_keeps_its_own_install() -> io::Res
 
 mod index;
 pub(super) use index::exercise as indexed_restart;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_private_temp_before_intent_is_ignored_on_reopen() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let root = f._temp.path().canonicalize()?;
+    let page = f.page();
+    let prior = fs::read(&page)?;
+    let index = f.state.store.xochitl_dir.join(".tree");
+    fs::write(&index, tree(&prior))?;
+    let (delivery, saves) = {
+        let log = f.book.journal.lock().unwrap();
+        (
+            log.delivery(WRITER, false)?.unwrap(),
+            log.ids().cloned().collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(delivery.keys, [format!("{PAGE}/ink")]);
+    let expected = f.projection.clone();
+    drop(f.book);
+    interrupt(&root, "private-temp", &[&format!("{DOC}/{PAGE}.rm")]).await?;
+    assert_eq!(fs::read(&page)?, prior);
+    assert_eq!(fs::read(&index)?, tree(&prior));
+    let orphans = fs::read_dir(page.parent().unwrap())?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.file_name().unwrap().to_string_lossy()
+            .starts_with(crate::store::DURABLE_TEMP_PREFIX))
+        .collect::<Vec<_>>();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(fs::read(&orphans[0])?, expected);
+    {
+        let log = open(&root)?;
+        assert!(log.ids().eq(&saves));
+        assert_eq!(log.head(WRITER).as_ref(), Some(&delivery.parent));
+        assert!(log.delivery(WRITER, true)?.is_none());
+        assert!(log.delivery(WRITER, false)?.as_ref() == Some(&delivery));
+    }
+    // Actual notebook worker, no relay/server and no knowledge of the
+    // abandoned temp. Its normal capture must ignore the private name.
+    advance(&root, None).await?;
+    assert_eq!(fs::read(&page)?, expected);
+    assert_eq!(fs::read(&index)?, tree(&expected));
+    let log = open(&root)?;
+    assert!(log.ids().eq(&saves));
+    assert!(log.delivery(WRITER, true)?.is_none());
+    assert!(!log.needs_install(WRITER));
+    assert_eq!(log.head(WRITER).as_ref(), Some(&delivery.source));
+    assert!(log.fully_confirmed());
+    Ok(())
+}

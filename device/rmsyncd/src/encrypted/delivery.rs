@@ -3,7 +3,7 @@ use crate::{
     native_capture::{
         directory, exchange_entries, hash_payload, remove_at, rename_new, MAX_ASSET_BYTES,
     },
-    store::{atomic_write_checked, install_new_file, sha256_hex, Store},
+    store::{atomic_write_checked, install_new_file, sha256_hex, stage_with_page_temp, Store},
 };
 use sha2::{Digest, Sha256};
 use weft_revisions::catalogue::{document_order, metadata_parent, valid_image, PageChanges};
@@ -700,7 +700,9 @@ impl Notebook {
                 }
             }
             verify_session()?;
+            let mut prepared_page = None;
             if !resume {
+                let private_only = photos.is_empty() && links.is_empty();
                 // Undo can reuse an image without changing its bytes, so it
                 // need not appear in the delta. Complete the verified parent
                 // before staging. A restart then sees a normal full copy.
@@ -734,7 +736,26 @@ impl Notebook {
                     }
                     verify_session()?;
                 }
-                self.journal.lock().unwrap().stage_delivery(&delivery)?;
+                let stage = || self.journal.lock().unwrap().stage_delivery(&delivery);
+                if let [c] = changes.as_slice() {
+                    if private_only && c.prior.is_some()
+                        && matches!(c.target_file, Target::Ink(_))
+                    {
+                        if let Some(bytes) = &c.prepared {
+                            #[cfg(test)]
+                            if INSTALL_EXIT.get().is_some_and(|at| at == "private-temp") {
+                                crate::store::EXIT_AFTER_PRIVATE_TEMP.with(|v| v.set(true));
+                            }
+                            prepared_page = stage_with_page_temp(&c.path, bytes, stage)?;
+                        } else {
+                            stage()?;
+                        }
+                    } else {
+                        stage()?;
+                    }
+                } else {
+                    stage()?;
+                }
                 #[cfg(test)]
                 exit_after("stage");
             }
@@ -839,7 +860,11 @@ impl Notebook {
                             return Err(invalid());
                         }
                     }
-                    let result = store.publish_file(&c.path, &bytes, c.prior.is_none(), verify);
+                    let result = if let Some(prepared) = prepared_page.take() {
+                        store.publish_prepared_page(&c.path, prepared, verify)
+                    } else {
+                        store.publish_file(&c.path, &bytes, c.prior.is_none(), verify)
+                    };
                     if keep_target {
                         continue;
                     }
