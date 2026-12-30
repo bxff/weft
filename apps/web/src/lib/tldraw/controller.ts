@@ -705,7 +705,6 @@ export class StudioController {
     /** Page rect derived from the native paper size and visible content. */
     getPageGeometry(): PageGeometry {
         let maxY = -Infinity
-        const { pro: isPaperProScene } = notebookPaper(this.session.document.blocks)
         // Use the rendered anchor positions when extending the bottom of the page.
         const anchorOff = this.anchorOffsetByItem()
         for (const block of this.session.document.blocks) {
@@ -756,6 +755,11 @@ export class StudioController {
             // no DOM (tests) or layout failure: ink/image extents stand alone
         }
 
+        return this.paperGeometry(maxY)
+    }
+
+    // Paste needs the paper, never the bottom of all the ink and typed text.
+    private paperGeometry(maxY = -Infinity): PageGeometry {
         const { paper, journal } = this.opts.notebook
         if (journal.source && journal.source.fileIndex !== null) {
             const { zoom } = journal.source
@@ -770,6 +774,7 @@ export class StudioController {
         // All decoded pages use a centered x origin. The legacy reader
         // recenters older pages before they reach the editor. Moving or
         // erasing a stroke must never change the width of the paper.
+        const { pro: isPaperProScene } = notebookPaper(this.session.savedPage.doc.blocks)
         const wRm = notebookWidth(isPaperProScene)
         // Pages scroll indefinitely on-device, but the box must end somewhere
         // visible: one nominal screen minimum, modest room below the last
@@ -2966,7 +2971,7 @@ export class StudioController {
                     lines = batch.lines
                     if (batch.notice) prepared.notice = batch.notice
                 } else if (prepared.type === 'photos') {
-                    const batch = await prepareClipboardFiles(editor, prepared.files, this.getPageGeometry().w)
+                    const batch = await prepareClipboardFiles(editor, prepared.files, this.paperGeometry().w)
                     content = batch.content
                     images = batch.images
                 } else {
@@ -3051,7 +3056,7 @@ export class StudioController {
         if (roots.some(s => previous.has(s.id) || !isPageId(s.parentId))) return
         const box = editor.getSelectionPageBounds()
         if (!box) return
-        const page = this.getPageGeometry()
+        const page = this.paperGeometry()
         const center = editor.getViewportPageBounds().center
         const room = Math.max(0, (page.w - box.w) / 2)
         const x = box.minX < page.x || box.maxX > page.x + page.w
@@ -3399,10 +3404,11 @@ export class StudioController {
     // A local gesture follows every write to this shape that the browser
     // has seen. Other shapes and the time spent rendering do not affect it.
     private shapeEditVersion(id: string): OpVersion {
-        const overlay = this.session?.currentOverlay
-        const shape = overlay?.shapes.find(s => s.shapeId === id)
+        // Every local shape stamp, including in-flight writes, was reserved here.
+        const overlay = this.session.savedPage.overlay
+        const shape = overlay.shapes.find(s => s.shapeId === id)
         const prior = Math.max(shape?.version.ts ?? 0, shape?.opacityVersion?.ts ?? 0,
-            shape?.browserIndexVersion?.ts ?? 0, overlay?.tombstones?.[id]?.ts ?? 0, this.issuedShapeVersions.get(id) ?? 0)
+            shape?.browserIndexVersion?.ts ?? 0, overlay.tombstones?.[id]?.ts ?? 0, this.issuedShapeVersions.get(id) ?? 0)
         const ts = Math.max(Date.now(), Number.isSafeInteger(prior + 1) ? prior + 1 : 0)
         this.issuedShapeVersions.set(id, ts)
         return { ts, actor: this.opts.clientId }
