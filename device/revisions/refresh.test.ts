@@ -491,6 +491,40 @@ test('a moving directory admits one verified foreground read per poll, never an 
     } finally { recovered.book.close() }
 })
 
+for (const race of ['local', 'twice', 'peer', 'pause']) test('a closed outbox retries only one eligible directory advance, ' + race, async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    const id = await book.saveText(tip, page, 'Queued')
+    await f.restart()
+    const statuses: number[] = []
+    const appending = (path: string) => path.endsWith(library + '/append')
+    f.intercept(async path => {
+        if (!appending(path) || statuses.length && race !== 'twice' || statuses.length >= 2) return
+        // Make the real relay reject the already-guarded request. A
+        // directory read in another client is not our verified successor.
+        if (race === 'pause') await f.library.setSync(f.first, false)
+        else await (race === 'peer' ? f.peer : f.library).createItem('folder', 'Other ' + statuses.length)
+    })
+    f.reply(async (path, response) => { if (appending(path)) statuses.push(response.status) })
+    const waiting = await f.library.resumeEdits(AbortSignal.timeout(5000))
+    expect(statuses).toEqual(race === 'local' ? [409, 200] : race === 'twice' ? [409, 409] : [409])
+    expect(waiting).toBe(race === 'local' ? 0 : 1)
+    expect(await LocalLog.pendingStreams(f.disk)).toEqual(waiting ? [library] : [])
+    f.intercept()
+    if (race === 'pause') await f.library.setSync(f.first, true)
+    await f.restart()
+    expect(await f.library.resumeEdits(AbortSignal.timeout(5000))).toBe(0)
+    expect(statuses.filter(status => status === 200)).toHaveLength(1)
+    await f.peer.refresh()
+    const recovered = await f.peer.open(f.first)
+    try {
+        expect(await recovered.book.text(recovered.tip, page)).toBe('Queued')
+        expect(recovered.book.trace().filter(row => row.revision === id && row.confirmed)).toHaveLength(1)
+    } finally { recovered.book.close() }
+})
+
 test('a stalled first outbox cannot consume every retry after a browser restart', async () => {
     await using db = await testDatabase()
     await using f = await writers(db)

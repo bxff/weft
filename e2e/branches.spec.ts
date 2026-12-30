@@ -2,7 +2,7 @@ import { expect, type Page, type Route } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { colorPagesPdf } from './pdf-fixture'
 import { ebook } from '../fixtures/epub'
-import { directoryId, tabletFixture } from './v3'
+import { directoryId, notebookAppend, tabletFixture } from './v3'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
 // Invitations include credentials in the fragment. Keep even disposable
@@ -132,6 +132,37 @@ async function openPublic(page: Page, url: string, access: 'Can edit' | 'View on
     expect(accessChecks).toBe(1)
     return leak
 }
+
+test('Share on Main checks an interrupted visit before publishing the newest edit', async ({ page, browser }) => {
+    await createLibrary(page)
+    await createItem(page, notebook)
+    // Commit lastOpened on the relay but hold its reply until Share
+    // cancels the background pass. The open book still has the old guard.
+    const pending = Promise.withResolvers<Route>()
+    await page.route('**/api/encrypted/v3/commit', route => pending.resolve(route), { times: 1 })
+    await openNotebook(page, notebook)
+    const visit = await pending.promise
+    const response = await visit.fetch()
+    expect(response.ok()).toBe(true)
+    const root = directoryId(page)
+    const writes: boolean[] = []
+    page.on('response', r => {
+        if (r.ok() && notebookAppend(r.request(), root))
+            writes.push(!!r.request().headers()['x-weft-directory']?.startsWith(root + '/'))
+    })
+    await addText(page, 'Original')
+    await click(page, 'Share')
+    await expect(button(page, 'Create view link')).toBeEnabled()
+    await visit.fulfill({ response })
+    await click(page, 'Create view link')
+    const view = await page.getByLabel('View link', { exact: true }).inputValue()
+    expect(writes).toEqual([true])
+    const guest = await browser.newPage()
+    try {
+        await openPublic(guest, view, 'View only')
+        await expect(textShape(guest, 'Original')).toHaveCount(1)
+    } finally { await guest.close() }
+})
 
 test('Share on Main makes a frozen preview and automatically isolates edits for review', async ({ page, browser }) => {
     await createLibrary(page)
