@@ -190,3 +190,156 @@ fn a_late_branch_declaration_blocks_even_an_already_cached_file() -> R<()> {
     );
     Ok(())
 }
+
+#[test]
+fn signed_paste_chain_checks_fresh_pen_rows_and_keeps_the_exact_cold_view() -> R<()> {
+    // Original 48 physical paste counts.
+    let counts = [
+        22, 25, 24, 23, 26, 22, 26, 27, 26, 30, 26, 29, 28, 27, 30, 26, 22, 23, 22, 26, 22, 25, 24,
+        23, 26, 22, 25, 26, 25, 29, 25, 28, 27, 26, 29, 25, 24, 25, 24, 28, 24, 27, 26, 25, 28, 24,
+        23, 24,
+    ];
+    signed_paste_chain(&counts, 1232)
+}
+
+#[test]
+fn signed_large_opener_and_sixteen_labels_survive_missing_rows_restart_and_erase() -> R<()> {
+    let mut counts = [22; 17];
+    counts[0] = 748;
+    signed_paste_chain(&counts, 1113)
+}
+
+fn signed_paste_chain(counts: &[usize], expected_clock: u64) -> R<()> {
+    use crate::codec::write_var;
+    // Only known synthetic Chromium pen payloads, independent of the reader.
+    let mut log = Log::new(Vault::new(&[1; 16], &[2; 32])?);
+    let mut native = ink::empty_page(EDITED.split_once('/').unwrap().0).unwrap();
+    let mut saves = vec![save(&mut log, &[(EDITED, &native)])?];
+    let mut clock = 13u64;
+    let mut earlier = None;
+    for &count in counts {
+        for _ in 0..count {
+            clock += 1;
+            let mut pen = drawing_fixture::pen((clock % 4) as u8);
+            pen.extend([0x6f, 1]);
+            write_var(&mut pen, clock);
+            let mut row = vec![0x1f, 0, 11, 0x2f, 1];
+            write_var(&mut row, clock);
+            row.extend([0x3f, u8::from(clock > 14)]);
+            write_var(&mut row, if clock > 14 { clock - 1 } else { 0 });
+            row.extend([0x4f, 0, 0, 0x54, 0, 0, 0, 0, 0x6c]);
+            row.extend((pen.len() as u32).to_le_bytes());
+            row.extend(pen);
+            native.extend((row.len() as u32).to_le_bytes());
+            native.extend([0, 0, 2, 5]);
+            native.extend(row);
+        }
+        saves.push(save(&mut log, &[(EDITED, &native)])?);
+        assert!(log.pending().is_empty());
+        assert_eq!(
+            log.read("", EDITED, |_| Err(MISSING))?.as_deref(),
+            Some(native.as_slice())
+        );
+        if saves.len() == 12 {
+            earlier = Some((log.pin(), native.clone()));
+        }
+    }
+    assert_eq!(clock, expected_clock);
+    let states = || {
+        log.paths[EDITED]
+            .values()
+            .skip(2)
+            .filter(|row| row.checked_pen.get())
+            .count()
+    };
+    assert_eq!(states(), counts.len() - 1);
+    let edits: Vec<_> = log.paths[EDITED]
+        .values()
+        .map(|row| match &row.data {
+            Change::Native(edit) => edit,
+            _ => panic!("expected native ink"),
+        })
+        .collect();
+    let expected = ink::apply_borrowed(None, &edits).unwrap();
+    assert_eq!(expected.page(), native);
+    let (pin, old) = earlier.unwrap();
+    assert_eq!(log.read(&pin, EDITED, |_| Err(MISSING))?.unwrap(), old);
+    log.cache.borrow_mut().clear();
+    ink::PEN_READS.set(0);
+    assert!(matches!(log.view(EDITED,None)?,delta::Cached::Page(now) if now==expected));
+    if counts[0] == 748 {
+        assert!(
+            ink::PEN_READS.get() < 32,
+            "reparsed the first paste after a signed selection"
+        );
+    }
+
+    // Deliver the last row first. A parsed row never supplies a missing
+    // dependency, and the restart must derive its own proof from scratch.
+    let mut reopened = Log::new(Vault::new(&[1; 16], &[2; 32])?);
+    let last = saves.pop().unwrap();
+    assert!(reopened.receive(&last.save, &last.objects)?);
+    assert!(reopened.pending().iter().any(|k| k == EDITED));
+    for packet in saves {
+        assert!(reopened.receive(&packet.save, &packet.objects)?);
+    }
+    assert!(!reopened.receive(&last.save, &last.objects)?);
+    assert!(reopened.pending().is_empty());
+    assert!(matches!(reopened.view(EDITED,None)?,delta::Cached::Page(now) if now==expected));
+
+    // A real later erase is not another append, even after every preceding
+    // signed span was checked. The earlier pin still owns the erased bytes.
+    let prior = log.pin();
+    assert_eq!(reopened.pin(), prior);
+    let mut data = native.strip_prefix(crate::codec::HEADER).unwrap();
+    let mut last = native.len();
+    while !data.is_empty() {
+        last = native.len() - data.len();
+        crate::codec::read_block(&mut data).unwrap();
+    }
+    let mut tomb = vec![0x1f, 0, 11, 0x2f, 1];
+    write_var(&mut tomb, clock);
+    tomb.extend([0x3f, 1]);
+    write_var(&mut tomb, clock - 1);
+    tomb.extend([0x4f, 0, 0, 0x54, 1, 0, 0, 0]);
+    let mut erased = native[..last].to_vec();
+    erased.extend((tomb.len() as u32).to_le_bytes());
+    erased.extend([0, 0, 2, 5]);
+    erased.extend(tomb);
+    let erased_save = save(&mut log, &[(EDITED, &erased)])?;
+    assert!(reopened.receive(&erased_save.save, &erased_save.objects)?);
+    for peer in [&log, &reopened] {
+        assert!(peer.pending().is_empty());
+        let rows: Vec<_> = peer.paths[EDITED].values().collect();
+        assert!(rows[2..rows.len() - 1]
+            .iter()
+            .all(|row| row.checked_pen.get()));
+        assert!(!rows.last().unwrap().checked_pen.get());
+        let edits: Vec<_> = rows
+            .iter()
+            .map(|row| match &row.data {
+                Change::Native(edit) => edit,
+                _ => panic!("expected signed native erase"),
+            })
+            .collect();
+        ink::PEN_READS.set(0);
+        let after = ink::apply_borrowed(None, &edits).unwrap();
+        assert_eq!(after.page(), erased);
+        let full = ink::PEN_READS.replace(0);
+        peer.cache.borrow_mut().clear();
+        assert!(matches!(peer.view(EDITED,None)?,delta::Cached::Page(now) if now==after));
+        // An erase needs the normal replay. Allow the small opening probe,
+        // but never an extra decoding pass over the large first paste.
+        let reads = ink::PEN_READS.get();
+        assert!(
+            reads <= full + 64,
+            "erase read {reads} pens, full replay {full}"
+        );
+        assert_eq!(
+            peer.read(&prior, EDITED, |_| Err(MISSING))?.unwrap(),
+            native
+        );
+        assert_eq!(peer.read("", EDITED, |_| Err(MISSING))?.unwrap(), erased);
+    }
+    Ok(())
+}

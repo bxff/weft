@@ -1320,6 +1320,223 @@ pub(crate) fn apply_borrowed(
     apply(base, changes.iter().copied(), RangeUse::Display)
 }
 
+// On a plain page, a run of consecutive new pens needs no general scene
+// merge. Use the normal engine for the opening rows (including any author
+// remap), then require its exact dictionary and migration on every suffix.
+// The boolean belongs to ONE immutable signed row. It never certifies its
+// position in a selected history, which we check again on every read.
+pub(crate) fn append_pens<'a>(
+    mut rows: impl Iterator<Item = Option<(&'a NativeChange, &'a std::cell::Cell<bool>)>>,
+) -> Option<NativeCheckpoint> {
+    let (a, _) = rows.next()??;
+    let (b, opening_checked) = rows.next()??;
+    let opening = a.records.bytes.len().checked_add(b.records.bytes.len())?;
+    require(a.initial && !b.initial && b.rules == RULES)?;
+    let plain = |e: &Evidence| {
+        *e == Evidence {
+            clock: e.clock,
+            ..Default::default()
+        }
+    };
+
+    // A large first edit can be the run itself. Resolve the actual initial
+    // page and the first pen normally, including author remaps. Only a
+    // proved chain on that same layer may extend this temporary opening.
+    let mut continuation = None;
+    let first;
+    let start = if opening <= 64 << 10 {
+        b
+    } else {
+        let raw = &b.records.bytes;
+        require(raw.len() <= MAX_BYTES && plain(&b.records.evidence))?;
+        let mut tail = raw.strip_prefix(HEADER)?;
+        require(read_block(&mut tail)?.header[3] == 9 && read_block(&mut tail)?.header[3] == 0)?;
+        let offset = raw.len() - tail.len();
+        let line = read_block(&mut tail)?;
+        require(line.header[3] == 5 && line.extension.is_empty() && !tail.is_empty())?;
+        let n = raw.len() - tail.len();
+        require(a.records.bytes.len() + n <= 64 << 10)?;
+        let names = authors(&raw[..n])?;
+        let (pen, None) = Item::read(line.header, line.payload, &Slots::new(&names, &names)?)?
+        else {
+            return None;
+        };
+        let id = pen.links.id;
+        require(pen.links.right == END && matches!(pen.value, Value::Line(_, t, None) if t == id))?;
+        // This row may be selected as a later suffix in another history.
+        // Its first frame must also be canonical before marking the row.
+        let mut encoded = Writer::default();
+        if !opening_checked.get() {
+            pen.write(&mut encoded);
+        }
+        let exact = opening_checked.get() || encoded.data == raw[offset..n];
+        continuation = Some((tail, names, id, pen.parent, exact));
+        first = NativeChange {
+            rules: RULES,
+            initial: false,
+            records: Records {
+                bytes: raw[..n].to_vec(),
+                evidence: Evidence {
+                    clock: id.1,
+                    ..Default::default()
+                },
+            },
+        };
+        &first
+    };
+    let mut cp = apply_borrowed(None, &[a, start])?;
+    require(
+        cp.rules == CheckpointRules::Original
+            && cp.conversions.is_empty()
+            && plain(&cp.view.evidence),
+    )?;
+    let table = authors(cp.page())?;
+    let slots = Slots::new(&table, &table)?;
+    let mut body = cp.page().strip_prefix(HEADER)?;
+    require(read_block(&mut body)?.header[3] == 9 && read_block(&mut body)?.header[3] == 0)?;
+    let prefix = cp.page().len() - body.len();
+    let page = Page::view(cp.page(), &slots, &table)?;
+    require(
+        page.text.is_none()
+            && page.images.is_empty()
+            && !page.opaque_bytes()
+            && page.unbound.is_empty(),
+    )?;
+    let mut remaining = MAX_RECORDS.checked_sub(page.order.len() + page.layers.len() * 3)?;
+    let (&last, final_pen) = page.items.last()?;
+    let parent = final_pen.parent;
+    require(last.0 != 0 && last.1 == cp.max_clock() && parent.0 == 0 && parent != ROOT)?;
+    let mut prior = END;
+    for (&id, row) in &page.items {
+        if matches!(row.value, Value::Group(_)) && row.parent == ROOT {
+            continue;
+        }
+        require(
+            row.parent == parent
+                && row.links.left == prior
+                && row.links.right == END
+                && row.links.id.1 > prior.1
+                && matches!(row.value, Value::Line(_, time, None) if time == id),
+        )?;
+        prior = id;
+    }
+    require(prior == last)?;
+    drop(page);
+    // Check later edges against the claimed end before rebuilding a large
+    // opening. The opening must still prove that exact end below.
+    let continuation = if let Some((tail, names, id, layer, exact)) = continuation {
+        let map = Slots::new(&names, &table)?;
+        require(map.resolve(id)? == (last, None) && map.resolve(layer)? == (parent, None))?;
+        let clock = b.records.evidence.clock;
+        require(clock > prior.1 && clock < LIMIT)?;
+        remaining = remaining.checked_sub(usize::try_from(clock - prior.1).ok()?)?;
+        prior.1 = clock;
+        Some((tail, map, clock, exact && id == last && layer == parent))
+    } else {
+        None
+    };
+    let mut budget = MAX_INPUT - opening;
+    let mut canonical = Writer::default();
+    let mut spans = Vec::new();
+    let mut size = cp.page().len();
+    for source in rows {
+        let (edit, checked) = source?;
+        let records = &edit.records;
+        let clock = records.evidence.clock;
+        require(
+            edit.rules == RULES
+                && !edit.initial
+                && clock > prior.1
+                && clock < LIMIT
+                && plain(&records.evidence),
+        )?;
+        budget = budget.checked_sub(records.bytes.len())?;
+        remaining = remaining.checked_sub(usize::try_from(clock - prior.1).ok()?)?;
+        let bytes = records.bytes.strip_prefix(&cp.page()[..prefix])?;
+        require(bytes.len() <= MAX_BYTES - size)?;
+        size += bytes.len();
+        spans.push(bytes);
+        let mut data = bytes;
+        if checked.get() {
+            // Revalidate the edge to this selection. No prior samples need
+            // decoding again, even for a large pen in a one-row assignment.
+            let mut first = read_block(&mut data)?.payload;
+            require(slots.key(&mut first, 0x1f)? == parent)?;
+            let edge = Links::read(&mut first, &slots)?;
+            // An opening can begin after a gap or change of author. A
+            // suffix must still be consecutive in this selection.
+            require(edge.left == prior && edge.id == (prior.0, prior.1 + 1))?;
+            prior.1 = clock;
+            continue;
+        }
+        canonical.data.clear();
+        append_run(data, &slots, parent, clock, &mut prior, &mut canonical)?;
+        require(canonical.data == bytes)?;
+        checked.set(true);
+    }
+    // A late non-append must not build and discard another whole page.
+    drop(canonical);
+    let suffix = size - cp.view.bytes.len();
+    if let Some((tail, map, clock, exact)) = continuation {
+        let mut out = Writer {
+            data: std::mem::take(&mut cp.view.bytes),
+            ..Default::default()
+        };
+        if exact && opening_checked.get() {
+            // Every pen in this verified chain uses the same author and
+            // layer. A slot move still requires a rewrite.
+            require(tail.len() <= MAX_BYTES - size)?;
+            out.data.reserve(tail.len() + suffix);
+            out.data.extend_from_slice(tail);
+        } else {
+            let start = out.data.len();
+            let mut cursor = last;
+            append_run(tail, &map, parent, clock, &mut cursor, &mut out)?;
+            if exact && out.data[start..] == *tail {
+                opening_checked.set(true);
+            }
+        }
+        // Remapped author slots can change the encoded length.
+        require(out.data.len() <= MAX_BYTES - suffix)?;
+        cp.view.bytes = out.data;
+    }
+    cp.view.bytes.reserve(suffix);
+    for span in spans {
+        cp.view.bytes.extend_from_slice(span);
+    }
+    cp.view.evidence.clock = prior.1;
+    Some(cp)
+}
+
+fn append_run(
+    mut data: &[u8],
+    slots: &Slots,
+    parent: Key,
+    clock: u64,
+    prior: &mut Key,
+    out: &mut Writer,
+) -> Option<()> {
+    while !data.is_empty() {
+        let block = read_block(&mut data)?;
+        require(block.header[3] == 5 && block.extension.is_empty())?;
+        let (item, missing) = Item::read(block.header, block.payload, slots)?;
+        let next = (prior.0, prior.1 + 1);
+        require(
+            next.1 <= clock
+                && item.parent == parent
+                && item.links.left == *prior
+                && item.links.right == END
+                && item.links.id == next
+                && missing.is_none()
+                && matches!(item.value, Value::Line(_, time, None) if time == next),
+        )?;
+        item.write(out);
+        require(out.data.len() <= MAX_BYTES)?;
+        *prior = next;
+    }
+    require(prior.1 == clock)
+}
+
 fn apply<'a>(
     base: Option<&'a NativeCheckpoint>,
     changes: impl Iterator<Item = &'a NativeChange> + Clone,
