@@ -402,6 +402,8 @@ impl Save {
         )
     }
     fn valid(&self, scope: &str, head: &[u8], body_hash: &str) -> R<()> {
+        #[cfg(all(test, unix, feature = "relay"))]
+        super::ROUTES.set(super::ROUTES.get() + 1);
         if !identifier(scope, 32)
             || !identifier(&self.commitment, 64)
             || !identifier(body_hash, 64)
@@ -508,7 +510,11 @@ impl Save {
         let head = unbase(&self.header, MAX_HEADER)?;
         let scope = hex::encode(vault.scope);
         self.valid(&scope, &head, body_hash)?;
-        let raw = vault.decrypt(Kind::Revision, &head, &self.header_key(&scope))?;
+        self.decrypt_header(vault, &scope, &head)
+    }
+
+    fn decrypt_header(&self, vault: &Vault, scope: &str, head: &[u8]) -> R<Header> {
+        let raw = vault.decrypt(Kind::Revision, head, &self.header_key(scope))?;
         if self.commitment != Vault::id(&raw) {
             return Err(INVALID);
         }
@@ -532,13 +538,53 @@ impl Save {
         fetch: impl FnMut(&str) -> R<Vec<u8>>,
         opening: &mut motion::Opening,
     ) -> R<(Header, Body, Vec<String>)> {
-        let sealed = unbase(&self.body, 4 << 20)?;
-        let h = self.open_header(vault, &Vault::id(&sealed))?;
+        Incoming::from(self).open_with(vault, fetch, opening)
+    }
+}
+
+// A relay verifies routing before following object references. Keep the
+// proof attached to that exact immutable borrow through journal acceptance.
+// Never store it in the mutable public Save or retain another page of bytes.
+pub(crate) struct Incoming<'a> {
+    save: &'a Save,
+    verified_for: Option<&'a str>,
+}
+
+impl<'a> From<&'a Save> for Incoming<'a> {
+    fn from(save: &'a Save) -> Self {
+        Self {
+            save,
+            verified_for: None,
+        }
+    }
+}
+
+impl<'a> Incoming<'a> {
+    pub(crate) fn save(&self) -> &'a Save {
+        self.save
+    }
+
+    pub(super) fn open_with(
+        self,
+        vault: &Vault,
+        fetch: impl FnMut(&str) -> R<Vec<u8>>,
+        opening: &mut motion::Opening,
+    ) -> R<(Header, Body, Vec<String>)> {
+        let save = self.save;
+        let sealed = unbase(&save.body, 4 << 20)?;
+        let scope = hex::encode(vault.scope);
+        let h = match self.verified_for {
+            None => save.open_header(vault, &Vault::id(&sealed))?,
+            Some(bound) if bound == scope => {
+                save.decrypt_header(vault, &scope, &unbase(&save.header, MAX_HEADER)?)?
+            }
+            Some(_) => return Err(INVALID),
+        };
         let (bytes, refs) = unframe_with(
             vault,
-            &self.body_key(&hex::encode(vault.scope)),
+            &save.body_key(&scope),
             &sealed,
-            if h.kind == "edit" { &self.objects } else { &[] },
+            if h.kind == "edit" { &save.objects } else { &[] },
             fetch,
             opening,
         )?;
@@ -556,6 +602,15 @@ impl Save {
     pub(crate) fn legacy_origin(&self, vault: &Vault, objects: &Objects) -> R<[u8; 32]> {
         self.open(vault, objects)?.0.origin.ok_or(INVALID)
     }
+    #[cfg(all(unix, feature = "relay"))]
+    pub(crate) fn routed<'a>(&'a self, scope: &'a str) -> R<Incoming<'a>> {
+        self.verify_route(scope)?;
+        Ok(Incoming {
+            save: self,
+            verified_for: Some(scope),
+        })
+    }
+
     pub fn verify_route(&self, scope: &str) -> R<()> {
         let h = unbase(&self.header, MAX_HEADER)?;
         let body = unbase(&self.body, 4 << 20)?;

@@ -29,7 +29,13 @@ mod shapes;
 mod wire;
 use delta::Change;
 pub use inventory::{includes, missing, Clock, Have, Inventory, MAX_SEQ};
+#[cfg(unix)]
+pub(crate) use wire::Incoming;
 pub use wire::{writer, Checkpoint, Objects, Package, Save};
+#[cfg(all(test, unix, feature = "relay"))]
+thread_local! {
+    pub(crate) static ROUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 type R<T> = Result<T, &'static str>;
 const MISSING: &str = "Missing encrypted object";
@@ -798,14 +804,25 @@ impl Log {
         self.receive_opening(save, fetch, None)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn receive_input(
+        &mut self,
+        input: Incoming<'_>,
+        fetch: impl FnMut(&str) -> R<Vec<u8>>,
+    ) -> R<bool> {
+        self.receive_opening(input, fetch, None)
+    }
+
     // An editor which is about to display a PDF may consume the bytes
     // verified during replay once. A failed receive must discard the output.
-    fn receive_opening(
+    fn receive_opening<'a>(
         &mut self,
-        save: &Save,
+        input: impl Into<wire::Incoming<'a>>,
         mut fetch: impl FnMut(&str) -> R<Vec<u8>>,
         mut pdf: Option<&mut Option<(wire::Chunks, Vec<u8>)>>,
     ) -> R<bool> {
+        let input = input.into();
+        let save = input.save();
         let mut seen = BTreeSet::new();
         let mut left = MAX_OBJECT_BYTES;
         let mut load = |id: &str| {
@@ -825,7 +842,7 @@ impl Log {
             Ok(bytes)
         };
         let mut opening = self.anchor.opening(save.generation);
-        let (head, body, mut refs) = save.open_with(&self.vault, &mut load, &mut opening)?;
+        let (head, body, mut refs) = input.open_with(&self.vault, &mut load, &mut opening)?;
         if let Some(prior) = self.index.get(&save.writer, save.seq) {
             if prior.commitment != save.commitment || prior.signature != save.signature {
                 return Err(REUSE);

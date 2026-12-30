@@ -651,12 +651,13 @@ impl Feed {
             return Err(invalid());
         }
         let mut arrived = Vec::<Have>::new();
+        let mut verified = Vec::with_capacity(saves.len());
         for save in &saves {
             if save.generation > generation || !log::includes(&want, &save.writer, save.seq) {
                 return Err(invalid());
             }
             // Authenticate the bounded object list before following any reference.
-            save.verify_route(&self.live).map_err(io::Error::other)?;
+            verified.push(save.routed(&self.live).map_err(io::Error::other)?);
             log::observe(&mut arrived, &save.writer, save.seq);
             let mut remaining = log::MAX_OBJECT_BYTES;
             for id in &save.objects {
@@ -683,7 +684,7 @@ impl Feed {
         {
             return Err(invalid());
         }
-        disk.with(|j| j.receive_page(&saves, offered.filter(|_| !more)))?;
+        disk.with(|j| j.receive_page(verified, offered.filter(|_| !more)))?;
         Ok(arrived)
     }
 
@@ -1441,6 +1442,7 @@ mod retirement {
             changed["page"]["saves"][0]["signature"] = json!("0".repeat(128));
             for (data, valid) in [(changed, false), (wire, true)] {
                 let snapshot: Snapshot = serde_json::from_value(data)?;
+                log::ROUTES.set(0);
                 let result = feed
                     .receive(
                         want.clone(),
@@ -1452,6 +1454,11 @@ mod retirement {
                     .await;
                 if valid {
                     assert_eq!(result?, want);
+                    assert_eq!(
+                        log::ROUTES.get(),
+                        1,
+                        "the immutable incoming route is authenticated once"
+                    );
                     assert!(receiver.fully_confirmed());
                     assert_eq!(receiver.progress(), before_progress + 1);
                     receiver.confirm(&snapshot.inventory)?;

@@ -482,3 +482,58 @@ fn signed_paste_chain(counts: &[usize], expected_clock: u64) -> R<()> {
     }
     Ok(())
 }
+
+#[cfg(all(unix, feature = "relay"))]
+#[test]
+fn routed_borrow_requires_the_correct_scope_key_and_original_signed_bytes() -> R<()> {
+    let vault = Vault::new(&[1; 16], &[2; 32])?;
+    let mut author = Log::new(vault.clone());
+    let packet = save(&mut author, &[("api/one", b"checked")])?;
+    let scope = author.scope();
+    let entry = &packet.save;
+    assert!(entry.routed(&"03".repeat(16)).is_err());
+    for bad in [
+        Vault::new(&[3; 16], &[2; 32])?,
+        Vault::new(&[1; 16], &[4; 32])?,
+    ] {
+        let mut reader = Log::new(bad);
+        let prior = reader.tag();
+        let input = entry.routed(&scope)?;
+        assert!(reader
+            .receive_input(input, |_| panic!("first open the header"))
+            .is_err());
+        assert_eq!(reader.tag(), prior);
+    }
+
+    let mut raw = Log::new(vault.clone());
+    let mut routed = Log::new(vault.clone());
+    ROUTES.set(0);
+    let input = entry.routed(&scope)?;
+    assert!(routed.receive_input(input, |_| Err(MISSING))?);
+    assert_eq!(ROUTES.get(), 1);
+    assert!(raw.receive(entry, &packet.objects)?);
+    assert_eq!(ROUTES.get(), 2, "the public SDK always verifies");
+    assert_eq!(routed.tag(), raw.tag());
+    assert_eq!(routed.state_hash()?, raw.state_hash()?);
+    assert!(!routed.receive_input(entry.routed(&scope)?, |_| Err(MISSING))?);
+
+    // There is no proof attached to a mutated Save or a detached copy.
+    for damage in 0..5 {
+        let mut forged = entry.clone();
+        match damage {
+            0 => forged.signature = "0".repeat(128),
+            1 => forged.seal = "0".repeat(128),
+            2 => forged.seq += 1,
+            3 => forged.objects.push("a".repeat(64)),
+            _ => forged.body = forged.header.clone(),
+        }
+        assert!(forged.routed(&scope).is_err());
+        let mut sdk = Log::new(vault.clone());
+        let prior = sdk.tag();
+        assert!(sdk
+            .receive_with(&forged, |_| panic!("unauthenticated object fetch"))
+            .is_err());
+        assert_eq!(sdk.tag(), prior);
+    }
+    Ok(())
+}

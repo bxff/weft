@@ -900,8 +900,14 @@ impl Journal {
             .map_err(io::Error::other)
     }
 
-    fn write(&mut self, save: &Save, objects: &Objects) -> io::Result<bool> {
+    fn write<'a>(
+        &mut self,
+        input: impl Into<log::Incoming<'a>>,
+        objects: &Objects,
+    ) -> io::Result<bool> {
         self.check_root()?;
+        let input = input.into();
+        let save = input.save();
         if save.objects.len() > 4096 || objects.len() > save.objects.len() {
             return Err(invalid());
         }
@@ -913,7 +919,7 @@ impl Journal {
             remaining = remaining.checked_sub(bytes.len()).ok_or_else(invalid)?;
             self.disk.stage(id, bytes)?;
         }
-        let fresh = match self.log.receive_with(save, |id| match objects.get(id) {
+        let fresh = match self.log.receive_input(input, |id| match objects.get(id) {
             Some(bytes) => Ok(bytes.clone()),
             None => self.disk.fetch(id),
         }) {
@@ -1013,9 +1019,9 @@ impl Journal {
     /// Group a verified relay page under a single durable boundary. A
     /// malformed tail cannot discard the preceding complete saves.
     #[cfg(feature = "relay")]
-    pub(crate) fn receive_page(
+    pub(crate) fn receive_page<'a>(
         &mut self,
-        saves: &[Save],
+        saves: impl IntoIterator<Item = impl Into<log::Incoming<'a>>>,
         offered: Option<&Inventory>,
     ) -> io::Result<()> {
         let mut changed = false;
