@@ -16,6 +16,11 @@ mod page_catalogue;
 mod qt_lock;
 pub(crate) use page_catalogue::Swap;
 
+#[cfg(all(test, target_os = "linux"))]
+tokio::task_local! {
+    pub(crate) static TEST_EDITOR_LOCKS: (PathBuf, Arc<tokio::sync::Notify>);
+}
+
 pub(crate) enum Ancestor {
     Live,
     Trash,
@@ -481,6 +486,15 @@ impl Store {
     pub(crate) fn with_editor_page_locks(mut self) -> Self {
         self.editor_page_locks = true;
         self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn yield_to_editor(&self) {
+        if self.editor_page_locks {
+            // If Weft reacquires immediately, the editor retries about
+            // 100 ms later. Give it the first turn without holding a lock.
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
     }
 
     #[cfg(target_os = "linux")]
