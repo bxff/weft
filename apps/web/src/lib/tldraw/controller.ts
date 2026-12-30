@@ -2169,11 +2169,25 @@ export class StudioController {
                 if (replacements.size) this.rebindNative(replacements)
                 for (const id of projected) this.projectedShapeIds.add(id)
                 const accepted = this.session.currentOverlay
+                // Collect only the submitted shapes. A missing shape may have
+                // lost to a tombstone, so stop only once every ID is present.
+                const byId = new Map<string, OverlayShape | null>()
+                for (const op of ops) {
+                    if (op.type === 'upsert-shape') byId.set(op.shape.shapeId, null)
+                    if (op.type === 'remove-shape') byId.set(op.shapeId, null)
+                }
+                let remaining = byId.size
+                if (remaining) for (const shape of accepted.shapes) {
+                    const id = shape.shapeId
+                    if (byId.get(id) !== null) continue
+                    byId.set(id, shape)
+                    if (!--remaining) break
+                }
                 const wonByPeer = ops.some(op => {
                     if (op.type !== 'upsert-shape' && op.type !== 'remove-shape') return false
                     const id = op.type === 'upsert-shape' ? op.shape.shapeId : op.shapeId
                     const submitted = op.type === 'upsert-shape' ? op.shape.version : op.version
-                    const shape = accepted.shapes.find(candidate => candidate.shapeId === id)
+                    const shape = byId.get(id)
                     const winner = shape?.version ?? accepted.tombstones?.[id]
                     return winner && (winner.ts > submitted.ts ||
                         (winner.ts === submitted.ts && winner.actor > submitted.actor))
@@ -2183,7 +2197,7 @@ export class StudioController {
                 else for (const op of ops) {
                     // Avoid walking the page on every stroke when all layers are visible.
                     if (op.type === 'upsert-shape' && op.layer) {
-                        const layer = accepted.shapes.find(s => s.shapeId === op.shape.shapeId)?.layer
+                        const layer = byId.get(op.shape.shapeId)?.layer
                         if (layer) this.overlayLayers.set(op.shape.shapeId, layer)
                     }
                 }

@@ -12,6 +12,28 @@ function upsert(shapeId: string, version: OpVersion, tag = version.ts): OverlayS
         rendered: [], state: 'live', renderRevision: 'rev-' + shapeId + '-' + tag }
 }
 
+test('batch indexing rejects a corrupt duplicate ID instead of dropping one shape', () => {
+    const a = upsert('shape:a', { ts: 1, actor: 'a' })
+    const other = upsert('shape:a', { ts: 2, actor: 'b' })
+    const overlay = { shapes: [a, other] }
+    const before = structuredClone(overlay)
+    expect(() => applyOps(RmDocument.empty(AUTHOR), overlay, [
+        { type: 'set-opacity', shapeId: 'shape:a', opacity: 0.5, version: { ts: 3, actor: 'b' } },
+        { type: 'remove-shape', shapeId: 'shape:missing', version: { ts: 4, actor: 'b' } },
+    ], { authorUuid: AUTHOR })).toThrow('Duplicate canvas shape')
+    expect(overlay).toEqual(before)
+})
+
+test('one missing delete cannot splice out the last live shape', () => {
+    const doc = RmDocument.empty(AUTHOR)
+    const live = upsert('shape:a', { ts: 1, actor: 'a' })
+    const overlay: OverlayDocument = { shapes: [live] }
+    const version = { ts: 3, actor: 'a' }
+    applyOps(doc, overlay, [{ type: 'remove-shape', shapeId: 'shape:b', version }], { authorUuid: AUTHOR })
+    expect(overlay.shapes).toEqual([live])
+    expect(overlay.tombstones?.['shape:b']).toEqual(version)
+})
+
 function del(id: string, version: OpVersion) {
     return { id, version }
 }
@@ -258,4 +280,53 @@ test('a same-value explicit reset fences late opacity while an identical project
     const after = structuredClone(overlay)
     project(1)
     expect(overlay).toEqual(after)
+})
+
+test('a many-path paste does not rescan the old overlay for each new path', () => {
+    let reads = 0
+    const version = { ts: 1, actor: 'a' }
+    const ids = Array.from({ length: 96 }, (_, i) => 'shape:' + i)
+    const overlay: OverlayDocument = { shapes: ids.map(id => ({
+        ...upsert(id, version), get shapeId() { reads++; return id },
+    })) }
+    const pasted = ids.map(id => id + '-copy')
+    applyOps(RmDocument.empty(AUTHOR), overlay, pasted.map(id => ({
+        type: 'upsert-shape', shape: upsert(id, version), parts: [],
+    })), { authorUuid: AUTHOR })
+    expect(reads).toBeLessThan(ids.length * 5)
+    expect(overlay.shapes.map(s => s.shapeId)).toEqual([...ids, ...pasted])
+})
+
+test('one edit sees earlier replacements, removals and recreations in order', () => {
+    const put = (id: string, ts: number) => ({
+        type: 'upsert-shape' as const, shape: upsert(id, { ts, actor: 'a' }), parts: [],
+    })
+    const ops = [
+        put('shape:a', 1), put('shape:b', 1), put('shape:a', 2),
+        { type: 'set-opacity' as const, shapeId: 'shape:b', opacity: 0.5, version: { ts: 2, actor: 'a' } },
+        { type: 'remove-shape' as const, shapeId: 'shape:a', version: { ts: 4, actor: 'b' } },
+        put('shape:a', 3), put('shape:c', 1), put('shape:a', 5), put('shape:b', 3),
+    ]
+    const doc = RmDocument.empty(AUTHOR)
+    const sequential: OverlayDocument = { shapes: [] }, together: OverlayDocument = { shapes: [] }
+    const samePage = RmDocument.parse(doc.serialize())
+    for (const op of ops) applyOps(doc, sequential, [op], { authorUuid: AUTHOR })
+    applyOps(samePage, together, ops, { authorUuid: AUTHOR })
+    expect(together.shapes.map(s => s.shapeId)).toEqual(['shape:b', 'shape:c', 'shape:a'])
+    expect(together).toEqual(sequential)
+    expect(samePage.serialize()).toEqual(doc.serialize())
+})
+
+test('changing opacity does not copy every other shape on the page', () => {
+    const version = { ts: 1, actor: 'a' }
+    const overlay: OverlayDocument = { shapes: [upsert('shape:a', version), upsert('shape:b', version)] }
+    let reads = 0
+    const other = overlay.shapes[1]
+    Object.defineProperty(overlay.shapes, 1, { get() { reads++; return other } })
+    applyOps(RmDocument.empty(AUTHOR), overlay, [{
+        type: 'set-opacity', shapeId: 'shape:a', opacity: 0.5, version: { ts: 2, actor: 'a' },
+    }], { authorUuid: AUTHOR })
+    expect(reads).toBe(0)
+    expect(overlay.shapes[0]!.opacity).toBe(0.5)
+    expect(overlay.shapes[1]).toBe(other)
 })
