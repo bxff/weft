@@ -330,9 +330,10 @@
 
     let pdf = new NotebookPdf()
     let background: { stop: AbortController; task: Promise<void>; pass: SyncPass | undefined } | undefined
+    let pendingDirectory = false
     let pendingPage: Session['book'] | true | undefined
     let nextPageProbe = 0
-    let readDuringDrain: (() => void) | undefined
+    let onPageHint: (() => void) | undefined
     let drainFirst = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let due = 0
@@ -366,12 +367,15 @@
         // before choosing a prefix for the next network request.
         if (pendingPage !== true) pendingPage = live ?? true
         nextPageProbe = 0
-        readDuringDrain?.()
+        onPageHint?.()
     }
 
     $effect(() => {
         if (!listen || !library) return
-        const close = watchChanges([library.events(access.scope.key)], access.signal, () => hint(), live => {
+        const close = watchChanges([library.events(access.scope.key)], access.signal, () => {
+            pendingDirectory = true
+            hint()
+        }, live => {
             directoryLive = live
             if (!live) schedule()
         })
@@ -434,6 +438,7 @@
         connected = navigator.onLine
         const signal = pass?.signal ?? stop
         const open = library
+        pendingDirectory = false
         const hinted = pendingPage
         if (!drainFirst) pendingPage = undefined
         const current = () => !signal.aborted && access.current() && open === library
@@ -462,6 +467,15 @@
             const reader = foreground ? {
                 document: foreground.document, book: foreground.book,
                 hinted: hinted === foreground.book && listen && !document.hidden,
+                onHint(start: () => void) {
+                    const wake = () => {
+                        if (pendingPage !== foreground.book || !listen || document.hidden || !current()) return
+                        this.hinted = true
+                        start()
+                    }
+                    onPageHint = wake
+                    return () => { if (onPageHint === wake) onPageHint = undefined }
+                },
                 onRead: async (changed: boolean) => {
                     if (!current() || session !== foreground || !watchedBook || branch) return
                     if (changed) await exchange(signal, 'pulled')
@@ -480,6 +494,12 @@
             }
             probing = false
             if (!current()) return
+            // A newer directory hint can mean pause or Trash. Its scheduled
+            // pass must check policy before using the new notebook contents.
+            if (probe?.hinted && pendingDirectory) {
+                pendingPage = undefined
+                return
+            }
             // History, Trash and Branches suspend this canvas. Keep its
             // session reserved below while unrelated saves still drain.
             if (!drainOnly && watchedBook && session) {
@@ -541,19 +561,19 @@
                     again = false
                     reading = read().catch(cause => { readFailure = cause }).finally(() => {
                         reading = undefined
-                        if (readDuringDrain !== readHint) return
+                        if (onPageHint !== readHint) return
                         // A failed or ineligible probe leaves the full check
                         // pending. Do not retry it on every further stroke.
-                        if (!received) readDuringDrain = undefined
+                        if (!received) onPageHint = undefined
                         else if (again) readHint?.()
                     })
                 }, editWake)
             } : undefined
-            readDuringDrain = readHint
+            onPageHint = readHint
             if (pendingPage) readHint?.()
             const retrying = await open.resumeEdits(signal, session, true).finally(async () => {
                 clearTimeout(delay)
-                if (readDuringDrain === readHint) readDuringDrain = undefined
+                if (onPageHint === readHint) onPageHint = undefined
                 await reading
             })
             if (!current()) return

@@ -1080,33 +1080,41 @@ export class Library {
         return read(tip)
     }
 
-    async refresh(signal?: AbortSignal, editor?: ActiveEditor & { hinted?: boolean; onRead(changed: boolean): Promise<void> }) {
+    async refresh(signal?: AbortSignal, editor?: ActiveEditor & {
+        hinted?: boolean
+        onHint?(start: () => void): () => void
+        onRead(changed: boolean): Promise<void>
+    }) {
         if (!editor) return this.#refreshListing(signal)
         const onRace = this.foregroundRead(editor, signal)
-        if (!editor.hinted || !signal) return this.#refreshListing(signal, undefined, onRace)
+        if (!signal || !editor.hinted && !editor.onHint) return this.#refreshListing(signal, undefined, onRace)
 
-        // Start only a GET while the current directory is still selected.
-        // Any change of policy owns its own fresh read, including a window
-        // race that invokes the read-only callback before refresh returns.
+        // A notebook hint may arrive during a directory-only check. Prepare
+        // at most one GET, then require the same registration and full policy
+        // on the verified listing, even if a visit changed its revision.
         const { eligible, session } = this.#foreground(editor, signal)
-        const tip = session.tip
-        const cancel = editor.book.main.prepareRead(signal, () => {
+        const allowed = () => {
             const entry = eligible()
-            return !!entry?.book && session.tip === tip && session.root.directoryHead(tip) === tip &&
+            return !!entry?.book && session.root.directoryHead(session.tip) === session.tip &&
                 editor.book.coversProof(session.proof) &&
                 editor.book.covers(entry.book.revision, entry.indexed ?? entry.book.revision)
-        })
+        }
+        let cancel: (() => void) | undefined
+        const prepare = () => { cancel ??= editor.book.main.prepareRead(signal, allowed) }
+        const stop = editor.hinted ? undefined : editor.onHint?.(prepare)
+        if (editor.hinted) prepare()
         try {
             const changed = await this.#refreshListing(signal, undefined, async () => {
+                stop?.()
                 cancel?.()
                 await onRace()
             })
-            if (changed && (session.tip !== tip || !eligible())) cancel?.()
+            if (changed && cancel && !eligible()) cancel()
             return changed
         } catch (error) {
             cancel?.()
             throw error
-        }
+        } finally { stop?.() }
     }
 
     // Pin the original registration. Directory races and slow sibling
