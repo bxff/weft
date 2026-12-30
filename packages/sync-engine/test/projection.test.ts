@@ -498,3 +498,70 @@ test.each([false, true])('fresh shape batches match serial allocation (reserved 
     expect(candidateOverlay).toEqual(controlOverlay)
     expect(candidate.serialize()).toEqual(control.serialize())
 })
+
+test('a selection move shares one native frontier and preserves each moved stroke', () => {
+    const count = 64
+    const ids = Array.from({ length: count }, (_, i) => 'shape:' + i)
+    const { doc, overlay } = produce(ids.map(id => shapeOp(id)))
+    const control = RmDocument.parse(doc.serialize())
+    const expected = structuredClone(overlay)
+    const actor = '22100000-0000-4000-a000-000000000007'
+    const options = { authorUuid: actor, clockFloor: 900 }
+    const moves = ids.map(id => shapeOp(id, 1, 1, 7))
+    // A missing opacity target does nothing. This mixed batch goes through
+    // ordinary per-shape allocation while keeping the same final paint pass.
+    applyOps(control, expected, [
+        ...moves, { type: 'set-opacity', shapeId: 'absent', opacity: 1, version: { actor, ts: 1 } },
+    ], options)
+    const clocks = spyOn(doc, 'maxClock')
+    const parents = spyOn(doc, 'defaultLayerId')
+    const frontiers = spyOn(doc, 'appendFrontier')
+    const authors = spyOn(doc, 'authorTable')
+    applyOps(doc, overlay, moves, options)
+    expect(doc.serialize()).toEqual(control.serialize())
+    expect(overlay).toEqual(expected)
+    const reopened = RmDocument.parse(doc.serialize())
+    const references = overlay.shapes.flatMap(s => s.rendered.flatMap(p => p.items))
+    expect(references).toEqual(ids.map((_, i) => ({ authorUuid: actor, clock: 901 + i })))
+    expect(liveKeys(reopened)).toEqual(references.map(r => r.authorUuid + ':' + r.clock))
+    const live = reopened.blocks.filter(b => b.type === 'sceneLineItem' && !b.deletedLength)
+    expect(live.every(b => b.type === 'sceneLineItem' && b.line?.points[0]?.x === 17)).toBe(true)
+    expect(clocks.mock.calls.length).toBeLessThanOrEqual(2)
+    expect(frontiers).toHaveBeenCalledTimes(1)
+    expect(parents).toHaveBeenCalledTimes(1)
+    expect(authors.mock.calls.length).toBeLessThan(12)
+})
+
+test('a drag preserves an inherited upper layer and the new writer through repeated replacements', () => {
+    const doc = base()
+    const upper = doc.createLayer('Upper', { authorUuid: AUTHOR })
+    const old = shapeOp('upper')
+    if (old.type !== 'upsert-shape') throw Error('Expected projection')
+    old.layer = new RefResolver(doc).toLayerRef(upper)!
+    const overlay: OverlayDocument = { shapes: [] }
+    applyOps(doc, overlay, [old, shapeOp('lower')], { authorUuid: AUTHOR })
+    const control = RmDocument.parse(doc.serialize())
+    const expected = structuredClone(overlay)
+    const actor = '22100000-0000-4000-a000-000000000007'
+    const options = { authorUuid: actor }
+    // The first edit is stale, then the two inherited destinations alternate.
+    const moves = [shapeOp('upper'), shapeOp('lower', 1, 1, 1), shapeOp('upper', 1, 1, 2),
+        shapeOp('lower', 1, 1, 3), shapeOp('upper', 1, 1, 4)]
+    applyOps(control, expected, [...moves,
+        { type: 'set-opacity', shapeId: 'missing', opacity: 1, version: { actor, ts: 1 } }], options)
+    const frontiers = spyOn(doc, 'appendFrontier')
+    applyOps(doc, overlay, moves, options)
+    expect(doc.serialize()).toEqual(control.serialize())
+    expect(overlay).toEqual(expected)
+    expect(frontiers).toHaveBeenCalledTimes(2)
+    const reopened = RmDocument.parse(doc.serialize())
+    expect(liveKeys(reopened)).toHaveLength(2)
+    for (const shape of overlay.shapes) {
+        const ref = shape.rendered[0]!.items[0]!
+        expect(ref.authorUuid).toBe(actor)
+        const id = new RefResolver(reopened).toId(ref)!
+        const block = reopened.findLineItem(id)!
+        expect(block.deletedLength).toBe(0)
+        expect(block.parentId).toEqual(shape.shapeId === 'upper' ? upper : reopened.defaultLayerId())
+    }
+})

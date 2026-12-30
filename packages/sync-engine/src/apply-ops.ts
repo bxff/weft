@@ -243,17 +243,11 @@ export function applyOps(
         op.type === 'insert-image') && !op.layer && !('onNewLayer' in op && op.onNewLayer))
     const parent = usesDefault ? doc.defaultLayerId() : null
     if (parent) layerIdToRef(doc, parent)
-    if (ops.length > 1 && parent) {
-        const existing = new Set(overlay.shapes.map((shape) => shape.shapeId))
-        const freshShapes = ops.every((op) => {
-            if (op.type !== 'upsert-shape' || op.layer || existing.has(op.shape.shapeId)) return false
-            existing.add(op.shape.shapeId)
-            return true
-        })
-        if (freshShapes) {
-            return doc.withLineAppender(opts.authorUuid, (_append, appendBatch) =>
-                applyLocalOps(doc, overlay, ops, opts, (lines) => appendBatch(lines, parent)))
-        }
+    // A projection run only appends lines and tombstones prior items.
+    // Keep each shape's existing layer and its own file-order frontier.
+    if (ops.length > 1 && parent && ops.every(op => op.type === 'upsert-shape' && !op.layer)) {
+        return doc.withLineAppender(opts.authorUuid, (_, append) =>
+            applyLocalOps(doc, overlay, ops, opts, { parent, append }))
     }
     return applyLocalOps(doc, overlay, ops, opts)
 }
@@ -443,8 +437,9 @@ function applyLocalOps(
     overlay: OverlayDocument,
     ops: LocalOp[],
     opts: ApplyOptions,
-    appendFresh?: (lines: Line[]) => SceneLineItemBlock[],
+    batch?: { parent: CrdtId; append: (lines: Line[], parent: CrdtId) => SceneLineItemBlock[] },
 ): ApplyResult {
+    let batchRefs: RefResolver | undefined
     const result: ApplyResult = {}
     let newLayer: CrdtId | undefined
     const paint = new PaintEdit()
@@ -563,9 +558,9 @@ function applyLocalOps(
                 //     strokes actually move).
                 const reused = new Map<string, RenderedPart>()
                 if (existing && existing.state !== 'detached') {
-                    const resolver = new RefResolver(doc)
+                    const resolver = batchRefs ?? new RefResolver(doc)
                     const incoming = new Map(op.parts.map(p => [p.partKey, p]))
-                    const targetParent = parentId ?? doc.defaultLayerId()
+                    const targetParent = parentId ?? batch?.parent ?? doc.defaultLayerId()
                     for (const part of existing.rendered) {
                         if (part.contentHash === undefined) continue
                         const next = incoming.get(part.partKey)
@@ -639,11 +634,14 @@ function applyLocalOps(
                     moveId: null,
                     points: stroke.points,
                 }))
-                const blocks = appendFresh ? appendFresh(lines) : doc.appendLines(lines, {
+                const blocks = batch ? batch.append(lines, parentId ?? batch.parent) : doc.appendLines(lines, {
                     authorUuid: opts.authorUuid, ...(parentId ? { parentId } : {}),
                 })
                 for (const block of blocks) items.added(block)
-                const resolver = new RefResolver(doc) // author table stable post-append
+                // The first real append can register this writer. Only then
+                // is its slot stable for the rest of the projection run.
+                const resolver = batchRefs ?? new RefResolver(doc)
+                if (batch && blocks.length) batchRefs = resolver
                 if (existing) {
                     // Native Undo can free a clock still named by the old overlay.
                     const firstNew = blocks[0]?.itemId.part2 ?? Infinity
