@@ -905,6 +905,10 @@ impl Notebook {
             }
             #[cfg(test)]
             exit_after("reload");
+            // The installed page is already durable. Let the reader take
+            // the notebook lock before we reacquire it to prove the receipt.
+            #[cfg(target_os = "linux")]
+            store.yield_to_editor().await;
         }
         let signalled = state.dbus.is_some() && !paths.is_empty();
         let _lock = confirm_reload(signalled, || {

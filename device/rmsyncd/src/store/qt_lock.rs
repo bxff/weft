@@ -24,6 +24,16 @@ impl NotebookLocks {
                 "invalid native notebook ID",
             ));
         }
+        #[cfg(test)]
+        if let Ok(paths) = super::TEST_EDITOR_LOCKS.try_with(|(dir, attempted)| {
+            attempted.notify_waiters();
+            [
+                dir.join(format!("{doc}.lock")),
+                dir.join("library-enumeration.lock"),
+            ]
+        }) {
+            return Ok(paths);
+        }
         Ok([
             Path::new("/tmp").join(format!("{doc}.lock")),
             PathBuf::from("/tmp/library-enumeration.lock"),

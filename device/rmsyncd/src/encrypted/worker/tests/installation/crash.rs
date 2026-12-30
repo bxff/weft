@@ -419,5 +419,224 @@ async fn replay(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pen_during_reload_survives_an_unconfirmed_receipt() -> io::Result<()> {
+    let Some(mut probe) = ReloadProbe::start().await else {
+        return Ok(());
+    };
+    let cuts = recordings();
+    let base = ink::native_apply(None, &[ink::native_changes(None, cuts[0]).unwrap()]).unwrap();
+    let mut f = Fixture::with_install("notebook", base.page(), cuts[1], None)?;
+    f.state.dbus = Some(probe.bus());
+    let store = f.state.store.clone();
+    let path = f.page();
+    let tree_path = store.xochitl_dir.join(".tree");
+    fs::write(&tree_path, tree(base.page()))?;
+    // Replay the next real pen in the installed slot table.
+    let initial = ink::native_changes(None, &f.projection).unwrap();
+    let delta = ink::native_changes(Some(&f.projection), cuts[2]).unwrap();
+    let pen = ink::native_apply(None, &[initial, delta]).unwrap();
+    let lock = store.xochitl_dir.join(format!("{DOC}.lock"));
+    let (delivery, count) = {
+        let log = f.book.journal.lock().unwrap();
+        let count = log.ids().len();
+        (log.delivery(WRITER, false)?.unwrap(), count)
+    };
+    {
+        let journal = f.book.journal.clone();
+        let locked = Arc::new(tokio::sync::Notify::new());
+        let ready = locked.clone();
+        let held = lock.clone();
+        let hook = move |at: &str| {
+            if at == "reload" {
+                fs::write(&held, []).unwrap();
+                ready.notify_one();
+            }
+        };
+        let mut worker = Worker::default();
+        let install = delivery::EDIT_DURING_INSTALL.scope(Box::new(hook), f.step(&mut worker));
+        tokio::pin!(install);
+        // Stop polling A at its first wait after the signal. No timed race.
+        tokio::select! {
+            biased;
+            result = &mut install => panic!("receipt ran through a live writer: {result:?}"),
+            _ = locked.notified() => ()
+        }
+        probe.expect(DOC, &[&format!("{DOC}/{PAGE}.rm")]).await;
+        assert!(journal.try_lock().unwrap().delivery(WRITER, true)?.as_ref() == Some(&delivery));
+        assert!(store.page_lock(DOC, PAGE).await.try_lock().is_ok());
+
+        // B also needs the shared tree lock to certify a page.
+        let other = "00000000-1111-2222-3333-444444444446";
+        fs::create_dir(store.xochitl_dir.join(other))?;
+        fs::write(store.page_path(other, PAGE), cuts[0])?;
+        timeout(
+            Duration::from_secs(2),
+            store.certify_page_for_refresh(
+                other,
+                PAGE,
+                &[],
+                &crate::store::sha256_hex(cuts[0]),
+                |_, _| unreachable!(),
+                || Ok(()),
+            ),
+        )
+        .await??;
+        fs::write(&path, pen.page())?;
+        fs::remove_file(lock)?;
+        install.await.unwrap_err();
+        probe.silent().await;
+    }
+    let Fixture {
+        _temp: keep,
+        book,
+        projection,
+        ..
+    } = f;
+    drop(book);
+    let root = keep.path().canonicalize()?;
+    {
+        let log = open(&root)?;
+        assert!(log.delivery(WRITER, true)?.as_ref() == Some(&delivery));
+        assert_eq!(log.head(WRITER).as_ref(), Some(&delivery.parent));
+        assert_eq!(log.ids().len(), count);
+        assert!(fs::read(&path)? == pen.page());
+        assert_eq!(fs::read(&tree_path)?, tree(&projection));
+    }
+    // Reopen all state from disk. No reload over the editor's new stroke.
+    advance(&root, Some(probe.bus())).await?;
+    probe.silent().await;
+    let log = open(&root)?;
+    assert!(log.delivery(WRITER, true)?.is_none());
+    assert_eq!(log.ids().len(), count + 1);
+    assert!(drawing(&log.read("", &format!("{PAGE}/ink"))?.unwrap()) == drawing(cuts[2]));
+    assert!(fs::read(&path)? == pen.page());
+    assert_eq!(fs::read(&tree_path)?, tree(pen.page()));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editor_can_take_the_native_lock_before_reload_confirmation() -> io::Result<()> {
+    let Some(mut probe) = ReloadProbe::start().await else {
+        return Ok(());
+    };
+    let locks = tempfile::tempdir()?;
+    let attempted = Arc::new(tokio::sync::Notify::new());
+    crate::store::TEST_EDITOR_LOCKS
+        .scope((locks.path().to_owned(), attempted.clone()), async {
+            let mut f = Fixture::new()?;
+            f.state.dbus = Some(probe.bus());
+            f.state.store = f.state.store.with_editor_page_locks();
+            let store = f.state.store.clone();
+            let journal = f.book.journal.clone();
+            let signal = Arc::new(tokio::sync::Notify::new());
+            let emitted = signal.clone();
+            let hook = move |at: &str| {
+                if at == "reload" {
+                    emitted.notify_one();
+                }
+            };
+            let mut worker = Worker::default();
+            let install = delivery::EDIT_DURING_INSTALL.scope(Box::new(hook), f.step(&mut worker));
+            tokio::pin!(install);
+            // No editor lock or writer marker yet. Without a handoff the old
+            // worker reclaims both locks and finishes the receipt in this poll.
+            tokio::select! {
+                biased;
+                result = &mut install => panic!("receipt ran ahead of editor: {result:?}"),
+                _ = signal.notified() => ()
+            }
+            let editor = store.lock_editor_page(DOC)?.unwrap();
+            assert!(locks.path().join(format!("{DOC}.lock")).is_file());
+            assert!(locks.path().join("library-enumeration.lock").is_file());
+            probe.expect(DOC, &[&format!("{DOC}/{PAGE}.rm")]).await;
+            // Observe a genuine lock attempt after the editor took both locks.
+            // Only the first poll back into WouldBlock can give control back.
+            let retry = attempted.notified();
+            tokio::pin!(retry);
+            retry.as_mut().enable();
+            tokio::select! {
+                biased;
+                result = &mut install => panic!("receipt ran through the editor lock: {result:?}"),
+                observed = timeout(Duration::from_secs(2), retry) => observed?
+            }
+            editor.verify()?;
+            assert!(journal
+                .try_lock()
+                .unwrap()
+                .delivery(WRITER, true)?
+                .is_some());
+            drop(editor);
+            install.await?;
+            probe.silent().await;
+            assert!(journal
+                .try_lock()
+                .unwrap()
+                .delivery(WRITER, true)?
+                .is_none());
+            assert!(fs::read_dir(locks.path())?.next().is_none());
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_confirmed_tip_during_reload_keeps_its_own_install() -> io::Result<()> {
+    let Some(mut probe) = ReloadProbe::start().await else {
+        return Ok(());
+    };
+    let cuts = recordings();
+    let base = ink::native_apply(None, &[ink::native_changes(None, cuts[0]).unwrap()]).unwrap();
+    let mut f = Fixture::with_install("notebook", base.page(), cuts[1], None)?;
+    f.state.dbus = Some(probe.bus());
+    let signal = f.signal.clone();
+    let journal = f.book.journal.clone();
+    let (first, n) = {
+        let log = journal.lock().unwrap();
+        let count = log.ids().len();
+        (log.head(LIVE).unwrap(), count)
+    };
+    let next = cuts[2];
+    let hook = move |point: &str| {
+        if point == "reload" {
+            let mut log = journal.try_lock().unwrap();
+            assert!(log.delivery(WRITER, true).unwrap().is_some());
+            log.capture(
+                LIVE,
+                [Ok((format!("{PAGE}/ink"), next.to_vec()))],
+                || Ok(()),
+            )
+            .unwrap();
+            let inventory = log.inventory();
+            log.confirm(&inventory).unwrap();
+            signal.received.notify_one();
+        }
+    };
+    let mut worker = Worker::default();
+    delivery::EDIT_DURING_INSTALL
+        .scope(Box::new(hook), f.step(&mut worker))
+        .await?;
+    let name = format!("{DOC}/{PAGE}.rm");
+    probe.expect(DOC, &[&name]).await;
+    assert!(fs::read(f.page())? == f.projection);
+    {
+        let log = f.book.journal.lock().unwrap();
+        assert_eq!(log.head(WRITER), Some(first));
+        assert!(log.needs_install(WRITER));
+    }
+    timeout(Duration::from_secs(2), worker.wait(&f.signal)).await?;
+    f.step(&mut worker).await?;
+    probe.expect(DOC, &[&name]).await;
+    f.step(&mut worker).await?;
+    probe.silent().await;
+    let log = f.book.journal.lock().unwrap();
+    assert_eq!(log.ids().len(), n + 1);
+    assert_eq!(log.head(WRITER), log.head(LIVE));
+    assert!(!log.needs_install(WRITER));
+    assert!(drawing(&fs::read(f.page())?) == drawing(next));
+    Ok(())
+}
+
 mod index;
 pub(super) use index::exercise as indexed_restart;
