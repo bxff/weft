@@ -1547,6 +1547,11 @@
         let complete = false, failure: unknown
         await run(async () => {
             const book = session!.book
+            if (mode() !== 'local' && await library!.refreshPendingDirectory(access.signal)) {
+                if (!access.current() || session?.book !== book) return
+                list()
+                if (!active || active.availability) return
+            }
             const manager = await branchManager()
             try { await work(manager) } catch (cause) { failure = cause }
             if (!access.current() || session?.book !== book) return

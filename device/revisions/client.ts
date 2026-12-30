@@ -335,7 +335,6 @@ function sameRegistration(before: Entry | undefined, after: Entry) {
         before.book.revision === after.book.revision
 }
 
-const guard = Symbol()
 const sharedTemplates = Symbol()
 
 // Only direct exclusions belong in the encrypted directory. Rust computes
@@ -815,7 +814,6 @@ export class Library {
             try {
                 await this.#save(tip, entries.map(entry => changes.has(entry)
                     ? { ...entry, metadata: changes.get(entry)! } : entry), undefined, signal)
-                this.#directoryChanged = true
             } catch (error) {
                 signal.throwIfAborted()
                 if ((error as { status?: number })?.status !== 412) throw error
@@ -828,6 +826,10 @@ export class Library {
                 if (this.#current.tip === tip) throw error
                 await this.#checkWindow(undefined, signal)
                 return this.#flushActivity(signal, new Map(selected.map(entry => [entry.document, entry])))
+            } finally {
+                // The relay may have accepted this visit before a foreground
+                // action interrupted its response or the new local listing.
+                this.#directoryChanged = true
             }
         }
         // A second tab can finish the upload or open the same item again
@@ -1227,6 +1229,11 @@ export class Library {
     get id() { return this.#current.key.library }
     get directoryRevision() { return this.#current.tip }
     events(account: string) { return this.#current.root.main.events(account) }
+
+    refreshPendingDirectory(signal: AbortSignal) {
+        const { root, tip } = this.#current
+        return this.#directoryChanged || root.directoryHead(tip) !== tip ? this.refresh(signal) : false
+    }
 
     get keyFile() {
         const { key, proof } = this.#current
@@ -2259,7 +2266,22 @@ export class Library {
                         waiting++
                         return
                     }
-                    if (writing && foreground !== book.library) await opened.book.exchangeEditor(undefined, deadline)
+                    if (writing && foreground !== book.library) {
+                        const before = this.#current.tip
+                        try { await opened.book.exchangeEditor(undefined, deadline) }
+                        catch (cause) {
+                            // The concurrent visit batch may have advanced
+                            // our own directory between reading and writing.
+                            // Only its verified successor permits one retry.
+                            if ((cause as { status?: number })?.status !== 409) throw cause
+                            await tail
+                            deadline.throwIfAborted()
+                            if (this.#current.tip === before || this.#unavailable[book.library]) throw cause
+                            // exchangeEditor rechecks the original registration,
+                            // pause and Trash before reading or writing.
+                            await opened.book.exchangeEditor(undefined, deadline)
+                        }
+                    }
                     if (drafts?.size) {
                         // Recheck the encrypted catalogue on a separate
                         // notebook. Never switch or merge the visible canvas.
@@ -2421,7 +2443,18 @@ export class Library {
             child.book.close()
             throw Error(current ? 'Incomplete notebook history' : 'Library closed')
         }
-        child.book[guard] = () => this.#guard(document)
+        // Private drafts inherit Main's policy. Recheck the registration
+        // once per new directory, including when only the parent changed.
+        let registered = this.#current.tip
+        child.book.main.connection.directoryGuard = () => {
+            const { tip, entries } = this.#current
+            if (tip !== registered) {
+                if (!sameRegistration(entries.find(item => item.document === document), entry))
+                    throw Object.assign(Error('Library changed'), { status: 412 })
+                registered = tip
+            }
+            return this.#guard(document)
+        }
         // Only an owner opening a library child can supply paper. Pin the
         // same root selection as the editor without passing on the root key.
         child.book[sharedTemplates] = {
@@ -2778,7 +2811,6 @@ function catalogueKey(stream:Stream,key:string) {
 const pieceSize = 16 << 20
 
 export class Notebook {
-    [guard]?: () => string
     [sharedTemplates]?: TemplateSource
     private active: Stream
     private catalogue?: Stream
@@ -3060,7 +3092,7 @@ export class Notebook {
     private writable(){
         this.checkOpen()
         if(this.preview) throw Error('Read only')
-        this[guard]?.()
+        this.main.connection.directoryGuard?.()
     }
 
     async branchLog():Promise<BranchLog>{
@@ -3272,7 +3304,7 @@ export class Notebook {
         const stream=this.active
         const id=await stream.append(build,kind,parent,()=>{
             if(this.closed || this.active!==stream || changing.has(this.store)) return false
-            this[guard]?.()
+            this.main.connection.directoryGuard?.()
             return true
         })
         this.displayed=id
@@ -3486,7 +3518,7 @@ export class Notebook {
         const request = post({ saves: [proposal.save] })
         const headers = new Headers(request.headers)
         headers.set('if-match', parent)
-        const directory = this[guard]?.()
+        const directory = this.main.connection.directoryGuard?.()
         if (directory) headers.set('x-weft-directory', directory)
         try {
             const receipt = await json<{ ok: true }>(await stream.request(stream.path + 'append', { ...request, headers }))

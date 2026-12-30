@@ -100,6 +100,7 @@ export type Connection = {
     paper?: boolean
     localOnly?: boolean
     editor?: boolean
+    directoryGuard?(): string
     budget?: PreviewBudget | undefined
     replayProgress?: ReplayProgress | undefined
     store: KeyValueStorage
@@ -1045,12 +1046,12 @@ export class Stream {
     }
 
     // Staging a referenced file cannot publish an edit by itself.
-    async stage(sealed: Pick<Sealed, 'objects'>, signal?: AbortSignal) {
+    async stage(sealed: Pick<Sealed, 'objects'>, signal?: AbortSignal, directory?: string) {
         const entries = Array.from(sealed.objects ?? [])
         await parallel(entries, async ([id, value]) => {
             const response = await this.request(this.path + 'objects/' + id, {
                 method: 'PUT', body: new Uint8Array(value), signal: signal ?? null,
-                headers: { 'content-type': 'application/octet-stream' },
+                headers: { 'content-type': 'application/octet-stream', ...(directory && { 'x-weft-directory': directory }) },
             })
             await response.body?.cancel()
             this.connection.replayProgress?.transferred?.()
@@ -1105,7 +1106,7 @@ export class Stream {
         }
     }
 
-    async send(rows: Save[], signal?: AbortSignal) {
+    async send(rows: Save[], signal?: AbortSignal, directory?: string) {
         for (let at = 0; at < rows.length;) {
             let size = 0
             const saves: Save[] = []
@@ -1117,8 +1118,14 @@ export class Stream {
                 if (size > (1 << 20) - 128 && saves.length) { at--; break }
                 saves.push(next)
             } while (at < rows.length && saves.length < 500)
-            const request = await json<{ ok: true }>(await this.request(this.path + 'append', post({ saves }, signal)))
-            if (request.ok !== true) throw Error('Missing upload receipt')
+            const request = post({ saves }, signal)
+            if (directory) {
+                const headers = new Headers(request.headers)
+                headers.set('x-weft-directory', directory)
+                request.headers = headers
+            }
+            const receipt = await json<{ ok: true }>(await this.request(this.path + 'append', request))
+            if (receipt.ok !== true) throw Error('Missing upload receipt')
             this.connection.replayProgress?.transferred?.()
             syncPass(signal)?.progress()
         }
@@ -1130,6 +1137,10 @@ export class Stream {
             let view = await this.refresh(signal, undefined, true)
             const pending = await this.cache.pending()
             if (this.connection.guest === 'view' && pending.length) throw Error('Read-only link')
+            // A peer can pause a notebook or trash its parent after the
+            // local policy check. Bind every stage and append to that same
+            // directory. A 409 leaves the outbox intact for the next pass.
+            const directory = pending.length ? this.connection.directoryGuard?.() : undefined
             const send: Save[] = []
             const staged = new Set<string>()
             for (let save of pending) {
@@ -1147,7 +1158,7 @@ export class Stream {
                     if (save.generation !== view.generation) throw Error('Reconnect before sending edits')
                     if (!this.uploaded(save)) {
                         for (const id of objects.keys()) if (staged.has(id)) objects.delete(id)
-                        await this.stage({ objects }, signal)
+                        await this.stage({ objects }, signal, directory)
                         for (const id of objects.keys()) staged.add(id)
                     }
                 }
@@ -1158,7 +1169,7 @@ export class Stream {
                 // An object can be removed by repackaging. The relay checks
                 // every reference in the append transaction. If an ordinary
                 // append fails, stage all its objects on the next pass.
-                try { await this.send(newSaves, signal) }
+                try { await this.send(newSaves, signal, directory) }
                 catch (error) {
                     this.uploadedObject = undefined
                     throw error

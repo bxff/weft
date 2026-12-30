@@ -191,6 +191,9 @@ try {
                 Object.defineProperty(document, 'hidden', { configurable: true, value: true })
                 document.dispatchEvent(new Event('visibilitychange'))
             })
+            // The browser may have committed lastOpened between visits.
+            // Use that directory guard for the independent writer's rename.
+            await writer!.refresh()
             const changed = await writer!.open(id)
             try {
                 const [sheet] = await changed.book.pages(changed.tip)
