@@ -873,7 +873,7 @@ fn native_keys<'a>(
             }
         }
         if private_file(key) {
-            log.read(tip, key)?;
+            log.check_file(tip, key)?;
         } else {
             native.insert(key);
         }

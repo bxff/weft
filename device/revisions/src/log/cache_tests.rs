@@ -87,6 +87,58 @@ fn pending_after_a_rename_or_pen_save_does_not_copy_warm_pages() -> R<()> {
 }
 
 #[test]
+fn a_first_inspection_uses_the_stored_projection_without_cloning() -> R<()> {
+    let mut log = notebook()?;
+    let before = log.pin();
+    save(&mut log, &[(EDITED, &PAGE[..3878])])?;
+    for key in [EDITED, OTHER, HELD] {
+        let expected = log.read("", key, |_| Err(MISSING))?;
+        log.cache.get_mut().clear();
+        log.inspect(key, None, |value| {
+            assert!(
+                std::ptr::eq(value, &log.cache.borrow()[key]),
+                "copied {key}"
+            );
+            assert_eq!(value.bytes(&log, |_| Err(MISSING))?, expected);
+            Ok(())
+        })?;
+    }
+    log.cache.get_mut().clear();
+    assert!(log.read("", "missing", |_| Err(MISSING))?.is_none());
+    assert!(log.read(&before, EDITED, |_| Err(MISSING))?.is_some());
+    assert!(log.cache.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_unused_fetcher_can_release_its_resources_after_the_read() -> R<()> {
+    // Even dropping the public fetch closure can materialize another cold key.
+    struct Fetch<'a>(&'a Log);
+    impl Drop for Fetch<'_> {
+        fn drop(&mut self) {
+            if self.0.cache.try_borrow_mut().is_ok() {
+                let _ = self.0.read("", OTHER, |_| Err(MISSING));
+            }
+        }
+    }
+    let mut log = notebook()?;
+    for warm in [false, true] {
+        log.cache.get_mut().clear();
+        if warm {
+            log.read("", EDITED, |_| Err(MISSING))?;
+        }
+        assert!(!log.cache.borrow().contains_key(OTHER));
+        let fetch = Fetch(&log);
+        log.read("", EDITED, move |_| {
+            let _ = &fetch;
+            Err(MISSING)
+        })?;
+        assert!(log.cache.borrow().contains_key(OTHER), "warm={warm}");
+    }
+    Ok(())
+}
+
+#[test]
 fn reading_a_warm_page_preserves_the_exact_delivery_and_unlocked_fetch() -> R<()> {
     let mut log = notebook()?;
     for key in [EDITED, OTHER] {
@@ -126,6 +178,89 @@ fn reading_a_warm_page_preserves_the_exact_delivery_and_unlocked_fetch() -> R<()
     assert!(log.read_objects(&before, "photo")?.is_empty());
     assert_eq!(log.read("", EDITED, |_| Err(MISSING))?, current);
     assert_eq!(log.read_objects("", "photo")?, ids);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn validation_borrows_inline_bytes_and_respects_deletion_and_pins() -> R<()> {
+    let mut log = notebook()?;
+    let key = "api/text";
+    save(&mut log, &[(key, b"receipt")])?;
+    for tip in ["", &log.tag()] {
+        for name in [key, EDITED, OTHER, HELD] {
+            log.inspect_file(
+                tip,
+                name,
+                |_| Err(MISSING),
+                |bytes| {
+                    let cache = log.cache.borrow();
+                    let row = match &cache[name] {
+                        delta::Cached::Page(page) => page.page(),
+                        delta::Cached::Original(b, _)
+                        | delta::Cached::File(delta::File::Inline(b))
+                        | delta::Cached::Opaque(delta::File::Inline(b)) => &b[..],
+                        _ => panic!("unexpected file for {name}"),
+                    };
+                    assert!(std::ptr::eq(bytes.unwrap(), row), "copied {name}");
+                },
+            )?;
+        }
+    }
+    let prior = log.pin();
+    let mut batch = Batch::default();
+    batch.put(key.into(), Some(b"receipt".to_vec()), None)?;
+    let seq = log.timeline.len() as u64 + 1;
+    let removed = log.prepare(
+        WriteContext::new(&[7; 32], seq, log.clock(), seq, 0),
+        "edit",
+        batch,
+    )?;
+    assert!(log.receive(&removed.save, &removed.objects)?);
+    for (tip, expected) in [
+        ("", None),
+        (prior.as_str(), Some(b"receipt".as_slice())),
+        ("", None),
+    ] {
+        let actual = log.inspect_file(tip, key, |_| Err(MISSING), |f| f.map(<[u8]>::to_vec))?;
+        assert_eq!(actual.as_deref(), expected);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn validation_reauthenticates_external_files_outside_the_cache_borrow() -> R<()> {
+    let mut log = notebook()?;
+    let photo = vec![7; 32 << 10];
+    let packet = save(&mut log, &[("photo", &photo)])?;
+    let prior = log.pin();
+    save(&mut log, &[("note", b"later")])?;
+    for tip in ["", prior.as_str()] {
+        log.cache.get_mut().clear();
+        log.inspect_file(
+            tip,
+            "photo",
+            |id| {
+                assert!(log.read("", EDITED, |_| Err(MISSING))?.is_some());
+                packet.objects.get(id).cloned().ok_or(MISSING)
+            },
+            |file| assert_eq!(file, Some(&photo[..])),
+        )?;
+        for corrupt in [false, true] {
+            let invalid = |id: &str| {
+                if !corrupt {
+                    return Err(MISSING);
+                }
+                let mut bytes = packet.objects[id].clone();
+                *bytes.last_mut().unwrap() ^= 1;
+                Ok(bytes)
+            };
+            let error = log.read(tip, "photo", invalid).unwrap_err();
+            let result = log.inspect_file(tip, "photo", invalid, |_| ());
+            assert_eq!(result, Err(error));
+        }
+    }
     Ok(())
 }
 
@@ -176,6 +311,10 @@ fn a_late_branch_declaration_blocks_even_an_already_cached_file() -> R<()> {
     peer.receive(&fork.save, &fork.objects)?;
     assert!(peer.cache.borrow().contains_key("note"));
     assert!(peer.read("", "note", |_| Err(MISSING)).is_err());
+    #[cfg(unix)]
+    assert!(peer
+        .inspect_file("", "note", |_| Err(MISSING), |_| ())
+        .is_err());
     assert!(peer.file_hash("", "note").is_err());
     assert!(peer.read_objects("", "note").is_err());
     assert_eq!(peer.pending(), ["note"]);

@@ -1216,10 +1216,27 @@ impl Log {
         &self,
         version: &str,
         key: &str,
-        fetch: impl FnMut(&str) -> R<Vec<u8>>,
+        mut fetch: impl FnMut(&str) -> R<Vec<u8>>,
     ) -> R<Option<Vec<u8>>> {
         let selected = self.selected(version)?;
-        self.inspect(key, selected.as_deref(), |v| v.bytes(self, fetch))
+        // Even an unused caller's fetcher can reenter the log on drop.
+        self.inspect(key, selected.as_deref(), |v| v.bytes(self, &mut fetch))
+    }
+
+    // Only local, non-reentrant validation may run on a borrowed file.
+    // External fetches retain inspect's ordinary unlocked path.
+    #[cfg(unix)]
+    pub(crate) fn inspect_file<T>(
+        &self,
+        version: &str,
+        key: &str,
+        mut fetch: impl FnMut(&str) -> R<Vec<u8>>,
+        check: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> R<T> {
+        let selected = self.selected(version)?;
+        self.inspect(key, selected.as_deref(), |v| {
+            Ok(check(v.display(self, &mut fetch)?.as_deref()))
+        })
     }
 
     fn page_boundary(&self, key: &str, have: Option<&[Have]>) -> Option<(&Rank, &Located)> {
@@ -1552,9 +1569,8 @@ impl Log {
         Ok(())
     }
 
-    // A read, status check or digest can inspect a warm checkpoint in place.
-    // Drop the borrow on a miss (folding can read other keys) or before
-    // fetching an external file (the caller may itself open another key).
+    // Borrow the current view in place. Both a cache fill and the caller's
+    // external fetcher can open another key, so neither may hold a borrow.
     fn inspect<T>(
         &self,
         name: &str,
@@ -1562,15 +1578,26 @@ impl Log {
         inspect: impl FnOnce(&delta::Cached) -> R<T>,
     ) -> R<T> {
         use delta::{Cached, File};
+        use std::cell::Ref;
         if have.is_none() {
             self.require_link()?;
-            if let Some(value) = self.cache.borrow().get(name) {
-                if !matches!(
-                    value,
-                    Cached::File(File::External(_)) | Cached::Opaque(File::External(_))
-                ) {
-                    return inspect(value);
-                }
+            let hit = Ref::filter_map(self.cache.borrow(), |cache| cache.get(name)).ok();
+            let value = if let Some(view) = hit {
+                view
+            } else {
+                let Some(path) = self.paths.get(name) else {
+                    return inspect(&Cached::Absent);
+                };
+                // Fold with no cache borrow, then store the only copy.
+                let value = self.fold_visible(name, path, None, None)?;
+                self.cache.borrow_mut().insert(name.into(), value);
+                Ref::map(self.cache.borrow(), |cache| &cache[name])
+            };
+            if !matches!(
+                &*value,
+                Cached::File(File::External(_)) | Cached::Opaque(File::External(_))
+            ) {
+                return inspect(&value);
             }
         }
         inspect(&self.view(name, have)?)
@@ -1655,6 +1682,20 @@ impl Log {
         let Some(path) = self.paths.get(name) else {
             return Ok(delta::Cached::Absent);
         };
+        let value = self.fold_visible(name, path, have, archive)?;
+        if cache {
+            self.cache.borrow_mut().insert(name.into(), value.clone());
+        }
+        Ok(value)
+    }
+
+    fn fold_visible(
+        &self,
+        name: &str,
+        path: &Path,
+        have: Option<&[Have]>,
+        archive: Option<(&[u8], &mut bool)>,
+    ) -> R<delta::Cached> {
         // A sparse assignment can look well-formed without its base. Never
         // fabricate the metadata, overlay, or native row of a missing save.
         if have.is_some() || !self.waiting.is_empty() {
@@ -1678,11 +1719,7 @@ impl Log {
                 return Err(UNREADABLE);
             }
         }
-        let value = delta::fold(self, name, path, have, archive)?;
-        if cache {
-            self.cache.borrow_mut().insert(name.into(), value.clone());
-        }
-        Ok(value)
+        delta::fold(self, name, path, have, archive)
     }
 }
 

@@ -146,13 +146,37 @@ impl Journal {
         Ok(keys)
     }
 
+    fn inspect_file<T>(
+        &self,
+        tip: &str,
+        key: &str,
+        check: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> io::Result<T> {
+        // A physical receipt can select different bytes or a missing file.
+        if self.view(tip).is_some() {
+            return Ok(check(self.read(tip, key)?.as_deref()));
+        }
+        self.check_root()?;
+        self.log
+            .inspect_file(tip, key, |id| self.disk.fetch(id), check)
+            .map_err(io::Error::other)
+    }
+
+    /// Require the same successful read as a delivery that discards the result.
+    pub fn check_file(&self, tip: &str, key: &str) -> io::Result<()> {
+        self.inspect_file(tip, key, |_| ())
+    }
+
     pub fn check_page(&self, tip: &str, page: &str) -> io::Result<()> {
         let ink = self.read(tip, &format!("{page}/ink"))?;
         let bytes = ink.as_deref().unwrap_or_default();
-        if let Some(shapes) = self.read(tip, &format!("{page}/overlay"))? {
-            if crate::overlay::reconcile_overlay(bytes, bytes, &shapes).as_ref() != Some(&shapes) {
-                return Err(stale());
-            }
+        let valid = self.inspect_file(tip, &format!("{page}/overlay"), |sheet| {
+            sheet.is_none_or(|s| {
+                crate::overlay::reconcile_overlay(bytes, bytes, s).as_deref() == Some(s)
+            })
+        })?;
+        if !valid {
+            return Err(stale());
         }
         for name in ink::images(bytes).ok_or_else(stale)? {
             if !catalogue::valid_asset_filename(&name)
@@ -973,6 +997,41 @@ fn local_format_marker_retry_requires_a_held_install() {
     assert!(!held_install(writer, &view));
     view.files.insert("pdf".into(), Value::Missing);
     assert!(held_install(writer, &view));
+}
+
+#[test]
+fn checking_a_private_file_preserves_physical_overrides_and_root_errors() -> io::Result<()> {
+    let key = "api/text";
+    let writer = "02".repeat(16);
+    let root = tempfile::tempdir()?;
+    let mut journal = Journal::open(root.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let mut changes = Batch::default();
+    changes
+        .put(key.into(), None, Some(b"private".to_vec()))
+        .unwrap();
+    journal.publish("edit", changes)?;
+    journal.confirm(&journal.inventory())?;
+    let tip = journal.inventory().tag;
+    journal.attach(&writer, Provenance::Editor, Some(&tip))?;
+    assert_eq!(journal.read("", key)?.unwrap(), b"private");
+    journal.check_file("", key)?;
+    journal.check_file(&tip, key)?;
+
+    let view = &mut journal.state.copies.get_mut(&writer).unwrap().view;
+    view.files.insert(key.into(), Value::Missing);
+    assert!(journal.inspect_file(&tip, key, |data| data.is_none())?);
+    journal.check_file(&tip, key)?;
+    let view = &mut journal.state.copies.get_mut(&writer).unwrap().view;
+    view.files
+        .insert(key.into(), Value::Exact(vec!["af".repeat(32)]));
+    assert!(journal.read(&tip, key).is_err());
+    assert!(journal.check_file(&tip, key).is_err());
+    journal.check_file("", key)?;
+
+    journal.uncertain = true;
+    assert!(journal.read("", key).is_err());
+    assert!(journal.check_file("", key).is_err());
+    Ok(())
 }
 
 #[test]

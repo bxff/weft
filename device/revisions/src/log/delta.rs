@@ -301,11 +301,20 @@ impl Cached {
         !matches!(self, Self::Absent)
     }
     pub fn bytes(&self, log: &Log, fetch: impl FnMut(&str) -> R<Vec<u8>>) -> R<Option<Vec<u8>>> {
+        Ok(self.display(log, fetch)?.map(|v| v.into_owned()))
+    }
+    pub(super) fn display(
+        &self,
+        log: &Log,
+        fetch: impl FnMut(&str) -> R<Vec<u8>>,
+    ) -> R<Option<std::borrow::Cow<'_, [u8]>>> {
         match self {
             Self::Absent => Ok(None),
-            Self::Page(p) => Ok(Some(p.delivery_bytes().into_owned())),
-            Self::Original(b, _) => Ok(Some(b.clone())),
-            Self::File(f) | Self::Opaque(f) => f.read(log, fetch).map(Some),
+            Self::Page(p) => Ok(Some(p.delivery_bytes())),
+            Self::Original(b, _) | Self::File(File::Inline(b)) | Self::Opaque(File::Inline(b)) => {
+                Ok(Some(b.as_slice().into()))
+            }
+            Self::File(f) | Self::Opaque(f) => Ok(Some(f.read(log, fetch)?.into())),
         }
     }
     pub fn hash(&self) -> R<[u8; 32]> {
@@ -449,11 +458,15 @@ fn fold_selected(
             if !projection.claims.is_empty() {
                 let id = name.strip_suffix("/overlay").ok_or(INVALID)?;
                 let ink = format!("{id}/ink");
-                let (page, original) = log.inspect(&ink, source, |view| {
-                    let page = view.bytes(log, |_| Err(UNREADABLE))?.ok_or(UNREADABLE)?;
-                    Ok((page, matches!(view, Cached::Original(..))))
+                let failed = log.inspect(&ink, source, |view| {
+                    let page = view.display(log, |_| Err(UNREADABLE))?.ok_or(UNREADABLE)?;
+                    match projection.check(&page, matches!(view, Cached::Original(..))) {
+                        Ok(()) => Ok(None),
+                        Err(error) => Ok(Some((error, page.into_owned()))),
+                    }
                 })?;
-                if let Err(error) = projection.check(&page, original) {
+                // Erase recovery can load older pages. Release the cache borrow first.
+                if let Some((error, page)) = failed {
                     projection.bytes = projection
                         .witnessed_erases(log, path, &ink, have, &page)
                         .ok_or(error)?;
