@@ -747,11 +747,13 @@ impl Shape {
     }
 
     pub(crate) fn projections(&self, mut check: impl FnMut(([u8; 16], u64)) -> bool) -> Option<()> {
+        // A label usually repeats one author for every pen, across glyphs.
+        let mut author = None;
         for part in self.data["rendered"].as_array()? {
             part["partKey"].as_str()?;
             part["contentHash"].as_str()?;
             for item in part["items"].as_array()? {
-                if !check(reference(item)?) {
+                if !check(next_reference(item, &mut author)?) {
                     return None;
                 }
             }
@@ -882,13 +884,29 @@ pub(crate) fn excludes_pens(
 }
 
 fn reference(item: &Value) -> Option<Portable> {
+    next_reference(item, &mut None)
+}
+
+fn next_reference<'a>(item: &'a Value, last: &mut Option<(&'a str, [u8; 16])>) -> Option<Portable> {
     let id = item["authorUuid"].as_str()?;
     let clock = item["clock"].as_u64()?;
-    if !crate::catalogue::uuid(id) || clock >= 1 << 48 {
+    if clock >= 1 << 48 {
         return None;
     }
-    let mut author = [0; 16];
-    hex::decode_to_slice(id.replace('-', ""), &mut author).ok()?;
+    let author = match *last {
+        Some((prior, author)) if prior == id => author,
+        _ => {
+            if !crate::catalogue::uuid(id) {
+                return None;
+            }
+            let mut author = [0; 16];
+            #[cfg(test)]
+            REFERENCE_PARSES.set(REFERENCE_PARSES.get() + 1);
+            hex::decode_to_slice(id.replace('-', ""), &mut author).ok()?;
+            *last = Some((id, author));
+            author
+        }
+    };
     (author != [0; 16] || clock != 0).then_some((author, clock))
 }
 
@@ -1729,4 +1747,96 @@ fn covered_pen_guard_checks_detached_and_rebound_claims() {
         shape[field][0]["item"] = link(other);
         assert!(!accepts(&shape, pen));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REFERENCE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn a_pasted_label_decodes_each_consecutive_author_once_but_checks_all_clocks() {
+    use serde_json::json;
+    let a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let b = "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB";
+    let item = |id: &str, clock: u64| json!({"authorUuid":id,"clock":clock});
+    let mut shape: Shape = serde_json::from_value(json!({
+        "shapeId":"quoted", "props":{}, "rendered":[
+            {"partKey":"glyph:0","contentHash":"a","items":[item(a,14),item(a,15)]},
+            {"partKey":"glyph:1","contentHash":"b","items":[item(a,16),item(b,17),item(a,18)]}
+        ]
+    }))
+    .unwrap();
+    REFERENCE_PARSES.set(0);
+    let mut seen = vec![];
+    shape
+        .projections(|id| {
+            seen.push(id);
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        [
+            ([0xaa; 16], 14),
+            ([0xaa; 16], 15),
+            ([0xaa; 16], 16),
+            ([0xbb; 16], 17),
+            ([0xaa; 16], 18)
+        ]
+    );
+    assert_eq!(REFERENCE_PARSES.get(), 3);
+    for invalid in [
+        item(a, 1 << 48),
+        item("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaax", 16),
+        item("00000000-0000-0000-0000-000000000000", 0),
+    ] {
+        shape.data["rendered"][1]["items"][0] = invalid;
+        assert!(shape.projections(|_| true).is_none());
+    }
+    // Reuse of an all-zero author must not bypass the forbidden zero clock.
+    shape.data["rendered"][0]["items"] = json!([
+        item("00000000-0000-0000-0000-000000000000", 1),
+        item("00000000-0000-0000-0000-000000000000", 0)
+    ]);
+    assert!(shape.projections(|_| true).is_none());
+}
+
+#[test]
+fn all_1219_projected_references_in_48_labels_are_still_checked() {
+    use serde_json::json;
+    let author = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let mut clock = 1u64;
+    let mut seen = 0u64;
+    REFERENCE_PARSES.set(0);
+    for i in 0..48 {
+        let count = if i < 19 { 26 } else { 25 };
+        let split = count / 2;
+        let mut entries = |n: usize| {
+            (0..n)
+                .map(|_| {
+                    let item = json!({"authorUuid":author,"clock":clock});
+                    clock += 1;
+                    item
+                })
+                .collect::<Vec<_>>()
+        };
+        let shape: Shape = serde_json::from_value(json!({
+            "shapeId": format!("label:{i}"), "props":{}, "rendered":[
+                {"partKey":"glyph:0","contentHash":"a","items":entries(split)},
+                {"partKey":"glyph:1","contentHash":"b","items":entries(count-split)}
+            ]
+        }))
+        .unwrap();
+        shape
+            .projections(|(id, n)| {
+                seen += 1;
+                assert_eq!(id, [0xaa; 16]);
+                assert_eq!(n, seen);
+                true
+            })
+            .unwrap();
+    }
+    assert_eq!(seen, 1219);
+    assert_eq!(REFERENCE_PARSES.get(), 48);
 }
