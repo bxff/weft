@@ -81,7 +81,10 @@ fn observe(
                 let publish = !cfg!(target_os = "linux")
                     || matches!(
                         event.kind,
-                        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+                        EventKind::Create(_)
+                            | EventKind::Modify(ModifyKind::Name(
+                                RenameMode::To | RenameMode::Both
+                            ))
                     );
                 if !publish
                     || !path
@@ -208,6 +211,102 @@ mod tests {
             post(rename(RenameMode::Any, &book.join(PAGE)));
             assert_eq!(now.try_recv().unwrap(), Change::Book(BOOK.into()));
         }
+    }
+
+    fn asset_event(first: bool) -> std::io::Result<()> {
+        use notify::event::CreateKind;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let store = Store::new(root.clone());
+        let (batch, mut later) = mpsc::unbounded_channel();
+        let (ready, mut now) = broadcast::channel(4);
+        let post = |event| observe(&store, &root, &batch, &ready, Ok(event));
+        let page = PAGE.strip_suffix(".rm").unwrap();
+        let name = format!("{OTHER}.png");
+        let folder = root.join(BOOK).join(page);
+        let file = folder.join(&name);
+        fs::create_dir(root.join(BOOK))?;
+        if !first {
+            fs::create_dir(&folder)?;
+        }
+        let png = include_bytes!("../../../fixtures/test-photo.png");
+        assert!(weft_revisions::catalogue::valid_image(&name, png));
+        let _proof = store.write_asset_if(BOOK, page, &name, png, true, || Ok(()))?;
+        store.certify_initial_asset(BOOK, page, &file)?;
+        assert_eq!(fs::read(&file)?, png);
+
+        // Isolate the folder notification from the child rename. Even a
+        // duplicate echo should schedule capture without delaying reload.
+        let published = if first { &folder } else { &file };
+        if first {
+            post(Event::new(EventKind::Create(CreateKind::Folder)).add_path(folder.clone()));
+        }
+        for mode in [RenameMode::To, RenameMode::Both] {
+            post(rename(mode, published));
+            store.check_quiet(BOOK)?;
+            assert_eq!(later.try_recv().unwrap(), Change::Book(BOOK.into()));
+        }
+        assert!(now.try_recv().is_err());
+
+        // A different directory or an identical PNG in a different inode
+        // at the same path is a native event, even while the proof lives.
+        let other = root.join("outside");
+        if first {
+            fs::rename(&folder, &other)?;
+            fs::create_dir(&folder)?;
+        } else {
+            fs::write(&other, png)?;
+            fs::rename(&other, &file)?;
+        }
+        post(rename(RenameMode::To, published));
+        assert_eq!(
+            store.check_quiet(BOOK).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_move_away_is_not_an_echo_even_if_the_same_folder_returns() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let store = Store::new(root.clone());
+        let (batch, _later) = mpsc::unbounded_channel();
+        let (ready, _now) = broadcast::channel(4);
+        let page = PAGE.strip_suffix(".rm").unwrap();
+        let folder = root.join(BOOK).join(page);
+        fs::create_dir(root.join(BOOK))?;
+        let _proof = store.publish_directory(&folder)?;
+        let away = root.join("outside");
+        fs::rename(&folder, &away)?;
+        fs::write(
+            away.join(format!("{OTHER}.png")),
+            include_bytes!("../../../fixtures/test-photo.png"),
+        )?;
+        fs::rename(&away, &folder)?;
+        assert!(store.published_event(folder.strip_prefix(&root).unwrap()));
+        // The listener sees the move-out only after the move-back.
+        observe(
+            &store,
+            &root,
+            &batch,
+            &ready,
+            Ok(rename(RenameMode::From, &folder)),
+        );
+        assert!(store.quiet_in(BOOK).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn first_image_folder_does_not_defer_reload() -> std::io::Result<()> {
+        asset_event(true)
+    }
+
+    #[test]
+    fn image_rename_in_existing_folder_does_not_defer_reload() -> std::io::Result<()> {
+        asset_event(false)
     }
 
     #[test]
