@@ -187,6 +187,32 @@ test('local grouped children order by ancestor slots and sibling index', () => {
     expect(f.view()).toEqual(['black', 'green', 'blue', 'red'])
 })
 
+test('a group reorder and layer change use the final shape and preserve metadata and loose ink', () => {
+    const f = fixture()
+    const group = draw('group', 'a2', 1, [])
+    group.shape.kind = 'group'
+    const green = draw('green', 'a0')
+    green.shape.parentId = group.shape.shapeId
+    f.apply(draw('blue', 'a1'), group, green, draw('red', 'a3'))
+    const pen = f.pen()
+    const copy = structuredClone(f.line(pen))
+    const earlier = f.items('red')[0]!
+    const layer = layerIdToRef(f.doc, f.doc.createLayer('Upper', { authorUuid: peer }))
+    f.apply(
+        order('group', 'a0', 2),
+        { ...draw('red', 'a3', 2), layer },
+        { type: 'set-opacity', shapeId: shapeId('red'), opacity: 0.5, version: version(3) },
+        { ...order('group', 'a9', 3), from: 'a2' },
+        { ...order('blue', 'a6', 3), from: 'stale' },
+    )
+    expect(f.view()).toEqual(['green', 'blue', 'pen', 'red'])
+    const red = f.overlay.shapes.find(shape => shape.shapeId === shapeId('red'))!
+    expect(red.opacity).toBe(0.5)
+    expect(red.layer).toEqual(layer)
+    expect(f.line(earlier).deletedLength).toBe(1)
+    expect(f.line(pen)).toEqual(copy)
+})
+
 test('a stale order supplied during a newer redraw cannot override the accepted native slot', () => {
     const f = fixture()
     f.apply(draw('blue', 'a1'), draw('red', 'a2'))
@@ -198,4 +224,17 @@ test('a stale order supplied during a newer redraw cannot override the accepted 
     f.apply(changed)
     expect(f.view()).toEqual(['blue', 'red'])
     expect(f.overlay.shapes.find(s => s.shapeId === shapeId('red'))!.browserIndex).toBe('a9')
+})
+
+test('a native reorder in the same batch can use ink the user just detached', () => {
+    const f = fixture()
+    f.apply(draw('blue', 'a1'), draw('red', 'a2'))
+    const item = f.items('blue')[0]!
+    const link = f.overlay.shapes.find(shape => shape.shapeId === shapeId('blue'))!
+    link.state = 'detached'
+    f.apply(
+        { type: 'release-shape', shapeId: link.shapeId, expectedDetached: structuredClone(link), version: version(2) },
+        { type: 'set-ink-index', item, paint: { before: null, rank: 1 } },
+    )
+    expect(f.view()).toEqual(['red', 'pen'])
 })

@@ -34,7 +34,7 @@ import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
 import { layerKey, RefResolver } from './refs'
 import { PaintEdit } from './paint-order'
 import { sameBytes } from './storage'
-import { compareVersion, currentObjectVersion, mergeBrowserOrder, mergeShapeOpacity } from './ops'
+import { compareVersion, mergeBrowserOrder, mergeShapeOpacity } from './ops'
 import { itemRefKey, type ItemRef, type LayerRef, type OpVersion, type OverlayDocument, type OverlayShape, type PaintPosition, type RenderedPart } from './types'
 export type { LayerRef } from './types'
 
@@ -479,9 +479,32 @@ function applyLocalOps(
         items.added(block)
         if (op.paint) paint.arranged(block, position(op.paint)!, true)
     }
+    // An ordered map preserves replacement order and appends a recreated shape.
+    // One edit needs a single lookup. Native-only edits never need the map.
+    let shapes: Map<string, OverlayShape> | undefined
+    let slot = -1
+    const lookup = (id: string) => {
+        if (ops.length === 1) {
+            slot = overlay.shapes.findIndex(shape => shape.shapeId === id)
+            return overlay.shapes[slot]
+        }
+        if (!shapes) {
+            shapes = new Map(overlay.shapes.map(shape => [shape.shapeId, shape]))
+            if (shapes.size !== overlay.shapes.length) throw Error('Duplicate canvas shape')
+        }
+        return shapes.get(id)
+    }
+    const projected = (item: ItemRef) => {
+        const key = itemRefKey(item)
+        for (const shape of shapes?.values() ?? overlay.shapes) {
+            if (shape.rendered.some(part => part.items.some(ref => itemRefKey(ref) === key))) return true
+        }
+        return false
+    }
     const upsert = (shape: OverlayShape, existing: OverlayShape | undefined, blocks: SceneLineItemBlock[] = [], at?: PaintPosition) => {
         paint.projected(shape, existing, blocks, position(at))
-        if (existing) overlay.shapes = overlay.shapes.map(current => current === existing ? shape : current)
+        if (shapes) shapes.set(shape.shapeId, shape)
+        else if (existing) overlay.shapes[slot] = shape
         else overlay.shapes.push(shape)
     }
     for (let i = 0; i < ops.length; i++) {
@@ -489,7 +512,7 @@ function applyLocalOps(
         switch (op.type) {
             case 'set-opacity':
             case 'set-browser-index': {
-                const existing = overlay.shapes.find(shape => shape.shapeId === op.shapeId)
+                const existing = lookup(op.shapeId)
                 if (!existing || ('from' in op && op.from !== undefined && existing.browserIndex !== op.from)) break
                 const deleted = overlay.tombstones?.[op.shapeId]
                 const next = op.type === 'set-opacity'
@@ -499,10 +522,10 @@ function applyLocalOps(
                 break
             }
             case 'upsert-shape': {
-                const currentVersion = currentObjectVersion(overlay, op.shape.shapeId)
-                const existing = overlay.shapes.find((s) => s.shapeId === op.shape.shapeId)
+                const existing = lookup(op.shape.shapeId)
                 if (!approved(existing, op.expectedDetached)) break
                 const deletedAt = overlay.tombstones?.[op.shape.shapeId]
+                const currentVersion = existing?.version ?? deletedAt ?? null
                 if (currentVersion !== null && compareVersion(op.shape.version, currentVersion) <= 0) {
                     if (existing) {
                         const ordered = op.shape.browserIndexVersion ? mergeBrowserOrder(existing, op.shape, deletedAt) : existing
@@ -681,7 +704,7 @@ function applyLocalOps(
             case 'remove-shape':
             case 'release-shape': {
                 const { shapeId, version } = op
-                const existing = overlay.shapes.find(s => s.shapeId === shapeId)
+                const existing = lookup(shapeId)
                 if (!approved(existing, op.type === 'release-shape' ? op.expectedDetached : undefined)) break
                 const previous = overlay.tombstones?.[shapeId]
                 if (previous && compareVersion(version, previous) <= 0) break
@@ -704,7 +727,8 @@ function applyLocalOps(
                         }
                     }
                 }
-                overlay.shapes = overlay.shapes.filter(s => s !== existing)
+                if (shapes) shapes.delete(shapeId)
+                else overlay.shapes.splice(slot, 1)
                 break
             }
             case 'insert-image': {
@@ -795,8 +819,7 @@ function applyLocalOps(
                 if (op.type === 'set-ink-index') {
                     if (matches.length !== 1 || !block || !('deletedLength' in block) || block.deletedLength ||
                         !(block.type === 'sceneImageItem' && block.image || block.type === 'sceneLineItem' && block.line) ||
-                        overlay.shapes.some(shape => shape.rendered.some(part =>
-                            part.items.some(ref => itemRefKey(ref) === itemRefKey(item))))) break
+                        projected(item)) break
                     paint.arranged(block, position(op.paint)!, false, ref => {
                         result.nativeIds ??= new Map()
                         result.nativeIds.set(op, ref)
@@ -953,7 +976,8 @@ function applyLocalOps(
             }
         }
     }
-    paint.apply(doc, overlay, opts.authorUuid)
+    if (shapes) overlay.shapes = [...shapes.values()]
+    paint.apply(doc, overlay, opts.authorUuid, shapes)
     if (children.size || targets.size || result.nativeIds?.size) {
         const byId = new Map<string, ItemRef>()
         for (const [op, ref] of result.nativeIds ?? []) if (op.editorId) byId.set(op.editorId, ref)
