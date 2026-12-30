@@ -200,6 +200,67 @@ test("only the owner sees the reporting tablet for deferred uploads, including a
   expect(await read([second])).toMatchObject({ status: [[second, "returning"]], holders: {} });
 });
 
+test("a warm tablet survey does not repeat database checks per online notebook", async () => {
+  await using f = await fixture();
+  const { store, run, tablet, db } = f;
+  const opened = Date.now() - day;
+  const items: unknown[][] = [];
+  for (let i = 0; i < 30; i++) {
+    const scope = i.toString(16).padStart(32, "0");
+    const row = await seed(store, user, scope);
+    items.push([scope, row.commitment, replica, opened, "open"]);
+  }
+  await f.backup();
+  expect(await run({ items })).toMatchObject({ status: [], checks: [] });
+
+  // Count statements while the account write lock blocks unrelated edits.
+  // Exercise real transactions and billing queries without a timing threshold.
+  const warm = async (rows: unknown[][]) => {
+    let statements = 0;
+    const measured: typeof tablet = {
+      ...tablet,
+      transaction: (write, action, stream, beforeCommit) => tablet.transaction(write, (tx, admit, generation) =>
+        action(new Proxy(tx, {
+          apply(target, receiver, args) {
+            if (args[0]?.raw && /^\s*(SELECT|WITH|UPDATE|INSERT|DELETE)\b/i.test(args[0][0])) statements++;
+            return Reflect.apply(target, receiver, args);
+          },
+        }), admit, generation), stream, beforeCommit),
+    };
+    expect(await run({ items: rows }, measured)).toMatchObject({ status: [], checks: [] });
+    return statements;
+  };
+  const one = await warm(items.slice(0, 1));
+  expect(one).toBeGreaterThan(0);
+  expect(await warm(items)).toBeLessThanOrEqual(one + 1);
+
+  // Only a genuinely newer visit should change a member of this batch.
+  const changed = [...items[7]!];
+  changed[3] = opened + 1;
+  await rejected(run({ items: [changed, ...items] }), 400);
+  expect(await db.sql`SELECT 1 FROM sync_window WHERE user_id=${user} AND opened>${opened}`).toHaveLength(0);
+  expect(await run({ items: [changed, ...items.slice(8)] })).toMatchObject({ status: [], checks: [] });
+  const visits = await db.sql`SELECT library FROM sync_window WHERE user_id=${user} AND opened>${opened}`;
+  expect(visits).toEqual([{ library: changed[0] }]);
+}, 90_000);
+
+test("a billing change postpones every old notebook and invalidates a pending offload", async () => {
+  await using f = await fixture();
+  const { db, store, run } = f;
+  const a = await seed(store, user, first), b = await seed(store, user, second);
+  await f.backup();
+  const items = [[first, a.commitment, replica, old, "seen"], [second, b.commitment, replica, old, "seen"]];
+  const checks = (await run({ items })).checks!;
+  expect(checks).toHaveLength(2);
+  const nonce = checks.find(([scope]) => scope === first)![1];
+  // The plan is still Free, but the 50-day window has started again.
+  await db.sql`INSERT INTO creem_customers(customer,user_id) VALUES ('customer',${user})`;
+  await db.sql`INSERT INTO creem_subscriptions(id,user_id,customer,period,updated,status,paid_until)
+    VALUES('expired',${user},'customer','month',${Date.now()},'expired',0)`;
+  await rejected(run({ confirm: [nonce, proof(nonce, [a])] }), 409);
+  expect(await run({ items })).toMatchObject({ free: true, status: [], checks: [] });
+}, 90_000);
+
 test("proof batches rotate across old notebooks and exclude fresh opens after a cutover", async () => {
   await using f = await fixture();
   const { store, db, run } = f;

@@ -22,9 +22,15 @@ type Proof = {
 };
 type Pressure = Awaited<ReturnType<Usage["need"]>>;
 
-async function book(tx: SQL, user: string, scope: string): Promise<Book | undefined> {
-  return (await tx<Book[]>`SELECT root,anchor,used::float8,opened::float8,returned::float8,initial,
-    replica,device,charge::float8,state FROM sync_window WHERE user_id=${user} AND library=${scope}`)[0];
+function books(tx: SQL, user: string, scope: string | string[]) {
+  const match = typeof scope === "string" ? tx`library=${scope}`
+    : tx`library IN (SELECT jsonb_array_elements_text(${scope}::jsonb))`;
+  return tx<(Book & { library: string })[]>`SELECT library,root,anchor,used::float8,opened::float8,returned::float8,initial,
+    replica,device,charge::float8,state FROM sync_window WHERE user_id=${user} AND ${match}`;
+}
+
+async function book(tx: SQL, user: string, scope: string) {
+  return (await books(tx, user, scope))[0];
 }
 
 async function active(tx: SQL, user: string, scope: string) {
@@ -38,6 +44,17 @@ async function active(tx: SQL, user: string, scope: string) {
 async function anchored(tx: SQL, user: string, scope: string, anchor: string) {
   // A valid key change can leave a notebook's original pin in a prior generation.
   return containsSave(tx, user, scope, null, anchor);
+}
+
+async function lastBillingChange(tx: SQL, user: string) {
+  const [billing] = await tx`SELECT coalesce(max(updated),0)::float8 AS since FROM creem_subscriptions WHERE user_id=${user}`;
+  return billing.since as number;
+}
+
+function eligible(scope: string, entry: Book, need: Pressure, since: number) {
+  if (Date.now() - entry.returned < RETURN_GRACE || need?.scope === scope || need?.guarded?.has(scope)) return false;
+  if (Date.now() - Math.max(entry.used, since) >= WINDOW) return true;
+  return !!need?.fits && entry.used < need.cutoff;
 }
 
 export class SyncWindow {
@@ -63,15 +80,6 @@ export class SyncWindow {
     const proof = this.proofs.get(input.confirm[0]);
     return proof?.state === "online" && proof.user === user && proof.device === device &&
       proof.root === root && proof.expires > Date.now();
-  }
-
-  private async eligible(tx: SQL, user: string, scope: string, entry: Book, need: Pressure) {
-    if (Date.now() - entry.returned < RETURN_GRACE || await this.usage.plan(user, tx) !== "free") return false;
-    if (need?.scope === scope || need?.guarded?.has(scope)) return false;
-    const [billing] = await tx`SELECT coalesce(max(updated),0)::float8 AS since
-      FROM creem_subscriptions WHERE user_id=${user}`;
-    if (Date.now() - Math.max(entry.used, billing.since) >= WINDOW) return true;
-    return !!need?.fits && entry.used < need.cutoff;
   }
 
   private async confirm(tx: SQL, user: string, device: string, root: string, head: string,
@@ -103,7 +111,8 @@ export class SyncWindow {
       // Another account may have used the remaining capacity while the
       // tablet or the backup was being verified.
       const need = await this.usage.need(tx, user, limit, true);
-      if (!await this.eligible(tx, user, scope, record, need)) throw retry();
+      if (await this.usage.plan(user, tx) !== "free" ||
+          !eligible(scope, record, need, await lastBillingChange(tx, user))) throw retry();
       // Keep the complete history in PostgreSQL. Exclude held bytes from
       // the online allowance, but continue to count them against disk capacity.
       await tx`UPDATE sync_window SET state='tablet',charge=${current.bytes},device=${device},replica=${grant.replica}
@@ -133,9 +142,7 @@ export class SyncWindow {
 
       const visible = new Set<string>(scopes ?? []);
       const checks: [string, string][] = [];
-      const member = async (scope: string, anchor: string, opened: number, replica: string | null, action: string) => {
-        const prior = await book(tx, user, scope);
-        if (prior) return prior;
+      const register = async (scope: string, anchor: string, opened: number, replica: string | null, action: string) => {
         if (!plan || plan !== "free" && action !== "open") return;
         if (scope === root || (await tx`SELECT 1 FROM sync_window WHERE user_id=${user} AND root=${scope}`).length) throw invalid();
         const stream = await active(tx, user, scope);
@@ -170,7 +177,8 @@ export class SyncWindow {
         if (visit > now) {
           if (visit - now <= 5 * 60_000) throw retry();
         } else {
-          if ((await member(scope, anchor, visit, null, "open"))?.state !== "online") throw retry();
+          const entry = await book(tx, user, scope) ?? await register(scope, anchor, visit, null, "open");
+          if (entry?.state !== "online") throw retry();
           await tx`UPDATE sync_window SET used=greatest(used,${visit})
             WHERE user_id=${user} AND library=${scope} AND returned<=${visit}`;
         }
@@ -187,13 +195,19 @@ export class SyncWindow {
         const seen = new Set<string>();
         for (const row of items) {
           if (!Array.isArray(row) || row.length !== 5 && row.length !== 6) throw invalid();
-          const [scope, anchor, replica, opened, action, legacy] = row;
+          const [scope, anchor, replica, opened, action] = row;
           if (!isStream(scope) || !hash(anchor) || !isStream(replica) || !Number.isSafeInteger(opened) || opened < 0 ||
               !["seen","defer","open","resume"].includes(action) || seen.has(scope)) throw invalid();
           seen.add(scope);
           visible.add(scope);
+        }
+        // The owner lock covers this batch and scopes are unique. Existing
+        // entries still go through the visit and recovery checks below.
+        const known = new Map((await books(tx, user, [...seen])).map(entry => [entry.library, entry]));
+        for (const row of items) {
+          const [scope, anchor, replica, opened, action, legacy] = row;
           const time = opened <= Date.now() + DAY ? opened : 0;
-          const entry = await member(scope, anchor, time, replica, action === "open" ? "seen" : action);
+          const entry = known.get(scope) ?? await register(scope, anchor, time, replica, action === "open" ? "seen" : action);
           if (!entry) continue;
           // An imported first upload can predate device attribution. Only
           // its original tablet survey can identify a holder before proof.
@@ -282,12 +296,17 @@ export class SyncWindow {
           slots--;
         }
 
-        const backup = await verifiedBackup(tx, this.directory);
         const need = await this.usage.need(tx, user, limit);
+        // Billing can only postpone offload. Skip the archive and billing reads
+        // if even the earliest possible date leaves every notebook online.
+        const possible = plan === "free" && candidates.some(({ scope, entry }) =>
+          entry.state === "online" && eligible(scope, entry, need, 0));
+        const backup = possible ? await verifiedBackup(tx, this.directory) : null;
+        const since = backup ? await lastBillingChange(tx, user) : 0;
         for (const { scope, replica, entry, opened } of candidates.sort((a,b) =>
           rank(a.scope) - rank(b.scope) || Number(b.entry.state === "returning") - Number(a.entry.state === "returning") ||
           a.entry.used - b.entry.used)) {
-          if (entry.state === "online" && (!backup || !await this.eligible(tx, user, scope, entry, need))) continue;
+          if (entry.state === "online" && (!backup || !eligible(scope, entry, need, since))) continue;
           const current = await active(tx, user, scope);
           if (!current?.revision || current.staged || entry.state === "online" && !(await tx`SELECT 1 FROM recovery_receipts
             WHERE user_id=${user} AND stream=${scope} AND revision=${current.revision} AND backup=${backup}`).length) continue;
