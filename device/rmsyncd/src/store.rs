@@ -323,7 +323,7 @@ impl Store {
         .map(drop)
     }
 
-    pub(crate) fn publish_page(
+    pub(crate) fn publish_file(
         &self,
         path: &Path,
         bytes: &[u8],
@@ -1066,21 +1066,21 @@ mod tests {
         let store = Store::new(root.path().to_owned());
         let page = Path::new("one.rm");
         let file = root.path().join(page);
-        store.publish_page(&file, b"first", true, || Ok(()))?;
+        store.publish_file(&file, b"first", true, || Ok(()))?;
         assert!(store.published_event(page));
         assert!(store.published_event(page));
         // A simultaneous pen write to another page must keep its quiet gate.
         assert!(!store.published_event(Path::new("two.rm")));
         store.native_write("doc");
-        store.publish_page(&file, b"second", false, || Ok(()))?;
+        store.publish_file(&file, b"second", false, || Ok(()))?;
         assert!(store.published_event(page));
         assert!(store.quiet_in("doc").is_some());
         std::fs::write(&file, b"physical pen")?;
         assert!(!store.published_event(page));
-        store.publish_page(&file, b"third", false, || Ok(()))?;
+        store.publish_file(&file, b"third", false, || Ok(()))?;
         atomic_write_checked(&file, b"third", || Ok(()))?;
         assert!(!store.published_event(page));
-        store.publish_page(&file, b"fourth", false, || Ok(()))?;
+        store.publish_file(&file, b"fourth", false, || Ok(()))?;
         std::fs::remove_file(file)?;
         assert!(!store.published_event(page));
         Ok(())
@@ -1095,7 +1095,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let store = Store::new(root.path().to_owned());
         let path = root.path().join("one.rm");
-        let result = store.publish_page(&path, b"ink", true, || {
+        let result = store.publish_file(&path, b"ink", true, || {
             let tmp = std::fs::read_dir(root.path())?.next().unwrap()?.path();
             std::fs::write(tmp, b"different bytes")
         });
@@ -1162,7 +1162,7 @@ mod tests {
         let folder = root.path().join("book");
         let _enrollment = store.publish_new(&dir, stage.path(), &folder, &stamp(stage.path()))?;
         assert!(store.published_event(Path::new("book")));
-        store.publish_page(&folder.join("page.rm"), b"ink", true, || Ok(()))?;
+        store.publish_file(&folder.join("page.rm"), b"ink", true, || Ok(()))?;
         std::fs::rename(&folder, root.path().join("other"))?;
         std::os::unix::fs::symlink("other", &folder)?;
         assert!(!store.published_event(Path::new("book/page.rm")));
