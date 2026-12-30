@@ -214,21 +214,15 @@ try {
                 }
                 return send(input, init)
             }
-            const timeout = AbortSignal.timeout.bind(AbortSignal)
-            AbortSignal.timeout = ms => {
-                if (ms !== 20_000 || !document.querySelector('.tl-canvas')) return timeout(ms)
-                AbortSignal.timeout = timeout
-                const pass = new AbortController()
-                window.addEventListener('expire-probe', () => pass.abort(new DOMException('Expired', 'TimeoutError')), { once: true })
-                return AbortSignal.any([pass.signal, timeout(ms)])
-            }
         }, library)
         interleave = async (operation, early, request) => {
             if (!early || operation !== 'child/inventory' || !request.headers.has('x-test-editor')) return
             probes.push(inserted)
             if (probes.length === 1) {
                 await typed.promise
-                await page.evaluate(() => window.dispatchEvent(new Event('expire-probe')))
+                // The preceding directory read can renew the pass. Firing
+                // one alarm early does not expire a sliding deadline.
+                await Bun.sleep(22_000)
             }
         }
     }
@@ -260,7 +254,9 @@ try {
     // The text can sort behind the stroke, which puts the stroke in an SVG
     // above the worker layer. Check pixels in the actual composited crop.
     if (stalled) {
-        await page.waitForFunction(() => document.querySelectorAll('.tl-shape[data-shape-type=draw]').length === 1)
+        const afterStall = 20_000 + 15_000
+        await page.waitForFunction(() => document.querySelectorAll('.tl-shape[data-shape-type=draw]').length === 1,
+            undefined, { timeout: afterStall })
         const stroke = page.locator('.tl-shape[data-shape-type=draw]')
         const visible = async () => page.evaluate(async png => {
             const bitmap = await createImageBitmap(new Blob([Uint8Array.from(png)]))
@@ -272,7 +268,7 @@ try {
             return [0.25, 0.5, 0.75].every(fraction =>
                 ctx.getImageData(0, height * fraction, width, 1).data.some((v, i) => i % 4 === 0 && v < 80))
         }, Array.from(await stroke.screenshot()))
-        while (!await visible()) assert(elapsed() < 15_000, 'The stroke was not painted')
+        while (!await visible()) assert(elapsed() < afterStall, 'The stroke was not painted')
     } else await page.waitForFunction(() => {
         if (document.querySelectorAll('.tl-shape[data-shape-type=draw]').length !== 1) return false
         const canvases = document.querySelectorAll<HTMLCanvasElement>('canvas[data-weft-paper-pro-ink][data-camera]')
@@ -288,6 +284,7 @@ try {
     const painted = elapsed()
     const requestsBeforePaint = results.length
     if (stalled) {
+        assert(painted >= 20_000, 'The first probe must consume its actual idle budget')
         assert.deepEqual(probes, [1, 5], 'Only one pass may suppress a foreground retry')
         assert(!granted, 'Show the remote ink while the local edit is still pending')
         assert.equal(await outbox(), 1)
