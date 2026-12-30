@@ -161,7 +161,7 @@
     let captions = $state(0)
     let searchRevision = $state(0)
     async function peerDirectory(open: Library) {
-        if (await open.browserDirectoryChanged().catch(() => true) && open === library) requestCheck(0)
+        if (await open.browserDirectoryChanged().catch(() => true) && open === library) directoryChanged()
     }
     async function peerDownload(book: Session['book']) {
         // A sibling can verify a download even when our live feed missed
@@ -175,7 +175,12 @@
     $effect(() => library?.watchBrowserChanges((field, peer) => {
         // A hidden sibling can deliver the last edit of a tab that closed.
         if (field === 'content' || field === 'lastModified' || field === 'lastOpened') schedule(650, true)
-        if (document.hidden) return
+        if (document.hidden) {
+            // Defer the read until the usual wake. A prior reply may
+            // still be outstanding when a sibling pauses this editor.
+            if (peer && field === 'directory' && background) pendingDirectory = true
+            return
+        }
         if (peer && field === 'directory' && library) void peerDirectory(library)
         const content = field === 'content' || field === 'received'
         if (peer && field === 'received' && watchedBook) void peerDownload(watchedBook)
@@ -370,12 +375,13 @@
         onPageHint?.()
     }
 
+    function directoryChanged() {
+        pendingDirectory = true
+        hint()
+    }
     $effect(() => {
         if (!listen || !library) return
-        const close = watchChanges([library.events(access.scope.key)], access.signal, () => {
-            pendingDirectory = true
-            hint()
-        }, live => {
+        const close = watchChanges([library.events(access.scope.key)], access.signal, directoryChanged, live => {
             directoryLive = live
             if (!live) schedule()
         })
@@ -466,10 +472,16 @@
             const foreground = watchedBook && !branch && session
             const reader = foreground ? {
                 document: foreground.document, book: foreground.book,
+                relistRequested() {
+                    if (document.hidden) return false
+                    const changed = pendingDirectory
+                    pendingDirectory = false
+                    return changed
+                },
                 hinted: hinted === foreground.book && listen && !document.hidden,
                 onHint(start: () => void) {
                     const wake = () => {
-                        if (pendingPage !== foreground.book || !listen || document.hidden || !current()) return
+                        if (pendingDirectory || pendingPage !== foreground.book || !listen || document.hidden || !current()) return
                         this.hinted = true
                         start()
                     }
@@ -494,15 +506,12 @@
             }
             probing = false
             if (!current()) return
-            // A newer directory hint can mean pause or Trash. Its scheduled
-            // pass must check policy before using the new notebook contents.
-            if (probe?.hinted && pendingDirectory) {
-                pendingPage = undefined
-                return
-            }
+            // Defer a stale handoff. Independent outboxes can continue because
+            // the relay checks their exact listing guard before each write.
+            if (pendingDirectory) pendingPage = undefined
             // History, Trash and Branches suspend this canvas. Keep its
             // session reserved below while unrelated saves still drain.
-            if (!drainOnly && watchedBook && session) {
+            if (!drainOnly && !pendingDirectory && watchedBook && session) {
                 const parent = displayed
                 owner = session
                 try {
@@ -671,7 +680,7 @@
                 receiptView = undefined
                 if (receipt && receipt === canvas && !access.localOnly && awaitingReceipt()) hint()
                 const changed = outgoing
-                outgoing ||= waiting || sending && (offline || paused)
+                outgoing ||= waiting || sending && (offline || paused || pendingDirectory)
                 schedule(pendingHint || changed ? editWake : interval())
             })
             background = { stop, task, pass }
@@ -706,7 +715,10 @@
         const { book } = session!
         const view = canvas!
         const parent = displayed
-        const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view && displayed === parent
+        // A pause or Trash hint can arrive after the listing succeeds,
+        // while the page or the editor lock is still outstanding.
+        const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view &&
+            displayed === parent && (mode === 'local' || !pendingDirectory)
         let sharingIssue: string | undefined
         if (mode === 'sync' && branch && branches) {
             const remote = await branches.exchange(signal).catch(cause => {
