@@ -1285,7 +1285,8 @@ impl Directory {
             return Ok(false);
         }
         self.report_status(&entries, changed || !additions.is_empty());
-        let (additions, registration) = self.stage_candidates(additions, registry)?;
+        let (additions, registration) =
+            self.stage_candidates(additions, registry, state.store.recent_document())?;
         if !changed && additions.is_empty() {
             return if batch || !self.renewing.is_empty() || !self.staging.queue.is_empty() {
                 Ok(false)
@@ -2014,12 +2015,15 @@ impl Directory {
     }
 }
 
-// Poll at most two initial uploads, leaving room for ordinary exchanges.
+// Two startup uploads share the backfill budget with cold downloads. A
+// local pen save can also start one registration on the live budget.
 // The directory owns the actual HTTP futures, not detached writer tasks.
 // A scan can interleave with a slow request but cannot race a journal write.
 struct InitialUpload {
     doc: String,
+    live: Option<std::time::Instant>,
     started: bool,
+    signal: Arc<relay::Signal>,
     transfer: futures_util::future::BoxFuture<'static, io::Result<StagedBook>>,
 }
 
@@ -2029,6 +2033,7 @@ struct Staging {
     ready: BTreeMap<String, StagedBook>,
     failed: BTreeMap<String, (tokio::time::Instant, Option<relay::StorageLimit>)>,
     cursor: String,
+    promoted: Option<std::time::Instant>,
 }
 
 impl Staging {
@@ -2043,6 +2048,43 @@ impl Staging {
         );
     }
 
+    // The mark belongs to this exact writer, from just before the first
+    // request until its future returns. Only an unadmitted waiter may move.
+    fn promote(&self, doc: &str, until: std::time::Instant) -> bool {
+        self.promoted != Some(until)
+            && !self.queue.front().is_some_and(|job| {
+                job.live.is_some() && (job.doc == doc || job.signal.transferring())
+            })
+    }
+
+    fn can_enqueue(&self, doc: &str, live: bool, remaining: usize) -> bool {
+        let room = self.queue.len() + self.ready.len() + remaining < Registration::LIMIT;
+        if !live && !room {
+            return false;
+        }
+        if let Some(job) = self.queue.iter().find(|job| job.doc == doc) {
+            return live && !job.signal.transferring();
+        }
+        // A promotion can replace another waiter even at the batch limit.
+        room || live
+            && self
+                .queue
+                .front()
+                .is_some_and(|job| job.live.is_some() && !job.signal.transferring())
+    }
+
+    fn enqueue(&mut self, job: InitialUpload) {
+        if job.live.is_some() {
+            // A newer eligible pen save supersedes a waiting promotion.
+            // The regular scan will still queue the old book as backfill.
+            self.queue
+                .retain(|old| old.live.is_none() && old.doc != job.doc);
+            self.queue.push_front(job);
+        } else {
+            self.queue.push_back(job);
+        }
+    }
+
     // Do not rescan the entire tablet for each completed notebook. Drain
     // small batches together. The ordinary one-second enrollment scan
     // publishes any partial progress even if a request is still pending.
@@ -2050,9 +2092,19 @@ impl Staging {
         use std::task::Poll;
         while !self.queue.is_empty() {
             let (i, result) = std::future::poll_fn(|cx| {
-                for (i, job) in self.queue.iter_mut().take(2).enumerate() {
+                let live = self.queue.front().is_some_and(|job| job.live.is_some());
+                for (i, job) in self
+                    .queue
+                    .iter_mut()
+                    .take(2 + usize::from(live))
+                    .enumerate()
+                {
                     if !job.started {
-                        self.cursor.clone_from(&job.doc);
+                        if let Some(until) = job.live {
+                            self.promoted = Some(until);
+                        } else {
+                            self.cursor.clone_from(&job.doc);
+                        }
                         job.started = true;
                     }
                     if let Poll::Ready(result) = job.transfer.as_mut().poll(cx) {
@@ -2096,6 +2148,7 @@ impl Directory {
         &mut self,
         mut additions: Vec<Entry>,
         registry: &Registry,
+        recent: Option<(String, std::time::Instant)>,
     ) -> io::Result<(Vec<Entry>, Registration)> {
         let staging = &mut self.staging;
         {
@@ -2120,6 +2173,17 @@ impl Directory {
         let mut registration = Registration::default();
         let mut accepted = Vec::new();
         registration_order(&mut additions, &staging.cursor);
+        // An expired quiet window is still a one-shot scheduling hint. It
+        // grants no eligibility, receipt or permission to retry a failed save.
+        let active = recent.filter(|(doc, until)| {
+            self.local.books.get(doc).is_some_and(|p| !p.stock) && staging.promote(doc, *until)
+        });
+        if let Some((doc, _)) = &active {
+            if let Some(i) = additions.iter().position(|e| &e.document == doc) {
+                // Consider the active book before the registration batch fills.
+                additions[..=i].rotate_right(1);
+            }
+        }
         for entry in additions {
             let Some(book) = &entry.book else {
                 accepted.push(entry);
@@ -2154,8 +2218,11 @@ impl Directory {
                     }
                 }
             }
-            if staging.queue.len() + staging.ready.len() + ready.len() >= Registration::LIMIT
-                || staging.queue.iter().any(|job| &job.doc == doc)
+            let live = active
+                .as_ref()
+                .filter(|(id, _)| id == doc)
+                .map(|(_, until)| *until);
+            if !staging.can_enqueue(doc, live.is_some(), ready.len())
                 || staging
                     .failed
                     .get(doc)
@@ -2174,10 +2241,10 @@ impl Directory {
                 };
                 (root.clone(), signal.clone())
             };
-            let active = signal.clone();
+            let visible = signal.clone();
             let upload = self.relay.stage_book(
                 move || {
-                    if active.hidden() {
+                    if visible.hidden() {
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
                     Ok(root.directory.lock().unwrap().clone())
@@ -2186,11 +2253,18 @@ impl Directory {
                 &entry,
                 first,
             )?;
-            staging.queue.push_back(InitialUpload {
+            staging.enqueue(InitialUpload {
                 doc: doc.clone(),
+                live,
                 started: false,
+                signal: signal.clone(),
                 transfer: Box::pin(async move {
-                    let _slot = relay::TRANSFERS.acquire().await.unwrap();
+                    let priority = if live.is_some() {
+                        relay::Priority::Live
+                    } else {
+                        relay::Priority::Backfill
+                    };
+                    let _slot = priority.acquire().await;
                     let mark = signal.mark_transfer().await;
                     let result = upload.await;
                     signal.finish_transfer(mark, result.is_ok());
@@ -2318,6 +2392,8 @@ fn directory_tracks_confirmed_opens_without_replaying_page_turns() -> io::Result
 async fn initial_transfers_are_bounded_and_cancel_with_their_writer() {
     use futures_util::FutureExt;
     let mut staging = Staging::default();
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
     let (tx, mut starts) = tokio::sync::mpsc::unbounded_channel();
     let mut gates = BTreeMap::new();
     for name in ["a", "b", "c", "d"] {
@@ -2326,7 +2402,9 @@ async fn initial_transfers_are_bounded_and_cancel_with_their_writer() {
         gates.insert(name, release);
         staging.queue.push_back(InitialUpload {
             doc: name.into(),
+            live: None,
             started: false,
+            signal: relay::Signal::new(&journal),
             transfer: Box::pin(async move {
                 tx.send(name).unwrap();
                 wait.await.unwrap();
@@ -2351,6 +2429,80 @@ async fn initial_transfers_are_bounded_and_cancel_with_their_writer() {
     assert!(gates.remove("a").unwrap().send(()).is_err());
     drop(staging);
     assert!(gates.into_values().all(|gate| gate.send(()).is_err()));
+}
+
+#[tokio::test]
+async fn newest_registration_passes_only_unadmitted_waiters() -> io::Result<()> {
+    use futures_util::FutureExt;
+    let dir = tempfile::tempdir()?;
+    let journal = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let enqueue = |staging: &mut Staging, doc: &str, live| {
+        let signal = relay::Signal::new(&journal);
+        let slots = slots.clone();
+        let (finish, wait) = tokio::sync::oneshot::channel::<()>();
+        staging.enqueue(InitialUpload {
+            doc: doc.into(),
+            live,
+            started: false,
+            signal: signal.clone(),
+            transfer: Box::pin(async move {
+                let _slot = slots.acquire().await.unwrap();
+                let mark = signal.mark_transfer().await;
+                wait.await.unwrap();
+                signal.finish_transfer(mark, false);
+                Err(io::ErrorKind::WouldBlock.into())
+            }),
+        });
+        finish
+    };
+    let mut staging = Staging::default();
+    let a = enqueue(&mut staging, "a", None);
+    let waiting_b = enqueue(&mut staging, "b", None);
+    let c = enqueue(&mut staging, "c", None);
+    assert!(staging.drive().now_or_never().is_none());
+    assert!(staging.queue[0].signal.transferring());
+    assert!(staging.queue[1].started && !staging.queue[1].signal.transferring());
+    assert!(!staging.queue[2].started);
+
+    // A newer save of X must keep its place. Editing B supersedes X
+    // and the original wait for B, with no effect on admitted A.
+    let first = std::time::Instant::now();
+    let second = first + Duration::from_secs(1);
+    let third = second + Duration::from_secs(1);
+    let full = Registration::LIMIT - staging.queue.len();
+    assert!(!staging.can_enqueue("a", true, full));
+    assert!(!staging.can_enqueue("b", false, full));
+    assert!(staging.can_enqueue("b", true, full));
+    assert!(!staging.can_enqueue("x", true, full));
+    assert!(staging.can_enqueue("x", true, full - 1));
+    let x = enqueue(&mut staging, "x", Some(first));
+    assert!(staging.drive().now_or_never().is_none());
+    assert_eq!(staging.cursor, "b");
+    assert!(!staging.promote("x", second));
+    assert!(staging.can_enqueue("new", true, full - 1));
+    assert!(!staging.can_enqueue("new", false, full - 1));
+    assert!(staging.promote("b", second));
+    let b = enqueue(&mut staging, "b", Some(second));
+    assert!(x.is_closed() && waiting_b.is_closed());
+    slots.add_permits(1);
+    assert!(staging.drive().now_or_never().is_none());
+    assert_eq!(staging.queue[0].doc, "b");
+    assert!(staging.queue[0].signal.transferring());
+    assert!(!staging.promote("x", third));
+
+    // An ordinary completion must still advance C while B is in flight.
+    a.send(()).unwrap();
+    assert!(staging.drive().now_or_never().is_none());
+    assert_eq!(staging.cursor, "c");
+    assert!(staging.queue[1].signal.transferring());
+    b.send(()).unwrap();
+    assert!(staging.drive().now_or_never().is_none());
+    assert!(!staging.promote("b", second));
+    assert!(staging.promote("x", third));
+    assert!(!c.is_closed());
+
+    Ok(())
 }
 
 #[test]
