@@ -188,6 +188,7 @@ impl Change {
         fetch: impl FnMut(&str) -> R<Vec<u8>>,
         pdf: Option<&mut Option<(Chunks, Vec<u8>)>>,
         proofs: &mut backups::Proofs,
+        drawing: &mut Option<shapes::Replay>,
     ) -> R<Option<Vec<u8>>> {
         match self {
             Self::File(_)
@@ -215,7 +216,7 @@ impl Change {
                 if !name.ends_with("/overlay") {
                     return Err(INVALID);
                 }
-                s.validate()?;
+                s.receive(name, drawing)?;
             }
             _ => (),
         }
