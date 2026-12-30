@@ -206,19 +206,19 @@ async function events(signal: AbortSignal, user: string, stream: string, current
     start(controller) {
       let timer: ReturnType<typeof setTimeout>;
       let done = false, busy = false, dirty = false;
-      let last = performance.now();
+      let last = performance.now(), nextCheck = 0;
       const unsubscribe = subscribeChanges(user, {
         streams: new Set([stream]),
         wake() {
           if (done || dirty) return;
           dirty = true;
-          if (!busy) schedule(25);
+          if (!busy) schedule(0);
         },
       });
       if (!unsubscribe) fail(429, "Too many event subscriptions");
       function schedule(ms: number) {
         clearTimeout(timer);
-        timer = setTimeout(checkRevision, ms);
+        timer = setTimeout(checkRevision, Math.max(ms, Math.ceil(nextCheck - performance.now())));
       }
       async function checkRevision() {
         if (done) return;
@@ -228,6 +228,9 @@ async function events(signal: AbortSignal, user: string, stream: string, current
           else schedule(1000);
           return;
         }
+        // An isolated edit need not wait for a burst. Limit subsequent
+        // hints to one authority check per window, including in-flight wakes.
+        nextCheck = performance.now() + 25;
         busy = true;
         dirty = false;
         let changed = false;
@@ -250,7 +253,7 @@ async function events(signal: AbortSignal, user: string, stream: string, current
           busy = false;
           // Coalesce a burst, then sample once more to close the write race.
           // Idle clients need a heartbeat and a cross-process check only.
-          if (!done) schedule(dirty ? 25 : changed ? 1000 : 10_000);
+          if (!done) schedule(dirty ? 0 : changed ? 1000 : 10_000);
         }
       }
       stop = () => {

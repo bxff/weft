@@ -1,5 +1,5 @@
 import { flowSeeds } from "../../../scripts/flow-seeds";
-import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import type { SQL } from "bun";
 import {
@@ -693,6 +693,33 @@ test("stream events observe committed changes only and end on revocation", async
   abort.abort();
   expect(await next(unrelated)).toBe("closed");
 }, 6_000);
+
+test("the first idle edit wakes immediately and a following burst shares the next check", async () => {
+  const abort = new AbortController();
+  const response = await route(new Request(api(stream, "events"), { signal: abort.signal }));
+  const reader = response.body!.getReader();
+  await reader.read();
+  const clock = spyOn(performance, "now").mockReturnValue(1000);
+  const timer = spyOn(globalThis, "setTimeout");
+  try {
+    // Commit through the same storage path as another server process.
+    await alice.transaction(true, (tx, admit, g) =>
+      appendPack(tx, alice, admit, g, stream, [save(a, stream, 1)]), stream);
+    timer.mockClear();
+    notifyChanges("alice", stream);
+    expect(timer.mock.calls.map(call => call[1])).toEqual([0]);
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: changed\n\n");
+
+    clock.mockReturnValue(1007);
+    timer.mockClear();
+    for (let i = 0; i < 300; i++) notifyChanges("alice", stream);
+    expect(timer.mock.calls.map(call => call[1])).toEqual([18]);
+  } finally {
+    timer.mockRestore();
+    clock.mockRestore();
+    abort.abort();
+  }
+});
 
 test("a burst of local hints triggers a single authorized check, isolated by owner and stream", async () => {
   const abort = new AbortController();

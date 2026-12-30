@@ -358,7 +358,7 @@
     function hint(covered?: () => boolean) {
         // A second hint may refer to a different edit or the directory.
         if (pendingHint) pendingHint = true
-        else requestCheck(editWake, covered)
+        else requestCheck(covered ? 0 : editWake, covered)
     }
     function pageChanged() {
         pendingPage = true
