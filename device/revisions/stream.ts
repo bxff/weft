@@ -614,6 +614,7 @@ export class Stream {
             this.unsaved.delete(save.commitment)
         }
         if (fresh) this.connection.replayProgress?.verified?.(this.scope, this.log.count())
+        return fresh
     }
 
     // Only owner editor maintenance may do this extra work. A search,
@@ -1190,13 +1191,13 @@ export class Stream {
     // callback can run twice when storage has to make room, so it must not
     // mutate cached editor state or the WASM log.
     private allocate(build: (a: Allocation) => Tx, kind: string, basis: string,
-        delivery: 'outbox' | 'conditional', active?: () => boolean) {
+        delivery: 'outbox' | 'conditional', active?: () => boolean, known?: Uint8Array) {
         if (this.connection.guest === 'view') throw Error('Read-only link')
         return this.cache.append(a => {
             const { batch, ...report } = build(a)
             const outgoing = this.log.prepare(string({ ...a, generation: this.generation, now: Date.now(), kind }), batch, basis)
             return { ...unpack(outgoing), ...report }
-        }, () => !this.signal.aborted && (!active || active()), delivery)
+        }, () => !this.signal.aborted && (!active || active()), delivery, known)
     }
 
     async append(build: (a: Allocation) => Tx, kind = 'edit', basis = this.version(), active?: () => boolean) {
@@ -1207,8 +1208,12 @@ export class Stream {
             this.verifiedEpoch !== undefined && this.last && this.last === this.verifiedView &&
             this.last.tag === this.log.tag() ? this.last : undefined
         delete this.fresh
-        const sealed = await this.allocate(build, kind, basis, 'outbox', active)
-        await this.accept(sealed.save, sealed.objects)
+        const known = parent && this.epoch
+        const sealed = await this.allocate(build, kind, basis, 'outbox', active, known ?? undefined)
+        const accepted = await this.accept(sealed.save, sealed.objects)
+        // This advances only local replay. The outbox, hold, directory
+        // and relay receipt checks are still necessary.
+        if (accepted && sealed.localEpoch && this.epoch === known) this.epoch = sealed.localEpoch
         // A directory race can invalidate a conditional request in flight.
         // Keep large pastes on the normal path so a stale hint does not
         // cost a second upload of the entire drawing.

@@ -165,11 +165,13 @@ export class LocalLog {
     // In particular, the latest native clock must be read *inside* the same
     // transaction as the append. Two tabs may have rendered the same basis.
     async append<T extends Sealed>(seal: (at: Allocation) => T, active = () => true,
-        delivery: 'outbox' | 'conditional' = 'outbox'): Promise<T> {
+        delivery: 'outbox' | 'conditional' = 'outbox', known?: Uint8Array): Promise<T & { localEpoch?: Uint8Array }> {
         const key = this.root + 'writer'
         const date = this.root + 'modified'
         let stale: Writer | undefined
-        const allocate = () => this.store.update([key, this.authorKey, date], ([writer, author, modified]) => {
+        const keys = [key, this.authorKey, date]
+        if (known) keys.push(this.epoch)
+        const allocate = () => this.store.update(keys, ([writer, author, modified, before]) => {
             if (!active()) throw Error('Writer closed')
             const prior = writer && this.writerState(writer)
             const state = this.authorState(author)
@@ -204,9 +206,13 @@ export class LocalLog {
             // Burn its counters even on rejection, but only a relay receipt
             // can make the proposal visible. It must never be retried as ink.
             if (delivery === 'conditional') return { result, writes }
-            writes.push([this.epoch, random()])
+            // Only the committing transaction knows whether this edit
+            // immediately follows the writer's in-memory replay.
+            const epoch = random()
+            writes.push([this.epoch, epoch])
             const require = this.writeObjects(writes, new Set(save.objects), objects)
-            return { result, writes, require, insert: [
+            const appended = known && before && sameBytes(known, before) ? { ...result, localEpoch: epoch } : result
+            return { result: appended, writes, require, insert: [
                 [this.root + 'seen/' + id, receipt(save)],
                 [this.root + 'save/' + id, encode(save)],
                 [this.outbox + id, this.marker(save)],
