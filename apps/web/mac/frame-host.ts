@@ -18,6 +18,17 @@ export async function connectEditor(host: HTMLElement, origin: string, sheet: Sh
     let mounted = false
     let editable = false
     let loaded = false
+    let away = false
+    let resume: (() => void) | undefined
+    // A focused iframe can receive window events alone. Treat its
+    // messages as hints and verify the transition in the parent. The tab
+    // may also be frozen before either frame message can be delivered.
+    function focus() {
+        const active = !document.hidden && document.hasFocus()
+        if (away && active && document.activeElement === frame) resume?.()
+        away = !active
+    }
+    document.addEventListener('visibilitychange', focus, { signal })
     function disconnect() {
         if (signal.aborted) return
         stop.abort(Error('Editor disconnected. Refresh the page to reopen your draft.'))
@@ -32,6 +43,7 @@ export async function connectEditor(host: HTMLElement, origin: string, sheet: Sh
     listen(port1, signal, async message => {
         switch (message?.op) {
             case 'closed': return disconnect()
+            case 'focus': return focus()
             case 'photo':
                 if (typeof message.name !== 'string' || !valid_asset_filename(message.name))
                     throw Error('Invalid photo name.')
@@ -82,6 +94,7 @@ export async function connectEditor(host: HTMLElement, origin: string, sheet: Sh
         return {
             editable,
             previewComplete: !!sheet.readOnly && mode === mountedMode.preview,
+            onReturn(listener?: () => void) { resume = listener },
             async flush() { await request(port1, { op: 'flush' }, signal) },
             dispose() { stop.abort() },
         }

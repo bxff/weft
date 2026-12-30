@@ -202,10 +202,13 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
                 timer = window.setTimeout(check, Math.min(20000, 1500 * 2 ** retries))
         }
         const resume = () => { retries = 0; void check() }
+        const mounted = editor.current
+        mounted?.onReturn(resume)
         window.addEventListener('focus', resume)
         return () => {
             controller.abort()
             window.clearTimeout(timer)
+            mounted?.onReturn()
             window.removeEventListener('focus', resume)
         }
     }, [data, page, profile, doc.id, loading, leaving, saving, unsaved, error, pickupChanged])

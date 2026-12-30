@@ -14,6 +14,9 @@ export function receivePage(host: HTMLElement, menu: HTMLElement, origin?: strin
             !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(event.origin) || (origin && origin !== event.origin)) return
         window.removeEventListener('message', connect)
         window.addEventListener('pagehide', () => port.postMessage({ op: 'closed' }), { once: true, signal })
+        const focus = () => port.postMessage({ op: 'focus' })
+        window.addEventListener('blur', focus, { signal })
+        window.addEventListener('focus', focus, { signal })
         listen(port, signal, async message => {
             if (message.op === 'flush' && editor) return editor.flush()
             if (message.op !== 'open' || opened) throw Error('Reopen this page on your Mac.')
