@@ -1648,9 +1648,14 @@ export class StudioController {
         }
     }
 
+    private get pendingPhotoSrc() {
+        // Editable placements need the transparent PNG for alpha hit testing.
+        // The Mac preview locks native photos, so it can wait for the real source.
+        return this.opts.notebook.lockNativePhotos ? null : EMPTY_PHOTO_SRC
+    }
+
     private createNativeImageAsset(filename: string, w: number, h: number): TLAssetId {
         const mime = /\.jpe?g$/i.test(filename) ? 'image/jpeg' : 'image/png'
-        // tldraw accepts a data URL. Replace the placeholder once the journal decrypts the asset.
         const assetId = AssetRecordType.createId()
         this.editor.createAssets([
             {
@@ -1658,10 +1663,7 @@ export class StudioController {
                 typeName: 'asset',
                 type: 'image',
                 props: {
-                    // 1x1 transparent PNG: an empty src renders tldraw's
-                    // BLACK broken-image box for the whole fetch (owner:
-                    // "images are black for a LONG time"); blank beats black
-                    src: EMPTY_PHOTO_SRC,
+                    src: this.pendingPhotoSrc,
                     w,
                     h,
                     name: filename,
@@ -1731,7 +1733,7 @@ export class StudioController {
             display: url => {
                 if (this.disposed || !notebook.current()) return
                 const live = this.editor.getAsset(id)
-                const src = url ?? EMPTY_PHOTO_SRC
+                const src = url ?? this.pendingPhotoSrc
                 if (live?.type === 'image' && live.props.name === filename && live.props.src !== src) {
                     // Loading a photo is local display work, including on a read-only preview.
                     this.remote(() => this.editor.store.put([{ ...live, props: { ...live.props, src } }]))
