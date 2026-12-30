@@ -1136,13 +1136,34 @@ pub(crate) fn checked_bound_overlay(
     let Some(page) = Overlay::read(Some(overlay)) else {
         return false;
     };
-    page.shapes.iter().all(|s| {
-        s.data["kind"] != "arrow"
-            && ["inkChildren", "inkTargets"]
-                .iter()
-                .all(|field| s.data[*field].as_array().is_none_or(Vec::is_empty))
-            && s.projections(&mut bound).is_some()
-    })
+    page.shapes.iter().all(|s| checked_bound_shape(s, &mut bound))
+}
+
+#[cfg(unix)]
+fn checked_bound_shape(s: &Shape, bound: &mut impl FnMut(Portable) -> bool) -> bool {
+    s.data["kind"] != "arrow"
+        && ["inkChildren", "inkTargets"]
+            .iter()
+            .all(|field| s.data[*field].as_array().is_none_or(Vec::is_empty))
+        && s.projections(bound).is_some()
+}
+
+/// Use the identical sheet decoder and simple-shape predicate on the exact
+/// newly serialized row, at the same JSON nesting depth as the full sheet.
+#[cfg(unix)]
+pub(crate) fn checked_bound_row(
+    row: &[u8],
+    id: &str,
+    mut bound: impl FnMut(Portable) -> bool,
+) -> bool {
+    let mut bytes = Vec::with_capacity(row.len() + 13);
+    bytes.extend_from_slice(br#"{"shapes":["#);
+    bytes.extend_from_slice(row);
+    bytes.extend_from_slice(b"]}");
+    let Some(page) = Overlay::read(Some(&bytes)) else {
+        return false;
+    };
+    matches!(page.shapes.as_slice(), [s] if s.id == id && checked_bound_shape(s, &mut bound))
 }
 
 pub(super) fn reconcile_edit(

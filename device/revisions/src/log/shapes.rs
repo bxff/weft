@@ -178,9 +178,13 @@ pub(super) struct Projection {
     pub bytes: Vec<u8>,
     pub claims: BTreeMap<Portable, usize>,
     // Offsets originate only from this projection's own canonical serializer.
-    // They are not a proof of native ownership or page validity.
+    // A first pure addition checks the exact prior sheet once; subsequent
+    // additions preserve certified rows and check their new serialized slices.
+    // This proves only overlay structure, not native validity.
     #[cfg(unix)]
     rows: Option<Vec<std::ops::Range<usize>>>,
+    #[cfg(unix)]
+    checked_rows: bool,
     layers: Vec<Option<Portable>>,
     obsolete: Retired,
 }
@@ -594,6 +598,10 @@ fn sheet<'a>(
 
 #[cfg(unix)]
 impl Projection {
+    pub(super) fn checked_simple_sheet(&self) -> bool {
+        self.checked_rows && self.rows.is_some()
+    }
+
     // A directly selected, pure addition cannot change any old row. The
     // caller still validates the newly assembled projection against the
     // actual native page before setting the current overlay proof.
@@ -643,6 +651,21 @@ impl Projection {
         for owner in old.claims.values_mut() {
             *owner = *positions.get(*owner)?;
         }
+        let previous_claims = old.claims.len();
+        // No certification work on ordinary cold, historical or native-only
+        // materialization. Pay for the old sheet only when extending it.
+        if !old.checked_rows {
+            #[cfg(test)]
+            tests::SHEET_CHECKS.set(tests::SHEET_CHECKS.get() + 1);
+            let mut checked = 0;
+            if !crate::overlay::checked_bound_overlay(&old.bytes, |p| {
+                checked += 1;
+                old.claims.contains_key(&p)
+            }) || checked != previous_claims
+            {
+                return None;
+            }
+        }
         for (at, row) in rows.iter().enumerate() {
             if let Row::Added(s) = row {
                 s.projections(|p| old.claims.insert(p, at).is_none())?;
@@ -652,8 +675,25 @@ impl Projection {
             return None;
         }
         let (bytes, ranges) = sheet(rows.into_iter(), old.bytes.len())?;
+        let mut checked = 0;
+        for (at, id) in drawing.bindings.keys().enumerate() {
+            if update.edits.contains_key(id)
+                && !crate::overlay::checked_bound_row(&bytes[ranges[at].clone()], id, |p| {
+                    checked += 1;
+                    old.claims.get(&p) == Some(&at)
+                })
+            {
+                return None;
+            }
+        }
+        // Each new row's decoder rejects duplicate claims, and each claim
+        // is bound to that exact row. Count equality rules out missing ones.
+        if checked != old.claims.len() - previous_claims {
+            return None;
+        }
         old.bytes = bytes;
         old.rows = Some(ranges);
+        old.checked_rows = true;
         Some(old)
     }
 }
@@ -1008,7 +1048,7 @@ impl Drawing {
             let mut shape = Cow::Borrowed(&binding.current);
             #[cfg(unix)]
             if simple {
-                simple = binding.simple();
+                simple = binding.simple() && binding.current.id.as_str() == id.as_str();
             }
             let affected = |s: &Shape| s.projections(|p| !erased.contains(&p)).is_none();
             if !binding.alternatives.is_empty() && affected(&shape) {
@@ -1078,6 +1118,8 @@ impl Drawing {
             bytes,
             #[cfg(unix)]
             rows: ranges,
+            #[cfg(unix)]
+            checked_rows: false,
             claims: owners,
             layers,
             obsolete,

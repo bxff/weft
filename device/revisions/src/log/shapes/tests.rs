@@ -9,6 +9,8 @@ thread_local! {
     pub(super) static FINISHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(unix)]
     pub(super) static ROW_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(unix)]
+    pub(super) static SHEET_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static EDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1569,7 +1571,10 @@ fn suffix_reuse_serializes_one_row_instead_of_749_and_matches_full_serializer() 
         let u = suffix_update(&id, &shape);
         suffix_add(&mut d, &id, shape, &u);
     }
+    SHEET_CHECKS.set(0);
     let prior = d.finish(None).unwrap();
+    assert!(!prior.checked_simple_sheet());
+    assert_eq!(SHEET_CHECKS.get(), 0);
     assert_eq!(prior.rows.as_ref().unwrap().len(), 748);
     let id = "shape:0001";
     let shape = suffix_row(id, 900, "text");
@@ -1582,6 +1587,13 @@ fn suffix_reuse_serializes_one_row_instead_of_749_and_matches_full_serializer() 
     let cold = d.finish(None).unwrap();
     assert_eq!(ROW_WRITES.get(), 749);
     assert_eq!(updated.bytes, cold.bytes);
+    assert!(updated.checked_simple_sheet());
+    assert!(!cold.checked_simple_sheet());
+    assert_eq!(SHEET_CHECKS.get(), 1);
+    assert!(crate::overlay::checked_bound_overlay(
+        &updated.bytes,
+        |id| updated.claims.contains_key(&id),
+    ));
     assert_eq!(updated.claims, cold.claims);
     assert_eq!(updated.layers, cold.layers);
     #[derive(Serialize)]
@@ -1595,11 +1607,63 @@ fn suffix_reuse_serializes_one_row_instead_of_749_and_matches_full_serializer() 
     for (i, (shape, range)) in independent
         .shapes
         .iter()
-        .zip(updated.rows.unwrap())
+        .zip(updated.rows.as_ref().unwrap().iter().cloned())
         .enumerate()
     {
         assert_eq!(serde_json::to_vec(shape).unwrap(), updated.bytes[range]);
         shape.projections(|id| updated.claims[&id] == i).unwrap();
+    }
+    let id = "shape:another";
+    let shape = suffix_row(id, 901, "text");
+    let u = suffix_update(id, &shape);
+    suffix_add(&mut d, id, shape, &u);
+    let extended = Projection::inserted(updated, &d, &u).unwrap();
+    assert!(extended.checked_simple_sheet());
+    assert_eq!(SHEET_CHECKS.get(), 1, "old sheet was checked only once");
+    assert_eq!(extended.bytes, d.finish(None).unwrap().bytes);
+    assert!(crate::overlay::checked_bound_overlay(&extended.bytes, |id| {
+        extended.claims.contains_key(&id)
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn certified_suffix_checks_exact_new_serialization_and_every_owner() {
+    for case in ["valid", "duplicate", "bad-clock", "bad-id", "bad-field", "reserved"] {
+        let mut d = Drawing::default();
+        let old = suffix_row("shape:old", 14, "text");
+        let u = suffix_update("shape:old", &old);
+        suffix_add(&mut d, "shape:old", old, &u);
+        let prior = d.finish(None).unwrap();
+        assert!(!prior.checked_simple_sheet());
+        let id = "shape:new";
+        let mut row = suffix_row(id, 17, "text");
+        // These directly injected rows also cover unexpected serializer
+        // inputs, even though Record::read rejects them in real replay.
+        match case {
+            "duplicate" => row.data["rendered"][0]["items"][0]["clock"] = json!(14),
+            "bad-clock" => row.data["rendered"][0]["items"][0]["clock"] = json!(1u64 << 48),
+            "bad-id" => row.id = "shape:old".into(),
+            "bad-field" => row.data["version"] = json!(null),
+            "reserved" => row.data["shapeId"] = json!("shape:old"),
+            _ => {}
+        }
+        let u = suffix_update(id, &row);
+        suffix_add(&mut d, id, row, &u);
+        let fast = Projection::inserted(prior, &d, &u);
+        assert_eq!(fast.is_some(), case == "valid", "{case}");
+        if let Some(fast) = fast {
+            assert!(fast.checked_simple_sheet());
+            assert!(crate::overlay::checked_bound_overlay(&fast.bytes, |p| {
+                fast.claims.contains_key(&p)
+            }));
+            // Actual native ownership must still be fresh, not inherited
+            // from the structure certificate. The new line is absent.
+            let native = page(&ink::empty_page(AUTHOR).unwrap(), &[], &[(14, None), (15, None), (16, None)]);
+            assert!(fast.check(&native, false).is_err());
+            let native = page(&native, &[], &[(17, None)]);
+            assert!(fast.check(&native, false).is_ok());
+        }
     }
 }
 

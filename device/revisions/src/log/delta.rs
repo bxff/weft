@@ -483,10 +483,11 @@ fn fold_selected(
                             // semantics without parsing identical ink twice.
                             #[cfg(unix)]
                             if source.is_none() && matches!(view, Cached::Page(_)) {
-                                *_overlay_checked = crate::overlay::checked_bound_overlay(
-                                    &projection.bytes,
-                                    |id| projection.claims.contains_key(&id),
-                                );
+                                *_overlay_checked = projection.checked_simple_sheet()
+                                    || crate::overlay::checked_bound_overlay(
+                                        &projection.bytes,
+                                        |id| projection.claims.contains_key(&id),
+                                    );
                             }
                             Ok(None)
                         }
