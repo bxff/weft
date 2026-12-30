@@ -37,6 +37,8 @@ export class OfflineSession {
     get canEditText() { return !this.document.readOnly && textFits(this.document) }
     get visibleText() { return textFits(this.document) ? this.document.rootTextBlock?.text : undefined }
     get currentOverlay() { return this.current().overlay }
+    /** Already accepted page. Never materializes speculative local operations. */
+    get savedPage(): Readonly<PageView> { return this.base }
 
     nativeTarget(op: NativeReplacement | InkTransform): ItemRef | undefined {
         const ids = this.current().nativeIds

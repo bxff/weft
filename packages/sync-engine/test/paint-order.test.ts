@@ -135,6 +135,78 @@ test('mixed peers, file normalization, layer visibility and detached ink leave p
     expect(f.doc.layers()[1]!.visible).toBe(false)
 })
 
+for (const recreated of [false, true]) test('a later arrow edit forgets a prior native endpoint, recreated='+recreated, () => {
+    const f = fixture()
+    f.apply(draw('blue', 'a1'))
+    const item = f.pen()
+    const arrow = (ts: number) => {
+        const op = draw('black', 'a2', ts)
+        op.shape.kind = 'arrow'
+        op.shape.propsVersion = version(ts)
+        return op
+    }
+    const first = arrow(1)
+    first.inkTargets = [{ shapeId: 'shape:pen', item }]
+    const next = arrow(3)
+    next.parts[0]!.strokes[0]!.points[0]!.x++
+    const remove: LocalOp = { type: 'remove-shape', shapeId: next.shape.shapeId, version: version(2) }
+    f.apply(first, ...(recreated ? [remove] : []), next)
+    expect(f.view()).toEqual(['blue', 'pen', 'black'])
+    const latest = f.overlay.shapes.find(shape => shape.kind === 'arrow')!
+    expect(latest.version).toEqual(version(3))
+    expect(latest.inkTargets ?? []).toEqual([])
+})
+
+test('an order-only legacy upsert cannot erase a pending native endpoint', () => {
+    const f = fixture()
+    f.apply(draw('blue', 'a1'))
+    const item = f.pen()
+    const first = draw('black', 'a2')
+    first.shape.kind = 'arrow'
+    first.inkTargets = [{ shapeId: 'shape:pen', item }]
+    const reorder = draw('black', 'a3', 2)
+    reorder.shape.kind = 'arrow'
+    reorder.shape.renderRevision = first.shape.renderRevision
+    f.apply(first, reorder)
+    const latest = f.overlay.shapes.find(shape => shape.kind === 'arrow')!
+    expect(latest.version).toEqual(version(1))
+    expect(latest.browserIndex).toBe('a3')
+    expect(latest.inkTargets).toEqual(first.inkTargets)
+})
+
+test('replacing an arrow with the same geometry removes an explicitly cleared endpoint', () => {
+    const f = fixture()
+    f.apply(draw('blue', 'a1'))
+    const item = f.pen()
+    const first = draw('black', 'a2')
+    first.shape.kind = 'arrow'
+    first.inkTargets = [{ shapeId: 'shape:pen', item }]
+    const next = draw('black', 'a2', 2)
+    next.shape.kind = 'arrow'
+    next.shape.propsVersion = version(2)
+    next.shape.renderRevision = first.shape.renderRevision
+    next.shape.props = { color: 'black', weftArrowLinks: [] }
+    f.apply(first, next)
+    const latest = f.overlay.shapes.find(shape => shape.kind === 'arrow')!
+    expect(latest.version).toEqual(version(2))
+    expect(latest.inkTargets ?? []).toEqual([])
+})
+
+test('a recreated group without native members must not reclaim the old group’s pen', () => {
+    const f = fixture()
+    f.apply(draw('blue', 'a1'))
+    const item = f.pen()
+    const first = draw('group', 'a2', 1, [])
+    first.shape.kind = 'group'
+    first.inkChildren = [{ shapeId: 'shape:pen', index: 'a1', item }]
+    const next = draw('group', 'a2', 3, [])
+    next.shape.kind = 'group'
+    f.apply(first, { type: 'remove-shape', shapeId: next.shape.shapeId, version: version(2) }, next)
+    expect(f.view()).toEqual(['blue', 'pen'])
+    const latest = f.overlay.shapes.find(shape => shape.kind === 'group')!
+    expect(latest.inkChildren ?? []).toEqual([])
+})
+
 test('a partial re-projection stays below other objects and preserves its live prefix', () => {
     const f = fixture()
     const parts = ['fill:0', 'contour:0', 'label:glyph:0']
@@ -187,6 +259,32 @@ test('local grouped children order by ancestor slots and sibling index', () => {
     expect(f.view()).toEqual(['black', 'green', 'blue', 'red'])
 })
 
+test('a group reorder and layer change use the final shape and preserve metadata and loose ink', () => {
+    const f = fixture()
+    const group = draw('group', 'a2', 1, [])
+    group.shape.kind = 'group'
+    const green = draw('green', 'a0')
+    green.shape.parentId = group.shape.shapeId
+    f.apply(draw('blue', 'a1'), group, green, draw('red', 'a3'))
+    const pen = f.pen()
+    const copy = structuredClone(f.line(pen))
+    const earlier = f.items('red')[0]!
+    const layer = layerIdToRef(f.doc, f.doc.createLayer('Upper', { authorUuid: peer }))
+    f.apply(
+        order('group', 'a0', 2),
+        { ...draw('red', 'a3', 2), layer },
+        { type: 'set-opacity', shapeId: shapeId('red'), opacity: 0.5, version: version(3) },
+        { ...order('group', 'a9', 3), from: 'a2' },
+        { ...order('blue', 'a6', 3), from: 'stale' },
+    )
+    expect(f.view()).toEqual(['green', 'blue', 'pen', 'red'])
+    const red = f.overlay.shapes.find(shape => shape.shapeId === shapeId('red'))!
+    expect(red.opacity).toBe(0.5)
+    expect(red.layer).toEqual(layer)
+    expect(f.line(earlier).deletedLength).toBe(1)
+    expect(f.line(pen)).toEqual(copy)
+})
+
 test('a stale order supplied during a newer redraw cannot override the accepted native slot', () => {
     const f = fixture()
     f.apply(draw('blue', 'a1'), draw('red', 'a2'))
@@ -198,4 +296,17 @@ test('a stale order supplied during a newer redraw cannot override the accepted 
     f.apply(changed)
     expect(f.view()).toEqual(['blue', 'red'])
     expect(f.overlay.shapes.find(s => s.shapeId === shapeId('red'))!.browserIndex).toBe('a9')
+})
+
+test('a native reorder in the same batch can use ink the user just detached', () => {
+    const f = fixture()
+    f.apply(draw('blue', 'a1'), draw('red', 'a2'))
+    const item = f.items('blue')[0]!
+    const link = f.overlay.shapes.find(shape => shape.shapeId === shapeId('blue'))!
+    link.state = 'detached'
+    f.apply(
+        { type: 'release-shape', shapeId: link.shapeId, expectedDetached: structuredClone(link), version: version(2) },
+        { type: 'set-ink-index', item, paint: { before: null, rank: 1 } },
+    )
+    expect(f.view()).toEqual(['red', 'pen'])
 })

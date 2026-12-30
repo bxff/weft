@@ -705,7 +705,6 @@ export class StudioController {
     /** Page rect derived from the native paper size and visible content. */
     getPageGeometry(): PageGeometry {
         let maxY = -Infinity
-        const { pro: isPaperProScene } = notebookPaper(this.session.document.blocks)
         // Use the rendered anchor positions when extending the bottom of the page.
         const anchorOff = this.anchorOffsetByItem()
         for (const block of this.session.document.blocks) {
@@ -756,6 +755,11 @@ export class StudioController {
             // no DOM (tests) or layout failure: ink/image extents stand alone
         }
 
+        return this.paperGeometry(maxY)
+    }
+
+    // Paste needs the paper, never the bottom of all the ink and typed text.
+    private paperGeometry(maxY = -Infinity): PageGeometry {
         const { paper, journal } = this.opts.notebook
         if (journal.source && journal.source.fileIndex !== null) {
             const { zoom } = journal.source
@@ -770,6 +774,7 @@ export class StudioController {
         // All decoded pages use a centered x origin. The legacy reader
         // recenters older pages before they reach the editor. Moving or
         // erasing a stroke must never change the width of the paper.
+        const { pro: isPaperProScene } = notebookPaper(this.session.savedPage.doc.blocks)
         const wRm = notebookWidth(isPaperProScene)
         // Pages scroll indefinitely on-device, but the box must end somewhere
         // visible: one nominal screen minimum, modest room below the last
@@ -2171,11 +2176,25 @@ export class StudioController {
                 if (replacements.size) this.rebindNative(replacements)
                 for (const id of projected) this.projectedShapeIds.add(id)
                 const accepted = this.session.currentOverlay
+                // Collect only the submitted shapes. A missing shape may have
+                // lost to a tombstone, so stop only once every ID is present.
+                const byId = new Map<string, OverlayShape | null>()
+                for (const op of ops) {
+                    if (op.type === 'upsert-shape') byId.set(op.shape.shapeId, null)
+                    if (op.type === 'remove-shape') byId.set(op.shapeId, null)
+                }
+                let remaining = byId.size
+                if (remaining) for (const shape of accepted.shapes) {
+                    const id = shape.shapeId
+                    if (byId.get(id) !== null) continue
+                    byId.set(id, shape)
+                    if (!--remaining) break
+                }
                 const wonByPeer = ops.some(op => {
                     if (op.type !== 'upsert-shape' && op.type !== 'remove-shape') return false
                     const id = op.type === 'upsert-shape' ? op.shape.shapeId : op.shapeId
                     const submitted = op.type === 'upsert-shape' ? op.shape.version : op.version
-                    const shape = accepted.shapes.find(candidate => candidate.shapeId === id)
+                    const shape = byId.get(id)
                     const winner = shape?.version ?? accepted.tombstones?.[id]
                     return winner && (winner.ts > submitted.ts ||
                         (winner.ts === submitted.ts && winner.actor > submitted.actor))
@@ -2185,7 +2204,7 @@ export class StudioController {
                 else for (const op of ops) {
                     // Avoid walking the page on every stroke when all layers are visible.
                     if (op.type === 'upsert-shape' && op.layer) {
-                        const layer = accepted.shapes.find(s => s.shapeId === op.shape.shapeId)?.layer
+                        const layer = byId.get(op.shape.shapeId)?.layer
                         if (layer) this.overlayLayers.set(op.shape.shapeId, layer)
                     }
                 }
@@ -2968,7 +2987,7 @@ export class StudioController {
                     lines = batch.lines
                     if (batch.notice) prepared.notice = batch.notice
                 } else if (prepared.type === 'photos') {
-                    const batch = await prepareClipboardFiles(editor, prepared.files, this.getPageGeometry().w)
+                    const batch = await prepareClipboardFiles(editor, prepared.files, this.paperGeometry().w)
                     content = batch.content
                     images = batch.images
                 } else {
@@ -3054,7 +3073,7 @@ export class StudioController {
         if (roots.some(s => previous.has(s.id) || !isPageId(s.parentId))) return
         const box = editor.getSelectionPageBounds()
         if (!box) return
-        const page = this.getPageGeometry()
+        const page = this.paperGeometry()
         const center = editor.getViewportPageBounds().center
         const room = Math.max(0, (page.w - box.w) / 2)
         const x = box.minX < page.x || box.maxX > page.x + page.w
@@ -3402,10 +3421,11 @@ export class StudioController {
     // A local gesture follows every write to this shape that the browser
     // has seen. Other shapes and the time spent rendering do not affect it.
     private shapeEditVersion(id: string): OpVersion {
-        const overlay = this.session?.currentOverlay
-        const shape = overlay?.shapes.find(s => s.shapeId === id)
+        // Every local shape stamp, including in-flight writes, was reserved here.
+        const overlay = this.session.savedPage.overlay
+        const shape = overlay.shapes.find(s => s.shapeId === id)
         const prior = Math.max(shape?.version.ts ?? 0, shape?.opacityVersion?.ts ?? 0,
-            shape?.browserIndexVersion?.ts ?? 0, overlay?.tombstones?.[id]?.ts ?? 0, this.issuedShapeVersions.get(id) ?? 0)
+            shape?.browserIndexVersion?.ts ?? 0, overlay.tombstones?.[id]?.ts ?? 0, this.issuedShapeVersions.get(id) ?? 0)
         const ts = Math.max(Date.now(), Number.isSafeInteger(prior + 1) ? prior + 1 : 0)
         this.issuedShapeVersions.set(id, ts)
         return { ts, actor: this.opts.clientId }

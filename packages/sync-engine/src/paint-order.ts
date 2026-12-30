@@ -110,9 +110,9 @@ export class PaintEdit {
         return true
     }
 
-    apply(doc: RmDocument, overlay: OverlayDocument, authorUuid: string) {
+    apply(doc: RmDocument, overlay: OverlayDocument, authorUuid: string, shapes?: ReadonlyMap<string, OverlayShape>) {
         if (!this.changes.size && !this.native.length && !this.groups.size || this.appended(doc, overlay)) return
-        const shapes = new Map(overlay.shapes.map(shape => [shape.shapeId, shape]))
+        shapes ??= new Map(overlay.shapes.map(shape => [shape.shapeId, shape]))
         if (this.groups.size) for (const shape of overlay.shapes) {
             if (!shape.parentId || shape.kind === 'group' || shape.state !== 'live' || this.changes.has(shape.shapeId)) continue
             if (path(shape, shapes).some((id, i) => i % 2 === 1 && this.groups.has(id))) {
