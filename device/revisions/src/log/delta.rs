@@ -925,7 +925,22 @@ fn fold_selected(
                 }
                 return Ok(Cached::Opaque(f));
             }
-            let Some(page) = ink::apply_borrowed(initial.as_deref(), &edits) else {
+            let appended = || {
+                if initial.is_some() || edits.len() < 3 {
+                    return None;
+                }
+                // Only directly selected native rows can carry this parse proof.
+                let mut rows = active();
+                ink::append_pens(edits.iter().map(|edit| {
+                    let row = rows.next()?.1;
+                    let Change::Native(signed) = &row.data else {
+                        return None;
+                    };
+                    std::ptr::eq(*edit, signed).then_some((signed, &row.checked_pen))
+                }))
+            };
+            let Some(page) = appended().or_else(|| ink::apply_borrowed(initial.as_deref(), &edits))
+            else {
                 if initial.is_none() {
                     if let Some(raw) = split_original() {
                         if binding.is_none() && ink::retained_page(raw) {
