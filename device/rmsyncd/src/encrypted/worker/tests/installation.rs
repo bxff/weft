@@ -605,3 +605,257 @@ async fn editor_lock_during_reload_does_not_repeat_the_signal() -> io::Result<()
     assert!(log.fully_confirmed());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn displaced_sources_retain_their_cleanup_receipt_until_directory_sync() -> io::Result<()> {
+    for kind in ["pdf", "epub"] {
+        let mut f = Fixture::with_kind(kind)?;
+        let root = f.state.store.xochitl_dir.clone();
+        let source = root.join(format!("{DOC}.{kind}"));
+        let index = root.join(".tree");
+        fs::write(&index, tree(&fs::read(f.page())?))?;
+        f.step(&mut Worker::default()).await?;
+        let (mut d, saves) = {
+            let mut j = f.book.journal.lock().unwrap();
+            j.capture(
+                LIVE,
+                [Ok((kind.into(), b"replacement".to_vec()))],
+                || Ok(()),
+            )?;
+            let inventory = j.inventory();
+            j.confirm(&inventory)?;
+            let d = j.delivery(WRITER, false)?.unwrap();
+            assert_eq!(d.keys, [kind]);
+            let saves = j.ids().cloned().collect::<Vec<_>>();
+            (d, saves)
+        };
+        let displaced = root.join(format!(".weft-{}-{kind}", d.source));
+        let slot = displaced.clone();
+        let hook = move |point: &str| {
+            if point == "committed" {
+                assert_eq!(fs::read(&slot).unwrap(), b"original");
+                crate::store::fail_directory_sync_once(&root);
+            }
+        };
+        let error = delivery::EDIT_DURING_INSTALL
+            .scope(Box::new(hook), f.step(&mut Worker::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected asset directory sync failure");
+        assert!(!displaced.try_exists()?);
+        assert_eq!(fs::read(&source)?, b"replacement");
+
+        // An absent slot after the failed fsync is not proof of a durable
+        // unlink. A second failed fsync on retry must retain the receipt.
+        d.committed = true;
+        assert!(
+            f.book
+                .journal
+                .lock()
+                .unwrap()
+                .delivery(WRITER, true)?
+                .as_ref()
+                == Some(&d)
+        );
+        let root = f.state.store.xochitl_dir.clone();
+        let hook = move |point: &str| {
+            if point == "committed" {
+                crate::store::fail_directory_sync_once(&root);
+            }
+        };
+        let error = delivery::EDIT_DURING_INSTALL
+            .scope(Box::new(hook), f.step(&mut Worker::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected asset directory sync failure");
+        assert!(!displaced.try_exists()?);
+        assert!(
+            f.book
+                .journal
+                .lock()
+                .unwrap()
+                .delivery(WRITER, true)?
+                .as_ref()
+                == Some(&d)
+        );
+
+        // Model the unlink not surviving a power failure, and require
+        // cleanup without a second install.
+        fs::write(&displaced, b"original")?;
+        drop(f.book.journal);
+        let log = Journal::open(&f._temp.path().join("history"), vault())?;
+        assert!(log.delivery(WRITER, true)?.as_ref() == Some(&d));
+        assert_eq!(log.head(WRITER).as_ref(), Some(&d.source));
+        assert!(log.ids().eq(&saves));
+        f.book.journal = Arc::new(Mutex::new(log));
+        f.book.stamps.clear();
+        f.step(&mut Worker::default()).await?;
+        assert!(!displaced.try_exists()?);
+        assert_eq!(fs::read(&source)?, b"replacement");
+        assert_eq!(fs::read(f.page())?, f.projection);
+        assert_eq!(fs::read(&index)?, tree(&f.projection));
+        drop(f.book.journal);
+        let log = Journal::open(&f._temp.path().join("history"), vault())?;
+        assert!(log.ids().eq(&saves));
+        assert!(log.delivery(WRITER, true)?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_ink_checks_its_predecessor_once_after_staging() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Race {
+        None,
+        AlreadyInstalled,
+        AlreadyInstalledSyncFails,
+        Diverged,
+        DirectorySync,
+    }
+
+    let mut reads = Vec::new();
+    for race in [
+        Race::None,
+        Race::AlreadyInstalled,
+        Race::AlreadyInstalledSyncFails,
+        Race::Diverged,
+        Race::DirectorySync,
+    ] {
+        let mut f = Fixture::new()?;
+        let page = f.page();
+        let start = fs::metadata(&page)?.ino();
+        let index = f.state.store.xochitl_dir.join(".tree");
+        let prior = fs::read(&page)?;
+        fs::write(&index, tree(&prior))?;
+        let wanted = f.projection.clone();
+        let path = page.clone();
+        let counter = Arc::new(Mutex::new((false, 0)));
+        let observer = counter.clone();
+        let hook = move |point: &str| {
+            let mut state = observer.lock().unwrap();
+            match point {
+                "stage" => {
+                    state.0 = true;
+                    match race {
+                        Race::None => (),
+                        Race::AlreadyInstalled => fs::write(&path, &wanted).unwrap(),
+                        Race::AlreadyInstalledSyncFails => {
+                            fs::write(&path, &wanted).unwrap();
+                            crate::store::fail_directory_sync_once(path.parent().unwrap())
+                        }
+                        Race::Diverged => fs::write(&path, DIVERGED).unwrap(),
+                        Race::DirectorySync => {
+                            crate::store::fail_directory_sync_once(path.parent().unwrap())
+                        }
+                    }
+                }
+                "before-index" => state.0 = false,
+                "check-target" if state.0 => state.1 += 1,
+                _ => (),
+            }
+        };
+        let mut worker = Worker::default();
+        let result = delivery::EDIT_DURING_INSTALL
+            .scope(Box::new(hook), f.step(&mut worker))
+            .await;
+        let success = matches!(race, Race::None | Race::AlreadyInstalled);
+        if success {
+            result?;
+            assert_eq!(fs::read(&index)?, tree(&f.projection));
+        } else {
+            let error = result.unwrap_err();
+            if matches!(race, Race::DirectorySync | Race::AlreadyInstalledSyncFails) {
+                assert_eq!(error.to_string(), "injected asset directory sync failure");
+            }
+            assert_eq!(fs::read(&index)?, tree(&prior));
+        }
+        if matches!(
+            race,
+            Race::AlreadyInstalled | Race::AlreadyInstalledSyncFails | Race::Diverged
+        ) {
+            assert_eq!(fs::metadata(&page)?.ino(), start);
+        }
+        if race == Race::Diverged {
+            assert_eq!(fs::read(&page)?, DIVERGED);
+        } else {
+            assert_eq!(fs::read(&page)?, f.projection);
+        }
+        drop(f.book.journal);
+        let log = Journal::open(&f._temp.path().join("history"), vault())?;
+        assert_eq!(log.delivery(WRITER, true)?.is_none(), success);
+        assert_eq!(log.needs_install(WRITER), !success);
+        reads.push(counter.lock().unwrap().1);
+    }
+    assert_eq!(reads, [1, 1, 1, 1, 1]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ink_install_finishes_in_one_verified_state_change() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let path = f.page();
+    let index = f.state.store.xochitl_dir.join(".tree");
+    fs::write(&index, tree(&fs::read(&path)?))?;
+    let journal = f.book.journal.clone();
+    let saved = journal.lock().unwrap().ids().cloned().collect::<Vec<_>>();
+    let stage = Arc::new(Mutex::new(None));
+    let observed = stage.clone();
+    let hook = move |point: &str| {
+        if point == "stage" {
+            *observed.lock().unwrap() = Some(journal.lock().unwrap().progress());
+        }
+    };
+    let mut worker = Worker::default();
+    delivery::EDIT_DURING_INSTALL
+        .scope(Box::new(hook), f.step(&mut worker))
+        .await?;
+    assert_eq!(fs::read(&path)?, f.projection);
+    assert_eq!(fs::read(&index)?, tree(&f.projection));
+    drop(f.book.journal);
+    let log = Journal::open(&f._temp.path().join("history"), vault())?;
+    assert_eq!(log.progress(), stage.lock().unwrap().unwrap() + 1);
+    assert!(log.ids().eq(&saved));
+    assert!(log.delivery(&f.writer, true)?.is_none());
+    assert!(!log.needs_install(&f.writer));
+    let tip = log.head(&f.writer).unwrap();
+    assert_eq!(log.read(&tip, &format!("{PAGE}/ink"))?, Some(f.projection));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_ink_does_not_stage_into_a_redirected_directory() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let page = f.page();
+    let index = f.state.store.xochitl_dir.join(".tree");
+    let prior = fs::read(&page)?;
+    fs::write(&index, tree(&prior))?;
+    let original = page.parent().unwrap().to_owned();
+    let displaced = original.with_extension("before-stage");
+    let foreign = tempfile::tempdir()?;
+    let foreign_path = foreign.path().to_owned();
+    let displaced_path = displaced.clone();
+    let hook = move |point: &str| {
+        if point == "stage" {
+            fs::rename(&original, &displaced_path).unwrap();
+            std::os::unix::fs::symlink(&foreign_path, &original).unwrap();
+        }
+    };
+    let mut worker = Worker::default();
+    let _error = delivery::EDIT_DURING_INSTALL
+        .scope(Box::new(hook), f.step(&mut worker))
+        .await
+        .unwrap_err();
+    assert_eq!(fs::read_dir(foreign.path())?.count(), 0);
+    assert_eq!(fs::read(displaced.join(page.file_name().unwrap()))?, prior);
+    assert_eq!(fs::read(&index)?, tree(&prior));
+    assert!(f
+        .book
+        .journal
+        .lock()
+        .unwrap()
+        .delivery(WRITER, true)?
+        .is_some());
+    Ok(())
+}

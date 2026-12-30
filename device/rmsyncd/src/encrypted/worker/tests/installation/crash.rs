@@ -294,7 +294,7 @@ async fn replay(
         projection,
         ..
     } = f;
-    let (mut pending, saves, title) = {
+    let (pending, saves, title) = {
         let log = book.journal.lock().unwrap();
         let d = log.delivery(WRITER, false)?.unwrap();
         assert_eq!(d.keys, [key.clone(), "metadata".into()]);
@@ -325,11 +325,11 @@ async fn replay(
         tree(if indexed { &projection } else { &prior })
     );
     assert_eq!(fs::read(&content)?, unchanged);
-    pending.committed = committed;
     let expected = {
         let log = open(&root)?;
         assert!(log.ids().eq(&saves));
-        assert!(log.delivery(WRITER, true)?.as_ref() == Some(&pending));
+        // No displaced source exists. Once committed, there is no intent to replay.
+        assert!(log.delivery(WRITER, true)?.as_ref() == (!committed).then_some(&pending));
         assert_eq!(
             log.head(WRITER).as_ref(),
             Some(if committed {

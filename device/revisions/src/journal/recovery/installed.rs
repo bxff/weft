@@ -894,3 +894,75 @@ fn prior_format_held_page_keeps_its_older_physical_parent_on_capture() -> io::Re
     }
     Ok(())
 }
+
+#[test]
+fn failed_ink_finish_keeps_the_staged_receipt_until_reopen() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    install(dir.path(), Provenance::Editor, true)?;
+    let path = dir.path().join("journal.v3");
+    let mut j = open(dir.path())?;
+    let d = j.delivery(WRITER, true)?.unwrap();
+    let before = j.progress();
+    let mut stale = d.clone();
+    stale.keys.clear();
+    assert!(j.finish_without_cleanup(&stale).is_err());
+    assert_eq!(j.progress(), before);
+
+    let previous = fs::read(&path)?;
+    fs::write(&path, b"replacement")?;
+    assert!(j.finish_without_cleanup(&d).is_err());
+    assert!(j.check_root().is_err());
+    assert_eq!(j.head(WRITER).as_ref(), Some(&d.parent));
+    assert!(j.needs_install(WRITER));
+    assert_eq!(fs::read(&path)?, b"replacement");
+    drop(j);
+
+    fs::write(&path, previous)?;
+    let mut j = open(dir.path())?;
+    assert!(j.delivery(WRITER, true)?.as_ref() == Some(&d));
+    j.finish_without_cleanup(&d)?;
+    drop(j);
+
+    let mut j = open(dir.path())?;
+    assert_eq!(j.progress(), before + 1);
+    assert!(j.delivery(WRITER, true)?.is_none());
+    assert_eq!(j.head(WRITER).as_ref(), Some(&d.source));
+    let pen = with_pen(j.read(&d.source, INK)?.unwrap());
+    let capture = || [Ok((INK.into(), pen.clone()))];
+    j.capture(WRITER, capture(), || Ok(()))?;
+    drop(j);
+    let mut j = open(dir.path())?;
+    j.capture(WRITER, capture(), || Ok(()))?;
+    assert_eq!(j.ids().len(), 3);
+    assert_eq!(j.read(&j.head(WRITER).unwrap(), INK)?, Some(pen));
+    Ok(())
+}
+
+#[test]
+fn unfinished_cleanup_preserves_the_committed_receipt_across_restart() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    install(dir.path(), Provenance::Editor, true)?;
+    let mut j = open(dir.path())?;
+    let d = j.delivery(WRITER, true)?.unwrap();
+    let before = j.progress();
+    let failed = j.finish_delivery(&d, || Err(io::ErrorKind::Interrupted.into()));
+    assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    drop(j);
+
+    let mut j = open(dir.path())?;
+    let pending = j.delivery(WRITER, true)?.unwrap();
+    assert!(pending.committed);
+    assert_eq!(pending.source, d.source);
+    assert_eq!(j.progress(), before + 1);
+    assert!(j.finish_without_cleanup(&pending).is_err());
+    let mut cleaned = false;
+    j.finish_delivery(&pending, || {
+        cleaned = true;
+        Ok(())
+    })?;
+    assert!(cleaned);
+    assert_eq!(j.progress(), before + 2);
+    drop(j);
+    assert!(open(dir.path())?.delivery(WRITER, true)?.is_none());
+    Ok(())
+}

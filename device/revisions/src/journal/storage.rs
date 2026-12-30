@@ -612,3 +612,67 @@ fn an_old_draft_receipt_preserves_coverage_until_the_relay_reconfirms() -> io::R
     assert!(open().is_err());
     Ok(())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn directory_sync_failure_after_install_requires_reopening_the_journal() -> io::Result<()> {
+    use rustix::fs::{open, Mode, OFlags};
+
+    let home = tempfile::tempdir()?;
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let reopen = || Journal::open(home.path(), vault.clone());
+    let writer = "02".repeat(16);
+    let mut j = reopen()?;
+    let mut first = Batch::default();
+    first.put("api/file".into(), None, Some(vec![1])).unwrap();
+    j.publish("edit", first)?;
+    j.attach(&writer, Provenance::Editor, Some(&j.inventory().tag))?;
+    let mut next = Batch::default();
+    next.put("api/file".into(), Some(vec![1]), Some(vec![2]))
+        .unwrap();
+    j.publish("edit", next)?;
+    j.confirm(&j.inventory())?;
+    let d = j.delivery(&writer, false)?.unwrap();
+    j.stage_delivery(&d)?;
+    let progress = j.progress();
+    let path = home.path().join(STATE);
+    let staged = fs::read(&path)?;
+
+    // Keep the original lock held. O_PATH refers to that same directory
+    // but fails the real sync_all after the new state has been renamed.
+    let bad = File::from(open(
+        home.path(),
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let lock = std::mem::replace(&mut Arc::get_mut(&mut j.disk.lock).unwrap().0, bad);
+    j.disk.check()?;
+    let err = j.finish_without_cleanup(&d).unwrap_err();
+    Arc::get_mut(&mut j.disk.lock).unwrap().0 = lock;
+    assert_eq!(
+        err.raw_os_error(),
+        Some(rustix::io::Errno::BADF.raw_os_error())
+    );
+    assert!(j.uncertain && j.check_root().is_err());
+    assert!(j.needs_install(&writer));
+    assert_eq!(j.head(&writer).as_ref(), Some(&d.parent));
+    assert_ne!(fs::read(&path)?, staged);
+    drop(j);
+
+    // Either state may survive a crash. Only the staged one needs a retry.
+    for retry in [false, true] {
+        if retry {
+            fs::write(&path, &staged)?;
+            let mut j = reopen()?;
+            assert!(j.delivery(&writer, true)?.as_ref() == Some(&d));
+            j.finish_without_cleanup(&d)?;
+        }
+        let j = reopen()?;
+        assert_eq!(j.progress(), progress + 1);
+        assert_eq!(j.head(&writer).as_ref(), Some(&d.source));
+        assert!(!j.needs_install(&writer));
+        assert!(j.delivery(&writer, true)?.is_none());
+        assert_eq!(j.ids().len(), 2);
+    }
+    Ok(())
+}

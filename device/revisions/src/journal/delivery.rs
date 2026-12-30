@@ -422,6 +422,10 @@ impl Journal {
         if d.committed {
             return Err(stale());
         }
+        self.clear_delivery(d)
+    }
+
+    fn clear_delivery(&mut self, d: &Delivery) -> io::Result<()> {
         self.state.copies.get_mut(&d.writer).unwrap().pending = None;
         self.commit()
     }
@@ -444,14 +448,42 @@ impl Journal {
         self.finish_installs(d, original.into_iter().collect(), cleanup)
     }
 
-    /// After whole-install filesystem verification, retain just the old
-    /// spellings proven independently for this delivery and generation.
+    /// With no displaced files to remove, record the verified view and
+    /// retire the resumable intent in the same durable state transition.
+    pub fn finish_without_cleanup(&mut self, d: &Delivery) -> io::Result<()> {
+        if d.committed {
+            return Err(stale());
+        }
+        self.apply_install(d, Vec::new())?;
+        self.clear_delivery(d).inspect_err(|_| {
+            // An uncertain journal must reopen. Keep even the advisory
+            // head and installation status at the previous boundary.
+            let copy = self.state.copies.get_mut(&d.writer).unwrap();
+            copy.view = d.previous.clone();
+            copy.pending = Some(d.clone());
+        })
+    }
+
+    /// Record the new view before removing any displaced original. A
+    /// restart after this commit resumes cleanup, never the file install.
     pub fn finish_installs(
         &mut self,
         d: &Delivery,
         originals: Vec<OriginalInk>,
         cleanup: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
+        self.apply_install(d, originals)?;
+        if !d.committed {
+            self.commit()?;
+        }
+        cleanup()?;
+        self.check_root()?;
+        self.clear_delivery(d)
+    }
+
+    /// After whole-install filesystem verification, retain just the old
+    /// spellings proven independently for this delivery and generation.
+    fn apply_install(&mut self, d: &Delivery, originals: Vec<OriginalInk>) -> io::Result<()> {
         self.require_agreement()?;
         self.verify_delivery(d)?;
         if !originals.is_empty() {
@@ -512,12 +544,8 @@ impl Journal {
                 files,
             };
             copy.pending.as_mut().unwrap().committed = true;
-            self.commit()?;
         }
-        cleanup()?;
-        self.check_root()?;
-        self.state.copies.get_mut(&d.writer).unwrap().pending = None;
-        self.commit()
+        Ok(())
     }
 
     /// Check a stale editor index only after every file is already installed.

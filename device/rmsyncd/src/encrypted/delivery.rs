@@ -248,7 +248,7 @@ impl Change<'_> {
         book: &Notebook,
         tip: &str,
         resume: bool,
-        verify: impl Fn() -> io::Result<()>,
+        verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let root = self.path.parent().ok_or_else(invalid)?;
         let slot = self.source_slot(tip);
@@ -292,6 +292,8 @@ impl Change<'_> {
     }
 
     fn installed(&self) -> io::Result<bool> {
+        #[cfg(test)]
+        exit_after("check-target");
         let limit = if matches!(self.target_file, Target::Source) {
             MAX_SOURCE_BYTES
         } else {
@@ -535,7 +537,12 @@ impl Notebook {
                 log.stage_delivery(&delivery)?;
             }
             local.verify_document(&self.document)?;
-            return log.finish_delivery(&delivery, || Ok(())).map(|_| false);
+            if delivery.committed {
+                log.finish_delivery(&delivery, || Ok(()))?;
+            } else {
+                log.finish_without_cleanup(&delivery)?;
+            }
+            return Ok(false);
         }
         let affected = changes
             .iter()
@@ -747,13 +754,17 @@ impl Notebook {
             }
             // Replay a partially installed group in dependency order.
             for c in &changes {
-                if c.installed()? {
+                // Fresh ink already passed the predecessor check. Decide
+                // once more after the temporary file is durable.
+                let fresh_ink = !resume && matches!(c.target_file, Target::Ink(_));
+                if !fresh_ink && c.installed()? {
                     if resume {
                         sync_directory(c.path.parent().ok_or_else(invalid)?)?;
                     }
                     continue;
                 }
-                let verify = || {
+                let mut keep_target = false;
+                let mut verify = || {
                     if matches!(c.target_file, Target::Catalogue) {
                         if check(false)? != catalogue {
                             return Err(invalid());
@@ -769,7 +780,25 @@ impl Notebook {
                     }
                     verify_session()?;
                     c.check_destination(store, doc)?;
-                    if document_files(&store.xochitl_dir, doc)? != catalogue || c.installed()? {
+                    if document_files(&store.xochitl_dir, doc)? != catalogue {
+                        return Err(invalid());
+                    }
+                    if c.installed()? {
+                        // An independent writer installed the exact target.
+                        // Verify that file is durable before preserving it;
+                        // a failed sync must leave the delivery pending.
+                        if fresh_ink {
+                            let dir = c.path.parent().ok_or_else(invalid)?;
+                            let parent = directory(dir)?;
+                            let file = regular_file(
+                                &parent,
+                                c.path.file_name().ok_or_else(invalid)?,
+                                MAX_PAGE_BYTES,
+                            )?;
+                            file.sync_all()?;
+                            sync_directory(dir)?;
+                            keep_target = true;
+                        }
                         return Err(invalid());
                     }
                     Ok(())
@@ -802,7 +831,19 @@ impl Notebook {
                 } else {
                     // A title or catalogue rename wakes the same watcher as ink.
                     // Only the exact installed file can bypass the editor quiet gate.
-                    store.publish_file(&c.path, &bytes, c.prior.is_none(), verify)?;
+                    // Preserve the pre-stage rejection of a non-directory
+                    // even when the first file hash now happens later.
+                    if fresh_ink {
+                        let dir = c.path.parent().ok_or_else(invalid)?;
+                        if !dir.symlink_metadata()?.is_dir() {
+                            return Err(invalid());
+                        }
+                    }
+                    let result = store.publish_file(&c.path, &bytes, c.prior.is_none(), verify);
+                    if keep_target {
+                        continue;
+                    }
+                    result?;
                 }
                 if matches!(
                     c.target_file,
@@ -1045,20 +1086,37 @@ impl Notebook {
         originals: Vec<OriginalInk>,
     ) -> io::Result<()> {
         let mut displaced = Vec::new();
+        let mut cleanup_dirs = BTreeSet::new();
         for c in changes {
             if matches!(c.target_file, Target::Source) {
-                displaced.extend(c.verify_source(&delivery.source)?);
+                let previous = c.verify_source(&delivery.source)?;
+                // A previous unlink may have succeeded before its directory
+                // sync failed. On replay, an absent slot does not prove that
+                // the deletion is durable; certify its parent again.
+                if delivery.committed || previous.is_some() {
+                    cleanup_dirs.insert(c.path.parent().ok_or_else(invalid)?);
+                }
+                displaced.extend(previous);
             }
         }
         let mut log = self.journal.lock().unwrap();
         local.verify_document(&self.document)?;
+        if displaced.is_empty() && originals.is_empty() && !delivery.committed {
+            log.finish_without_cleanup(delivery)?;
+            #[cfg(test)]
+            exit_after("committed");
+            return Ok(());
+        }
         log.finish_installs(delivery, originals, || {
             #[cfg(test)]
             exit_after("committed");
             for file in displaced {
                 local.verify_document(&self.document)?;
                 fs::remove_file(&file)?;
-                sync_directory(file.parent().ok_or_else(invalid)?)?;
+            }
+            for dir in cleanup_dirs {
+                local.verify_document(&self.document)?;
+                sync_directory(dir)?;
             }
             Ok(())
         })
