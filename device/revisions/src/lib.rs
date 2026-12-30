@@ -287,6 +287,13 @@ impl RecoveryKey {
         self.pins.is_some()
     }
 
+    /// A present pin always has at least one tip. Copy only the requested
+    /// notebook's tips into the browser, using the already validated key.
+    #[cfg(target_arch = "wasm32")]
+    pub fn tips(&self, scope: &str) -> Vec<String> {
+        self.pinned_tips(scope).unwrap_or_default().to_vec()
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn read_directory(&self, bytes: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
         directory::listing(&self.checked_directory(bytes, at)?)

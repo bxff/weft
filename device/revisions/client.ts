@@ -1204,12 +1204,11 @@ export class Library {
     // Recovery can keep the original proof while a notebook is away. Every
     // open checks that same proof, including the first open after its return.
     async verifyPins({ deferUnavailable = false } = {}) {
-        const { proof, entries } = this.#current
-        if (!proof) return 0
-        const saved = new Set(JSON.parse(proof.file).pins.map(([id]: [string]) => id))
+        if (!this.#current.proof) return 0
         let deferred = 0
-        for (const { document, book } of entries) {
-            if (!book || !saved.has(book.library)) continue
+        for (const { document, book } of this.#current.entries) {
+            // Closing the library frees the checked key between child opens.
+            if (!book || !this.#current.proof.key.tips(book.library).length) continue
             try { (await this.#open(document)).book.close() }
             catch (error) {
                 if (!deferUnavailable || !(error instanceof TabletRequired) || !this.#unavailable[book.library]) throw error
@@ -3085,9 +3084,8 @@ export class Notebook {
     hasRevision(id:string){return this.active.log.contains(id)}
     confirmedTips(){return this.main.log.frontier()}
     coversProof(proof?:Proof, confirmed=false){
-        const pins:TabletPins=proof?JSON.parse(proof.file).pins:[]
-        const pair=pins.find(([scope])=>scope===this.library)
-        return !pair || pair[1].every(id=>confirmed ? this.main.confirmed(id) : this.main.log.contains(id))
+        return !proof || proof.key.tips(this.library).every(id =>
+            confirmed ? this.main.confirmed(id) : this.main.log.contains(id))
     }
 
     async commitDirectory(parent:string,before:Uint8Array|undefined,after:Uint8Array,initial?:Upload[],
