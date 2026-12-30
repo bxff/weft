@@ -1176,9 +1176,37 @@ impl DesktopOrder {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LINE_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn overlay_validation_builds_one_projection_per_distinct_page() {
+    let ink = include_bytes!("../../../../fixtures/ferrari-bridge-real-page.rm").as_slice();
+    let (author, clock) = live_lines(ink).unwrap().into_keys().min().unwrap();
+    let shapes = serde_json::json!({"shapes":[{
+        "shapeId":"label","kind":"text","props":{},"state":"live",
+        "x":0,"y":0,"rotation":0,"renderRevision":"r","version":{"ts":1,"actor":"web"},
+        "rendered":[{"partKey":"glyph:0","contentHash":"x","items":[{
+            "authorUuid":uuid_string(author),"clock":clock
+        }]}]
+    }]})
+    .to_string();
+    let separate = ink.to_vec();
+    for (other, expected) in [(separate.as_slice(), 2), (ink, 1)] {
+        LINE_PROJECTIONS.set(0);
+        let after = crate::overlay::reconcile_overlay(ink, other, shapes.as_bytes()).unwrap();
+        assert_eq!(after, shapes.as_bytes());
+        assert_eq!(LINE_PROJECTIONS.get(), expected);
+    }
+}
+
 /// Compare native ownership by pen data and parent identity, independent of
 /// author slots. Hidden layers still own their ink, erased links do not.
 pub(crate) fn live_lines(ink: &[u8]) -> Option<HashMap<Portable, Projection<'_>>> {
+    #[cfg(test)]
+    LINE_PROJECTIONS.set(LINE_PROJECTIONS.get() + 1);
     binding_lines(ink, false)
 }
 
