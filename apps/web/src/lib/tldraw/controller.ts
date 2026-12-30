@@ -3023,10 +3023,11 @@ export class StudioController {
                 if (op?.type !== 'insert-image' || !imageCorners(op.vertices, [0, 1, 2, 2, 3, 0]))
                     throw new CanvasPasteError('A photo can’t be saved at this position. The page was not pasted.')
             }
-            // The SDK can finish a shared asset or delete a placement on
-            // its first frame. Capture those changes in the same undo unit.
-            // Keep the normal timer as a fallback for a hidden tab.
-            requestAnimationFrame(() => { if (current()) this.commitSelection() })
+            // The text handler finishes creation and selection before returning.
+            // Multi-shape pastes can still finish an asset or drop a placement
+            // on their first frame. Capture those in the same undo unit.
+            if (prepared.type === 'text') this.commitSelection()
+            else requestAnimationFrame(() => { if (current()) this.commitSelection() })
             if ('notice' in prepared && prepared.notice) this.pasteNotice?.(prepared.notice)
         } catch (error) {
             if (!current()) return
