@@ -39,6 +39,293 @@ fn read(bytes: &[u8]) -> Page<'_> {
     Page::read(bytes, &Slots::new(&t, &t).unwrap()).unwrap()
 }
 
+#[test]
+fn large_first_pen_run_keeps_the_full_checkpoint_across_slot_moves_and_gaps() {
+    use crate::ink::{append_pens, apply_borrowed, native_changes, NativeChange};
+    use std::cell::Cell;
+    for names in [[[1; 16], [2; 16], [3; 16]], [[3; 16], [2; 16], [1; 16]]] {
+        let empty = blank(&names[..1]);
+        let mut sheet = blank(&names);
+        for clock in 15..1039 {
+            stroke(
+                &mut sheet,
+                (3, clock),
+                if clock == 15 { END } else { (3, clock - 1) },
+                1,
+                false,
+            );
+        }
+        let seed = native_changes(None, &empty.data).unwrap();
+        let paste = native_changes(Some(&empty.data), &sheet.data).unwrap();
+        let first = apply_borrowed(None, &[&seed, &paste]).unwrap();
+        let mut view = Writer {
+            data: first.page().to_vec(),
+            ..Default::default()
+        };
+        let author = read(first.page()).items.last().unwrap().0 .0;
+        assert_eq!(author, if names[0] == [1; 16] { 3 } else { 1 });
+        let mut add = |start| {
+            let old = view.data.clone();
+            for n in start..start + 22 {
+                stroke(&mut view, (author, n), (author, n - 1), 2, false);
+            }
+            native_changes(Some(&old), &view.data).unwrap()
+        };
+        let left = add(1039);
+        let right = add(1061);
+        let flags = [const { Cell::new(false) }; 4];
+        let replay = |middle: &NativeChange, checked: &Cell<bool>, tail: bool| {
+            let mut rows = vec![Some((&seed, &flags[0])), Some((middle, checked))];
+            if tail {
+                rows.push(Some((&left, &flags[2])));
+            }
+            rows.push(Some((&right, &flags[3])));
+            append_pens(rows.into_iter())
+        };
+        let expected = apply_borrowed(None, &[&seed, &paste, &left, &right]).unwrap();
+        assert_eq!(expected.page(), view.data);
+        for pass in 0..2 {
+            PEN_READS.set(0);
+            let direct = replay(&paste, &flags[1], true).expect("unnecessary full scene replay");
+            assert_eq!(direct, expected);
+            assert_eq!(flags[1].get(), author == 3);
+            if pass > 0 && author == 3 {
+                assert!(PEN_READS.get() < 32, "replayed a canonical opening");
+            } else {
+                assert!(PEN_READS.get() >= 1024, "a slot move must still remap");
+            }
+            assert!(flags[2].get() && flags[3].get());
+            PEN_READS.set(0);
+            assert!(
+                replay(&paste, &flags[1], false).is_none(),
+                "a warm edge cannot bridge a missing label"
+            );
+            assert!(
+                PEN_READS.get() < 32,
+                "missing edge discarded {} opening decodes",
+                PEN_READS.get()
+            );
+        }
+        // A real erase forces a scene merge. Do not first replay all 1024
+        // opening pens just to abandon the newly built page.
+        let last = scene::rows(&view.data).last().unwrap();
+        let mut erased = Writer {
+            data: view.data[..view.data.len() - last.len()].to_vec(),
+            ..Default::default()
+        };
+        stroke(&mut erased, (author, 1082), (author, 1081), 2, true);
+        let erase = native_changes(Some(&view.data), &erased.data).unwrap();
+        let edits = [&seed, &paste, &left, &right, &erase];
+        let slow = apply_borrowed(None, &edits).unwrap();
+        assert_eq!(slow.page(), erased.data);
+        let last = Cell::new(false);
+        PEN_READS.set(0);
+        let checked = flags.iter().chain([&last]);
+        assert!(append_pens(edits.into_iter().zip(checked).map(Some)).is_none());
+        assert!(
+            PEN_READS.get() < 32,
+            "late erase discarded {} opening decodes",
+            PEN_READS.get()
+        );
+        // Even when later rows are proven, an unsupported tail, wrong
+        // parent, missing author or gap inside the large row must fall back.
+        let encoded = postcard::to_allocvec(&paste).unwrap();
+        let base = encoded
+            .windows(HEADER.len())
+            .position(|w| w == HEADER)
+            .unwrap();
+        let mut rest = &encoded[base + HEADER.len()..];
+        for _ in 0..2 {
+            crate::codec::read_block(&mut rest).unwrap();
+        }
+        let first = encoded.len() - rest.len();
+        let mut at = first;
+        for _ in 0..1024 {
+            at = encoded.len() - rest.len();
+            crate::codec::read_block(&mut rest).unwrap();
+        }
+        assert!(at - first > 64 << 10);
+        for offset in [4, 7, 10, 12, 13] {
+            let mut bad = encoded.clone();
+            bad[at + offset] ^= if offset == 12 { 64 } else { 1 };
+            let candidate = postcard::from_bytes(&bad).unwrap();
+            // Only the opening assignment changed. The actual later signed
+            // rows still own their warm proof, as in a sparse selection.
+            let checked = Cell::new(false);
+            assert!(
+                replay(&candidate, &checked, true).is_none(),
+                "accepted changed field at {offset}"
+            );
+            assert!(!checked.get() && flags[2].get() && flags[3].get());
+        }
+    }
+}
+
+#[test]
+fn checked_opening_and_suffix_exchange_roles_only_with_a_consecutive_edge() {
+    use crate::ink::{append_pens, apply_borrowed, native_changes};
+    use std::cell::Cell;
+    let names = [[1; 16], [2; 16], [3; 16]];
+    let blank_sheet = blank(&names);
+    let mut one = blank(&names);
+    stroke(&mut one, (2, 14), END, 1, false);
+    let example = read(&one.data).items[&(2, 14)];
+    let Value::Line(data, _, None) = example.value else {
+        unreachable!()
+    };
+    for (author, first, old_spelling) in [
+        (2, 15, None),
+        (2, 19, None), // left matches but four IDs are absent
+        (3, 15, None), // left matches but changes author
+        (2, 15, Some(0)),
+        (2, 15, Some(910)),
+    ] {
+        let mut sheet = Writer {
+            data: one.data.clone(),
+            ..Default::default()
+        };
+        let mut left = (2, 14);
+        for offset in 0..1024 {
+            let id = (author, first + offset);
+            // Native pens with an explicit null move are supported but
+            // are rewritten without that field by the canonical writer.
+            let moved = (old_spelling == Some(offset)).then_some(END);
+            Item {
+                links: Links {
+                    id,
+                    left,
+                    ..example.links
+                },
+                value: Value::Line(data, id, moved),
+                ..example
+            }
+            .write(&mut sheet);
+            left = id;
+        }
+        let pasted = sheet.data.clone();
+        stroke(&mut sheet, (author, first + 1024), left, 2, false);
+        let edits = [
+            native_changes(None, &blank_sheet.data).unwrap(),
+            native_changes(Some(&blank_sheet.data), &one.data).unwrap(),
+            native_changes(None, &one.data).unwrap(),
+            native_changes(Some(&one.data), &pasted).unwrap(),
+            native_changes(Some(&pasted), &sheet.data).unwrap(),
+        ];
+        let strict = |order: &[usize]| {
+            apply_borrowed(None, &order.iter().map(|&i| &edits[i]).collect::<Vec<_>>()).unwrap()
+        };
+        let opening = [2, 3, 4];
+        let later = [0, 1, 3, 4];
+        let full = strict(&opening);
+        assert_eq!(full, strict(&later));
+        assert_eq!(full.page() == sheet.data, old_spelling.is_none());
+        let eligible = author == 2 && first == 15 && old_spelling.is_none();
+        for later_first in [false, true] {
+            let flags = [const { Cell::new(false) }; 5];
+            let fast =
+                |order: &[usize]| append_pens(order.iter().map(|&i| Some((&edits[i], &flags[i]))));
+            let check_later = || {
+                let got = fast(&later);
+                assert_eq!(got.as_ref(), eligible.then_some(&full));
+            };
+            if later_first {
+                check_later();
+                assert_eq!(flags[3].get(), eligible);
+            }
+            for _ in 0..2 {
+                let prefix = fast(&[2, 3]).unwrap();
+                assert_eq!(prefix, strict(&[2, 3]));
+                assert_eq!(flags[3].get(), old_spelling.is_none());
+                assert_eq!(fast(&opening).as_ref(), Some(&full));
+                assert_eq!(
+                    apply_borrowed(Some(&prefix), &[&edits[4]]).as_ref(),
+                    Some(&full)
+                );
+                check_later();
+            }
+        }
+    }
+}
+
+#[test]
+fn warm_opening_rechecks_the_predecessor_when_only_its_author_moves() {
+    use crate::ink::{append_pens, apply_borrowed, native_changes, NativeChange};
+    use std::cell::Cell;
+
+    let mut one = blank(&[[3; 16], [2; 16], [1; 16]]);
+    let empty = native_changes(None, &one.data).unwrap();
+    stroke(&mut one, (1, 14), END, 1, false);
+    let seed = native_changes(None, &one.data).unwrap();
+    let mut page = Writer {
+        data: one.data.clone(),
+        ..Default::default()
+    };
+    let mut left = (1, 14);
+    for n in 15..1039 {
+        stroke(&mut page, (2, n), left, 2, false);
+        left = (2, n);
+    }
+    let paste = native_changes(Some(&one.data), &page.data).unwrap();
+    let prefix = apply_borrowed(None, &[&seed, &paste]).unwrap();
+    page.data = prefix.page().to_vec();
+    stroke(&mut page, (2, 1039), left, 0, false);
+    let label = native_changes(Some(prefix.page()), &page.data).unwrap();
+    let expected = apply_borrowed(None, &[&seed, &paste, &label]).unwrap();
+    assert_eq!(expected.page(), page.data);
+    assert_eq!(read(expected.page()).items[&(2, 15)].links.left, (3, 14));
+
+    let checked = Cell::new(false);
+    let last = Cell::new(false);
+    let fast = |initial: &NativeChange| {
+        let first = Cell::new(false);
+        let rows = [(initial, &first), (&paste, &checked), (&label, &last)];
+        append_pens(rows.into_iter().map(Some))
+    };
+    assert_eq!(fast(&seed).as_ref(), Some(&expected));
+    assert!(checked.get() && last.get());
+    assert_eq!(fast(&seed).as_ref(), Some(&expected));
+    assert!(fast(&empty).is_none());
+
+    // The same paste and label also follow a byte-pinned dictionary.
+    // The first pen now points to slot 1 and the opaque frame must survive.
+    one.frame(&[0, 0, 1, 201], |w| w.data.extend([3, 1, 2]));
+    let stored = native_changes(None, &one.data).unwrap();
+    let exact = apply_borrowed(None, &[&stored, &paste, &label]).unwrap();
+    assert_eq!(read(exact.page()).items[&(2, 15)].links.left, (1, 14));
+    assert!(exact.page().starts_with(&one.data));
+    assert!(fast(&stored).is_none());
+    assert_eq!(fast(&seed).as_ref(), Some(&expected));
+}
+
+#[test]
+fn checked_opening_rewrites_the_same_row_when_a_different_seed_moves_its_author() {
+    use crate::ink::{append_pens, apply_borrowed, native_changes};
+    use std::cell::Cell;
+    let a = blank(&[[1; 16], [3; 16]]);
+    let b = blank(&[[1; 16], [2; 16], [3; 16]]);
+    let mut sheet = blank(&[[1; 16], [3; 16]]);
+    for i in 14..1038 {
+        stroke(
+            &mut sheet,
+            (2, i),
+            if i == 14 { END } else { (2, i - 1) },
+            0,
+            false,
+        );
+    }
+    let paste = native_changes(Some(&a.data), &sheet.data).unwrap();
+    let checked = Cell::new(false);
+    for (before, author) in [(&a, 2), (&b, 3), (&a, 2)] {
+        let initial = native_changes(None, &before.data).unwrap();
+        let full = apply_borrowed(None, &[&initial, &paste]).unwrap();
+        assert_eq!(read(full.page()).items.last().unwrap().0 .0, author);
+        let flag = Cell::new(false);
+        let rows = [Some((&initial, &flag)), Some((&paste, &checked))];
+        assert_eq!(append_pens(rows.into_iter()), Some(full));
+        assert!(checked.get());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn adding_an_author_cannot_rebind_a_prior_pen_time() {
@@ -3084,3 +3371,254 @@ fn cutting_the_second_piece_of_a_shaft_keeps_its_original_offset() {
 
 #[cfg(unix)]
 mod rewrite;
+
+#[test]
+fn appended_pen_spans_recheck_their_edges_on_every_selection() {
+    use crate::ink::{append_pens, apply_borrowed, native_changes};
+    use std::cell::Cell;
+    let mut bytes = page(2);
+    let mut edits = vec![native_changes(None, &bytes.data).unwrap()];
+    for end in [24, 34, 44, 54] {
+        let earlier = bytes.data.clone();
+        for clock in end - 9..=end {
+            stroke(
+                &mut bytes,
+                (2, clock),
+                if clock == 15 { END } else { (2, clock - 1) },
+                0,
+                false,
+            );
+        }
+        edits.push(native_changes(Some(&earlier), &bytes.data).unwrap());
+    }
+    let flags = edits.iter().map(|_| Cell::new(false)).collect::<Vec<_>>();
+    let replay =
+        |indices: &[usize]| append_pens(indices.iter().map(|&i| Some((&edits[i], &flags[i]))));
+    for _ in 0..2 {
+        let direct = replay(&[0, 1, 2, 3, 4]).unwrap();
+        let all = edits.iter().collect::<Vec<_>>();
+        assert_eq!(Some(direct.clone()), apply_borrowed(None, &all));
+        assert_eq!(direct.page(), bytes.data);
+        assert!(flags[2..].iter().all(Cell::get));
+        assert!(replay(&[0, 1, 3, 4]).is_none());
+        assert!(replay(&[0, 1, 2, 2, 3, 4]).is_none());
+        assert!(replay(&[0, 1, 3, 2, 4]).is_none());
+        assert_eq!(replay(&[0, 1, 2]), apply_borrowed(None, &all[..3]));
+    }
+
+    // A changed author, stale insertion point, erase and gap must use the
+    // ordinary reader. No fresh parse proof may be recorded for the row.
+    for (id, left, deleted) in [
+        ((1, 55), (2, 54), false),
+        ((2, 55), (2, 50), false),
+        ((2, 55), (2, 54), true),
+        ((2, 56), (2, 54), false),
+    ] {
+        let mut next = Writer {
+            data: bytes.data.clone(),
+            ..Default::default()
+        };
+        stroke(&mut next, id, left, 1, deleted);
+        let edit = native_changes(Some(&bytes.data), &next.data).unwrap();
+        let flag = Cell::new(false);
+        let old = edits.iter().zip(&flags).map(Some);
+        assert!(append_pens(old.chain([Some((&edit, &flag))])).is_none());
+        assert!(!flag.get());
+    }
+
+    // Count actual pen decodes, independently of the flag being set.
+    // The normal reader has to parse all 40. Warm append can reparse
+    // the opening and check one edge of each other signed assignment.
+    PEN_READS.set(0);
+    let expected = apply_borrowed(None, &edits.iter().collect::<Vec<_>>()).unwrap();
+    assert_eq!(PEN_READS.get(), 40);
+    PEN_READS.set(0);
+    assert_eq!(replay(&[0, 1, 2, 3, 4]), Some(expected));
+    assert!(PEN_READS.get() <= 2 * 10 + 3);
+
+    // A signed peer could send a fresh, malformed NativeChange. The
+    // structural proof of the real row never belongs to this replacement.
+    let check = |value| {
+        let alternate: crate::ink::NativeChange = serde_json::from_value(value).unwrap();
+        let unproved = Cell::new(false);
+        let earlier = edits[..2].iter().zip(&flags[..2]).map(Some);
+        assert!(append_pens(earlier.chain([Some((&alternate, &unproved))])).is_none());
+        assert!(!unproved.get());
+    };
+    let ordinary = serde_json::to_value(&edits[2]).unwrap();
+    for (path, value) in [
+        ("/rules", serde_json::json!(2)),
+        ("/initial", serde_json::json!(true)),
+        ("/records/evidence/clock", serde_json::json!(33)),
+        ("/records/evidence/clock", serde_json::json!(35)),
+        (
+            "/records/evidence/clock",
+            serde_json::json!(MAX_RECORDS + 24),
+        ),
+        ("/records/evidence/clock", serde_json::json!(LIMIT)),
+        (
+            "/records/evidence/pinned",
+            serde_json::to_value([(1, [1u8; 16])]).unwrap(),
+        ),
+    ] {
+        let mut altered = ordinary.clone();
+        *altered.pointer_mut(path).unwrap() = value;
+        check(altered);
+    }
+    let raw: Vec<u8> = serde_json::from_value(ordinary["records"]["bytes"].clone()).unwrap();
+    let mut body = raw.strip_prefix(HEADER).unwrap();
+    while !body.is_empty() {
+        let at = raw.len() - body.len();
+        let block = crate::codec::read_block(&mut body).unwrap();
+        // Replacing the dictionary, migration or any pen, including the
+        // final one, must invalidate a fresh span before a flag is set.
+        let mut altered = ordinary.clone();
+        let offset = if block.header[3] == 5 { at + 5 } else { at + 8 };
+        altered["records"]["bytes"][offset] = serde_json::json!(0xff);
+        check(altered);
+    }
+    // A legacy writer can spell "not moved" with an explicit END. The
+    // reader accepts this, but the ordinary writer omits it. A literal
+    // copy here would change both page bytes and checkpoint identity.
+    let mut spelled = raw.clone();
+    let mut body = raw.strip_prefix(HEADER).unwrap();
+    let mut last = 0;
+    while !body.is_empty() {
+        last = raw.len() - body.len();
+        crate::codec::read_block(&mut body).unwrap();
+    }
+    assert_eq!(raw[last + 8 + 17], 0x6c);
+    for at in [last, last + 8 + 18] {
+        let size = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+        spelled[at..at + 4].copy_from_slice(&(size + 3).to_le_bytes());
+    }
+    spelled.extend_from_slice(&[0x7f, 0, 0]);
+    let altered = |bytes: &[u8]| {
+        let mut changed = ordinary.clone();
+        changed["records"]["bytes"] = serde_json::to_value(bytes).unwrap();
+        changed
+    };
+    let alias = altered(&spelled);
+    let candidate = serde_json::from_value(alias.clone()).unwrap();
+    assert_eq!(
+        apply_borrowed(None, &[&edits[0], &edits[1], &candidate]),
+        apply_borrowed(None, &[&edits[0], &edits[1], &edits[2]])
+    );
+    check(alias);
+
+    // Differential control over sample data, clocks, tags, and opaque
+    // fields. Any fast result, including a warm reread, must equal the
+    // ordinary fold with every hidden witness and serialized byte.
+    let mut changed = raw.clone();
+    let mut accepted = 0;
+    let mut skipped = 0;
+    for at in (0..raw.len()).step_by(7) {
+        for mask in [1, 128] {
+            changed[at] ^= mask;
+            let edit = serde_json::from_value(altered(&changed)).unwrap();
+            let unproved = Cell::new(false);
+            let fast = || {
+                append_pens(
+                    edits[..2]
+                        .iter()
+                        .zip(&flags[..2])
+                        .map(Some)
+                        .chain([Some((&edit, &unproved))]),
+                )
+            };
+            if let Some(projected) = fast() {
+                let expected = apply_borrowed(None, &[&edits[0], &edits[1], &edit]);
+                assert_eq!(Some(projected), expected, "byte {at}, mask {mask}");
+                assert_eq!(fast(), expected, "warm byte {at}, mask {mask}");
+                accepted += 1;
+            } else {
+                assert!(!unproved.get());
+                skipped += 1;
+            }
+            changed[at] ^= mask;
+        }
+    }
+    assert!(accepted > 0 && skipped > 0);
+    let mut cut = ordinary;
+    cut["records"]["bytes"].as_array_mut().unwrap().pop();
+    check(cut);
+}
+
+#[test]
+fn checked_suffix_never_certifies_another_opening() {
+    use crate::ink::{append_pens, apply_borrowed, native_changes, NativeChange};
+    use std::cell::Cell;
+    fn edits(author: u8, color: u8) -> Vec<NativeChange> {
+        let mut native = page(author);
+        let mut rows = vec![native_changes(None, &native.data).unwrap()];
+        for end in [18, 22, 26] {
+            let before = native.data.clone();
+            for clock in end - 3..=end {
+                stroke(
+                    &mut native,
+                    (2, clock),
+                    if clock == 15 { END } else { (2, clock - 1) },
+                    color,
+                    false,
+                );
+            }
+            rows.push(native_changes(Some(&before), &native.data).unwrap());
+        }
+        rows
+    }
+    let base = edits(2, 0);
+    let checked = (0..base.len())
+        .map(|_| Cell::new(false))
+        .collect::<Vec<_>>();
+    let compare = |a: &NativeChange, b: &NativeChange| {
+        let records = [a, b, &base[2], &base[3]];
+        let cold = [const { Cell::new(false) }; 4];
+        let build =
+            |flags: &[Cell<bool>]| append_pens(records.iter().copied().zip(flags.iter()).map(Some));
+        let before = build(&cold);
+        let warm = build(&checked);
+        assert_eq!(
+            before, warm,
+            "a cached suffix must not affect eligibility or content"
+        );
+        if let Some(result) = warm {
+            assert_eq!(Some(result), apply_borrowed(None, &records));
+            true
+        } else {
+            false
+        }
+    };
+    assert!(compare(&base[0], &base[1]));
+    assert!(checked[2..].iter().all(Cell::get));
+    let alternate = edits(2, 1);
+    assert_ne!(alternate[1], base[1]);
+    assert!(compare(&alternate[0], &alternate[1]));
+    let other = edits(3, 0);
+    assert!(!compare(&other[0], &other[1]));
+    let mut accepted = 0;
+    let mut declined = 0;
+    // The cached authorization for rows 2 and 3 belongs to those exact
+    // assignments. Mutate entirely different predecessor observations.
+    for previous in 0..2 {
+        let mut altered = serde_json::to_value(&base[previous]).unwrap();
+        let raw: Vec<u8> = serde_json::from_value(altered["records"]["bytes"].clone()).unwrap();
+        for offset in HEADER.len()..raw.len() {
+            for mask in [1, 128] {
+                altered["records"]["bytes"][offset] = serde_json::json!(raw[offset] ^ mask);
+                let candidate: NativeChange = serde_json::from_value(altered.clone()).unwrap();
+                let kept = if previous == 0 {
+                    compare(&candidate, &base[1])
+                } else {
+                    compare(&base[0], &candidate)
+                };
+                if kept {
+                    accepted += 1
+                } else {
+                    declined += 1
+                }
+                altered["records"]["bytes"][offset] = serde_json::json!(raw[offset]);
+            }
+        }
+    }
+    assert!(accepted > 0 && declined > 0);
+}

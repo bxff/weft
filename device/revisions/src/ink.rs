@@ -87,7 +87,7 @@ fn pen_payload(data: &mut &[u8], version: u8, native: bool) -> Option<()> {
 
 mod native;
 pub(crate) use native::changes::{
-    append_projected, apply_borrowed, archive_append, covered_tail, held_replacement,
+    append_pens, append_projected, apply_borrowed, archive_append, covered_tail, held_replacement,
     identity_apply, identity_hash, import_snapshot, pending_successor, rebind_snapshot,
     recorded_restore, recovered_pen, selected_snapshot, snapshot_changes, unattached_ink, Series,
     Shift, Trace, Translation,
@@ -103,6 +103,8 @@ pub(crate) use native::changes::{pending_ink, restore_annotation};
 pub(crate) use native::guest_delta;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use native::recovered_preview;
+#[cfg(test)]
+pub(crate) use native::PEN_READS;
 #[cfg(unix)]
 pub(crate) use native::{appended_to, erased_new, extended_parent};
 pub(crate) use native::{

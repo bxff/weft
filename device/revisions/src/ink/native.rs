@@ -398,8 +398,17 @@ struct Item<'a> {
     value: Value<'a>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PEN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> Item<'a> {
     fn read(header: Header, mut b: &'a [u8], s: &Slots) -> Option<(Self, Option<Slot>)> {
+        #[cfg(test)]
+        if header[3] == 5 {
+            PEN_READS.set(PEN_READS.get() + 1);
+        }
         let mut unbound = None;
         let parent = s.key(&mut b, 0x1f)?;
         let links = Links::read(&mut b, s)?;
