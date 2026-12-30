@@ -157,9 +157,6 @@ jobs:
         working-directory: device
         env:
           WEFT_REQUIRE_DBUS: '1'
-      - name: Replay compact drawings in the test writer
-        run: cargo test --locked -p weft-revisions --lib --features compact-moves motion
-        working-directory: device
       - name: Check bounded history batches and interrupted retries
         run: python3 -B scripts/test-history-batches.py
 
@@ -350,11 +347,6 @@ jobs:
           PUBLIC_DOCS_URL: ""
           PUBLIC_TLDRAW_LICENSE_KEY: ""
       - run: tar -cf "$RUNNER_TEMP/e2e-inputs.tar" apps/web/build device/target/revisions
-      - name: Include a separate test writer for the isolated tablet run
-        run: |
-          sh device/revisions/build.sh --test-compact-moves
-          cp -R device/target/revisions "$RUNNER_TEMP/compact-test"
-          tar -rf "$RUNNER_TEMP/e2e-inputs.tar" -C "$RUNNER_TEMP" compact-test
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-inputs
@@ -467,17 +459,6 @@ jobs:
         run: bash scripts/install-ci-chromium.sh
       - name: Follow a browser edit to the tablet and a pen stroke back to both browsers
         run: node node_modules/@playwright/test/cli.js test --config=playwright.delivery.config.ts --workers=1 --reporter=list
-      - name: Exercise the test writer against the same release receiver
-        env:
-          WEFT_TEST_COMPACT_MOVES: "1"
-          PUBLIC_CLOUD_URL: ""
-          PUBLIC_CLERK_PUBLISHABLE_KEY: ""
-          PUBLIC_DOCS_URL: ""
-          PUBLIC_TLDRAW_LICENSE_KEY: ""
-        run: |
-          cp -R compact-test/. device/target/revisions/
-          (cd apps/web && bun x --no-install svelte-kit sync && bun x --no-install vite build)
-          node node_modules/@playwright/test/cli.js test --config=playwright.delivery.config.ts --workers=1 --reporter=list -g 'irregular mouse|directory race and offline|lost paste receipt|large paste'
 
   e2e:
     needs: [prepare-e2e, browser-postgres]

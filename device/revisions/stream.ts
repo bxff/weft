@@ -10,7 +10,14 @@ import { MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/s
 import { pause, temporarilyUnavailable } from './offline'
 import { disputedSlot, receiptError } from './stream-proof'
 import type { Guard } from './branches'
-import { syncPass } from './transfer'
+import { syncPass, type SyncPass } from './transfer'
+
+// One response for the open editor's next sync. A pass never spans
+// accounts, survives navigation or lends the reply to a background pull.
+const editorReads = new WeakMap<SyncPass, {
+    stream: Stream
+    take(prefix: string | undefined): Promise<Response> | undefined
+}>()
 
 type Have = { writer: string; ranges: [number, number][] }
 type Agreement = { generation: number; tag: string; writer: string; sealed: string }
@@ -93,6 +100,7 @@ export type Connection = {
     paper?: boolean
     localOnly?: boolean
     editor?: boolean
+    directoryGuard?(): string
     budget?: PreviewBudget | undefined
     replayProgress?: ReplayProgress | undefined
     store: KeyValueStorage
@@ -238,16 +246,15 @@ export function post(data: unknown, signal?: AbortSignal): RequestInit {
 }
 // An import page can contain a single 32 MiB save in base64. Renew the
 // idle deadline while bytes arrive, with a bounded budget per response.
-function download(response: Response, transferred?: () => void, first = 1) {
+function download(response: Response, transferred?: () => void) {
     if (!transferred || !response.body) return response
-    let received = 0, next = first
+    let received = 0
     return new Response(response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
             received += chunk.byteLength
-            if (received >= next && received <= 64 << 20) {
-                next = received + (16 << 10)
-                transferred()
-            }
+            // A slow connection can take longer than the idle window to
+            // deliver 16 KiB. The observer updates one deadline per pass.
+            if (chunk.byteLength && received <= 64 << 20) transferred()
             controller.enqueue(chunk)
         },
     })))
@@ -420,20 +427,53 @@ export class Stream {
         if (hint.length <= 2048) return hint
     }
 
-    async inventory(signal?: AbortSignal, prefix?: string) {
+    private requestInventory(signal?: AbortSignal, prefix?: string) {
+        return this.request(this.path + 'inventory', {
+            signal: signal ?? null, ...(prefix && { headers: { 'x-weft-have': prefix } }),
+        })
+    }
+
+    // Start only the authenticated GET. Parsing, installing saves, comparing
+    // receipts and sending the outbox all wait for the full policy check.
+    prepareRead(signal: AbortSignal, eligible: () => boolean) {
+        const pass = syncPass(signal)
+        const c = this.connection, prior = this.verifiedView
+        if (!pass || editorReads.has(pass) || !c.editor || c.guest || c.shared || c.lineage || c.budget ||
+            !prior || this.last !== prior || this.verifiedEpoch === undefined || !eligible()) return
+        const prefix = this.prefix()
+        if (!prefix || this.log.needs_originals() || this.log.tag() !== prior.tag) return
+        const stop = new AbortController()
+        const response = this.requestInventory(AbortSignal.any([signal, stop.signal]), prefix)
+        // The directory may be slower, fail, or remove this notebook.
+        // Leave the original rejection for sync() if it consumes this read.
+        void response.catch(() => {})
+        const prepared = { stream: this, take: (current: string | undefined) => {
+            if (prefix === current && this.last === prior && this.verifiedView === prior &&
+                this.generation === prior.generation && eligible()) return response
+            stop.abort()
+        } }
+        editorReads.set(pass, prepared)
+        return () => {
+            if (editorReads.get(pass) === prepared) editorReads.delete(pass)
+            stop.abort()
+        }
+    }
+
+    inventory(signal?: AbortSignal) {
+        return this.readInventory(signal)
+    }
+
+    private async readInventory(signal?: AbortSignal, prefix?: string, prepared?: Promise<Response>) {
         // A relay rollback can reject this header at CORS preflight.
         // Re-negotiate on the next plain request if no response arrives.
         if (prefix) this.inlineReads = false
-        const response = await this.request(this.path + 'inventory', {
-            signal: signal ?? null, ...(prefix && { headers: { 'x-weft-have': prefix } }),
-        })
-        // A normal inventory alone cannot renew a sync pass. Count large
-        // inline responses, which can include complete signed saves.
+        const response = await (prepared ?? this.requestInventory(signal, prefix))
+        // Only a hinted inventory can carry a signed page. Observe it
+        // exactly like /read, including the first nonempty chunk.
         type Reply = Inventory & { page?: { saves: Save[] } }
-        const pass = prefix ? syncPass(signal) : undefined
-        const view = pass
-            ? await pass.read(progress => json<Reply>(download(response, progress, 16 << 10)))
-            : await json<Reply>(response, prefix ? this.connection.replayProgress?.transferred : undefined)
+        const view = prefix
+            ? await this.receive(signal, progress => json<Reply>(response, progress))
+            : await json<Reply>(response)
         this.inlineReads = response.headers.get('x-weft-inline') === '1'
         if (!prefix) delete view.page
         if (Number.isSafeInteger(view.version) && view.version > 3) throw new UpdateRequired()
@@ -614,6 +654,7 @@ export class Stream {
             this.unsaved.delete(save.commitment)
         }
         if (fresh) this.connection.replayProgress?.verified?.(this.scope, this.log.count())
+        return fresh
     }
 
     // Only owner editor maintenance may do this extra work. A search,
@@ -906,11 +947,18 @@ export class Stream {
         this.last = view
     }
 
-    private async refresh(signal?: AbortSignal, submitted?: Save) {
+    private async refresh(signal?: AbortSignal, submitted?: Save, sync = false) {
         // A warm response can carry the first encrypted page. Keep the
         // ordinary range, signature, object and fingerprint checks below.
         const prefix = submitted ? undefined : this.prefix()
-        const view = await this.inventory(signal, prefix)
+        const pass = sync ? syncPass(signal) : undefined
+        const prepared = pass && editorReads.get(pass)
+        let request: Promise<Response> | undefined
+        if (pass && prepared?.stream === this) {
+            editorReads.delete(pass)
+            request = prepared.take(prefix)
+        }
+        const view = await this.readInventory(signal, prefix, request)
         const saves = view.page?.saves
         const inline = prefix && Array.isArray(saves) && saves.length > 0 && saves.length <= 16 &&
             prefix === this.prefix() ? saves : undefined
@@ -999,12 +1047,12 @@ export class Stream {
     }
 
     // Staging a referenced file cannot publish an edit by itself.
-    async stage(sealed: Pick<Sealed, 'objects'>, signal?: AbortSignal) {
+    async stage(sealed: Pick<Sealed, 'objects'>, signal?: AbortSignal, directory?: string) {
         const entries = Array.from(sealed.objects ?? [])
         await parallel(entries, async ([id, value]) => {
             const response = await this.request(this.path + 'objects/' + id, {
                 method: 'PUT', body: new Uint8Array(value), signal: signal ?? null,
-                headers: { 'content-type': 'application/octet-stream' },
+                headers: { 'content-type': 'application/octet-stream', ...(directory && { 'x-weft-directory': directory }) },
             })
             await response.body?.cancel()
             this.connection.replayProgress?.transferred?.()
@@ -1059,7 +1107,7 @@ export class Stream {
         }
     }
 
-    async send(rows: Save[], signal?: AbortSignal) {
+    async send(rows: Save[], signal?: AbortSignal, directory?: string) {
         for (let at = 0; at < rows.length;) {
             let size = 0
             const saves: Save[] = []
@@ -1071,8 +1119,14 @@ export class Stream {
                 if (size > (1 << 20) - 128 && saves.length) { at--; break }
                 saves.push(next)
             } while (at < rows.length && saves.length < 500)
-            const request = await json<{ ok: true }>(await this.request(this.path + 'append', post({ saves }, signal)))
-            if (request.ok !== true) throw Error('Missing upload receipt')
+            const request = post({ saves }, signal)
+            if (directory) {
+                const headers = new Headers(request.headers)
+                headers.set('x-weft-directory', directory)
+                request.headers = headers
+            }
+            const receipt = await json<{ ok: true }>(await this.request(this.path + 'append', request))
+            if (receipt.ok !== true) throw Error('Missing upload receipt')
             this.connection.replayProgress?.transferred?.()
             syncPass(signal)?.progress()
         }
@@ -1081,9 +1135,13 @@ export class Stream {
     async sync(signal?: AbortSignal) {
         await this.guard(async () => {
             await this.local()
-            let view = await this.refresh(signal)
+            let view = await this.refresh(signal, undefined, true)
             const pending = await this.cache.pending()
             if (this.connection.guest === 'view' && pending.length) throw Error('Read-only link')
+            // A peer can pause a notebook or trash its parent after the
+            // local policy check. Bind every stage and append to that same
+            // directory. A 409 leaves the outbox intact for the next pass.
+            const directory = pending.length ? this.connection.directoryGuard?.() : undefined
             const send: Save[] = []
             const staged = new Set<string>()
             for (let save of pending) {
@@ -1101,7 +1159,7 @@ export class Stream {
                     if (save.generation !== view.generation) throw Error('Reconnect before sending edits')
                     if (!this.uploaded(save)) {
                         for (const id of objects.keys()) if (staged.has(id)) objects.delete(id)
-                        await this.stage({ objects }, signal)
+                        await this.stage({ objects }, signal, directory)
                         for (const id of objects.keys()) staged.add(id)
                     }
                 }
@@ -1112,7 +1170,7 @@ export class Stream {
                 // An object can be removed by repackaging. The relay checks
                 // every reference in the append transaction. If an ordinary
                 // append fails, stage all its objects on the next pass.
-                try { await this.send(newSaves, signal) }
+                try { await this.send(newSaves, signal, directory) }
                 catch (error) {
                     this.uploadedObject = undefined
                     throw error
@@ -1190,13 +1248,13 @@ export class Stream {
     // callback can run twice when storage has to make room, so it must not
     // mutate cached editor state or the WASM log.
     private allocate(build: (a: Allocation) => Tx, kind: string, basis: string,
-        delivery: 'outbox' | 'conditional', active?: () => boolean) {
+        delivery: 'outbox' | 'conditional', active?: () => boolean, known?: Uint8Array) {
         if (this.connection.guest === 'view') throw Error('Read-only link')
         return this.cache.append(a => {
             const { batch, ...report } = build(a)
             const outgoing = this.log.prepare(string({ ...a, generation: this.generation, now: Date.now(), kind }), batch, basis)
             return { ...unpack(outgoing), ...report }
-        }, () => !this.signal.aborted && (!active || active()), delivery)
+        }, () => !this.signal.aborted && (!active || active()), delivery, known)
     }
 
     async append(build: (a: Allocation) => Tx, kind = 'edit', basis = this.version(), active?: () => boolean) {
@@ -1207,8 +1265,12 @@ export class Stream {
             this.verifiedEpoch !== undefined && this.last && this.last === this.verifiedView &&
             this.last.tag === this.log.tag() ? this.last : undefined
         delete this.fresh
-        const sealed = await this.allocate(build, kind, basis, 'outbox', active)
-        await this.accept(sealed.save, sealed.objects)
+        const known = parent && this.epoch
+        const sealed = await this.allocate(build, kind, basis, 'outbox', active, known ?? undefined)
+        const accepted = await this.accept(sealed.save, sealed.objects)
+        // This advances only local replay. The outbox, hold, directory
+        // and relay receipt checks are still necessary.
+        if (accepted && sealed.localEpoch && this.epoch === known) this.epoch = sealed.localEpoch
         // A directory race can invalidate a conditional request in flight.
         // Keep large pastes on the normal path so a stale hint does not
         // cost a second upload of the entire drawing.

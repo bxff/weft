@@ -722,6 +722,70 @@ async fn changing_ink_during_capture_retries_without_another_file_event() -> io:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_installed_title_does_not_delay_the_next_pen() -> io::Result<()> {
+    use crate::watch::Change;
+    use tokio::sync::broadcast;
+
+    async fn directory_event(events: &mut broadcast::Receiver<Change>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while events.recv().await.unwrap() != Change::Directory {}
+        })
+        .await
+        .expect("watcher did not report the metadata rename");
+    }
+
+    let blank = weft_revisions::ink::empty_page(PAGE).unwrap();
+    let renamed = br#"{"type":"DocumentType","parent":"","visibleName":"Renamed"}"#;
+    let mut f = Fixture::with_install("notebook", &blank, &blank, Some(renamed))?;
+    let mut worker = Worker::default();
+    let (tx, mut events) = broadcast::channel(8);
+    f.state.events = tx;
+    let _watcher = crate::watch::start(&f.state).map_err(io::Error::other)?;
+    f.step(&mut worker).await?;
+    let path = f.state.store.xochitl_dir.join(format!("{DOC}.metadata"));
+    let installed = fs::read(&path)?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&installed)?["visibleName"],
+        "Renamed"
+    );
+    assert_eq!(fs::read(f.page())?, blank);
+
+    // Even a proven echo wakes directory discovery. Wait for the watcher
+    // to classify it before delivering the next confirmed pen revision.
+    directory_event(&mut events).await;
+    let key = format!("{PAGE}/ink");
+    let expected = {
+        let mut log = f.book.journal.lock().unwrap();
+        log.capture(
+            &f.book.library,
+            [Ok((key.clone(), INSTALLED.to_vec()))],
+            || Ok(()),
+        )?;
+        let receipt = log.inventory();
+        log.confirm(&receipt)?;
+        assert_native_projection(
+            &log,
+            &log.head(&f.book.library).unwrap(),
+            &key,
+            &[&blank, INSTALLED],
+        )
+    };
+    f.step(&mut worker)
+        .await
+        .expect("our own title change delayed the pen");
+    assert!(fs::read(f.page())? == expected);
+
+    // A different writer replacing that same name, even with identical
+    // bytes, must still protect the editor from an overlapping install.
+    let replacement = f._temp.path().join("external");
+    fs::write(&replacement, installed)?;
+    fs::rename(replacement, path)?;
+    directory_event(&mut events).await;
+    assert!(f.state.store.quiet_in(DOC).is_some());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_writes_defer_installation_but_not_local_capture() -> io::Result<()> {
     let mut f = Fixture::new()?;
     let mut worker = Worker::default();

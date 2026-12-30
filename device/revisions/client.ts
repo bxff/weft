@@ -17,6 +17,7 @@ import { verifyInvitation } from './relay-access'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
 import type { TemplateSource } from './branch-log'
 import type { OpenOptions } from './convert'
+import { syncPass } from './transfer'
 import { sealSource, type Source, type Prepared } from './import-source'
 import { previousEdits, PreviousEdits } from './browser-import'
 import { recent, type Cursor, type RecentSaves } from './recent'
@@ -334,7 +335,6 @@ function sameRegistration(before: Entry | undefined, after: Entry) {
         before.book.revision === after.book.revision
 }
 
-const guard = Symbol()
 const sharedTemplates = Symbol()
 
 // Only direct exclusions belong in the encrypted directory. Rust computes
@@ -1079,8 +1079,33 @@ export class Library {
         return read(tip)
     }
 
-    async refresh(signal?: AbortSignal, editor?: ActiveEditor & { onRead(changed: boolean): Promise<void> }) {
-        return this.#refreshListing(signal, undefined, editor && this.foregroundRead(editor, signal))
+    async refresh(signal?: AbortSignal, editor?: ActiveEditor & { hinted?: boolean; onRead(changed: boolean): Promise<void> }) {
+        if (!editor) return this.#refreshListing(signal)
+        const onRace = this.foregroundRead(editor, signal)
+        if (!editor.hinted || !signal) return this.#refreshListing(signal, undefined, onRace)
+
+        // Start only a GET while the current directory is still selected.
+        // Any change of policy owns its own fresh read, including a window
+        // race that invokes the read-only callback before refresh returns.
+        const { eligible, session } = this.#foreground(editor, signal)
+        const tip = session.tip
+        const cancel = editor.book.main.prepareRead(signal, () => {
+            const entry = eligible()
+            return !!entry?.book && session.tip === tip && session.root.directoryHead(tip) === tip &&
+                editor.book.coversProof(session.proof) &&
+                editor.book.covers(entry.book.revision, entry.indexed ?? entry.book.revision)
+        })
+        try {
+            const changed = await this.#refreshListing(signal, undefined, async () => {
+                cancel?.()
+                await onRace()
+            })
+            if (changed && (session.tip !== tip || !eligible())) cancel?.()
+            return changed
+        } catch (error) {
+            cancel?.()
+            throw error
+        }
     }
 
     // Pin the original registration. Directory races and slow sibling
@@ -1127,15 +1152,17 @@ export class Library {
             if (!eligible()) return
             // Inventory, saves and objects each check current relay access and
             // tablet holds. No outbox or visit may run before policy succeeds.
-            try { await book.pull(true, signal) }
+            const read = syncPass(signal)?.fork()
+            const deadline = read?.signal ?? signal
+            try { await book.pull(true, deadline) }
             catch (error) {
-                signal?.throwIfAborted()
+                deadline?.throwIfAborted()
                 // This extra read is optional. Leave transient or local
                 // failures to normal exchange.
                 const code = (error as { status?: number })?.status
                 if (code === 401 || code === 403 || code === 426) throw error
                 return
-            }
+            } finally { read?.close() }
             const entry = eligible()
             if (entry?.book && book.coversProof(session.proof) &&
                 book.covers(entry.book.revision, entry.indexed ?? entry.book.revision)) {
@@ -1204,12 +1231,11 @@ export class Library {
     // Recovery can keep the original proof while a notebook is away. Every
     // open checks that same proof, including the first open after its return.
     async verifyPins({ deferUnavailable = false } = {}) {
-        const { proof, entries } = this.#current
-        if (!proof) return 0
-        const saved = new Set(JSON.parse(proof.file).pins.map(([id]: [string]) => id))
+        if (!this.#current.proof) return 0
         let deferred = 0
-        for (const { document, book } of entries) {
-            if (!book || !saved.has(book.library)) continue
+        for (const { document, book } of this.#current.entries) {
+            // Closing the library frees the checked key between child opens.
+            if (!book || !this.#current.proof.key.tips(book.library).length) continue
             try { (await this.#open(document)).book.close() }
             catch (error) {
                 if (!deferUnavailable || !(error instanceof TabletRequired) || !this.#unavailable[book.library]) throw error
@@ -2159,20 +2185,24 @@ export class Library {
                 waiting++
                 return
             }
-            const changeWindow = (work: () => Promise<void>) => policy(() => {
-                this.#guard(document)
-                if (!registered()) throw Object.assign(Error('Library changed'), { status: 412 })
-                return work()
-            })
             if (this.#current.trash.has(document) || this.#current.excluded.has(document)) {
                 if (queued) held.add(document)
                 return
             }
+            // Allocate an idle window only for a notebook with real work.
+            const pass = syncPass(signal)?.fork()
+            const deadline = pass?.signal ?? signal
+            const changeWindow = (work: () => Promise<void>) => policy(() => {
+                deadline.throwIfAborted()
+                this.#guard(document)
+                if (!registered()) throw Object.assign(Error('Library changed'), { status: 412 })
+                return work()
+            })
             try {
                 if (this.#unavailable[book.library]) {
                     if (queued) {
                         if (this.#unavailable[book.library] === 'tablet')
-                            await changeWindow(() => this.requestSync(document, signal))
+                            await changeWindow(() => this.requestSync(document, deadline))
                         waiting++
                     } else if (reading) {
                         // A visit from before a hold is neither a request nor
@@ -2190,33 +2220,51 @@ export class Library {
                 if (active?.document === document && foreground === book.library && !drafts?.size) {
                     // A refused upload stops before the usual pull. Verify the
                     // current head without replacing the page under the pen.
-                    if (needsSpace) await active.book.pull(true, signal)
+                    if (needsSpace) await active.book.pull(true, deadline)
                     if (reading && (needsSpace || !active.book.editorUpdate()))
-                        await changeWindow(() => this.#renew(book, active.book, signal))
+                        await changeWindow(() => this.#renew(book, active.book, deadline))
                     return
                 }
-                const opened = await this.open(document, 'online', signal)
+                // The open uses a composed lifetime for the initial pull.
+                // Attribute its body to this notebook as well.
+                const opened = await this.open(document, 'online', deadline,
+                    pass && { transferred: () => pass.progress() })
                 try {
                     // The relay checks the live head and registration, and never
                     // accepts a local draft as proof. A stale visit must not block a save.
                     if (needsSpace)
-                        await changeWindow(() => this.#renew(book, opened.book, signal)).catch(() => signal.throwIfAborted())
+                        await changeWindow(() => this.#renew(book, opened.book, deadline)).catch(() => deadline.throwIfAborted())
                     if (!registered()) {
                         waiting++
                         return
                     }
-                    if (writing && foreground !== book.library) await opened.book.exchangeEditor(undefined, signal)
+                    if (writing && foreground !== book.library) {
+                        const before = this.#current.tip
+                        try { await opened.book.exchangeEditor(undefined, deadline) }
+                        catch (cause) {
+                            // The concurrent visit batch may have advanced
+                            // our own directory between reading and writing.
+                            // Only its verified successor permits one retry.
+                            if ((cause as { status?: number })?.status !== 409) throw cause
+                            await tail
+                            deadline.throwIfAborted()
+                            if (this.#current.tip === before || this.#unavailable[book.library]) throw cause
+                            // exchangeEditor rechecks the original registration,
+                            // pause and Trash before reading or writing.
+                            await opened.book.exchangeEditor(undefined, deadline)
+                        }
+                    }
                     if (drafts?.size) {
                         // Recheck the encrypted catalogue on a separate
                         // notebook. Never switch or merge the visible canvas.
                         const { Branches } = await import('./branches')
                         const manager = new Branches(await opened.book.branchLog())
-                        const pending = await manager.resumePending(drafts, signal)
+                        const pending = await manager.resumePending(drafts, deadline)
                         waiting += pending
                     }
                     // A closed tab has no canvas to refresh. Its visit can
                     // finish once the verified live version is on disk.
-                    if (reading) await changeWindow(() => this.#renew(book, opened.book, signal))
+                    if (reading) await changeWindow(() => this.#renew(book, opened.book, deadline))
                 } finally { opened.book.close() }
             } catch (cause) {
                 // Cancellation order is arbitrary. Rotate past the oldest
@@ -2227,12 +2275,13 @@ export class Library {
                     this.#resumeAfter = document
                 }
                 signal.throwIfAborted()
+                if (pass?.expired) { waiting++; return }
                 const code = (cause as { status?: number })?.status
                 if (code === 426) upgrade = cause
                 // A stale proof or temporary outage can outlive the last
                 // edit. Keep the original visit on the normal retry timer.
                 if (queued || reading && (code === 409 || cause instanceof RelayUnavailable)) waiting++
-            }
+            } finally { pass?.close() }
         }
         let cursor = 0
         const drain = async () => {
@@ -2366,7 +2415,18 @@ export class Library {
             child.book.close()
             throw Error(current ? 'Incomplete notebook history' : 'Library closed')
         }
-        child.book[guard] = () => this.#guard(document)
+        // Private drafts inherit Main's policy. Recheck the registration
+        // once per new directory, including when only the parent changed.
+        let registered = this.#current.tip
+        child.book.main.connection.directoryGuard = () => {
+            const { tip, entries } = this.#current
+            if (tip !== registered) {
+                if (!sameRegistration(entries.find(item => item.document === document), entry))
+                    throw Object.assign(Error('Library changed'), { status: 412 })
+                registered = tip
+            }
+            return this.#guard(document)
+        }
         // Only an owner opening a library child can supply paper. Pin the
         // same root selection as the editor without passing on the root key.
         child.book[sharedTemplates] = {
@@ -2723,7 +2783,6 @@ function catalogueKey(stream:Stream,key:string) {
 const pieceSize = 16 << 20
 
 export class Notebook {
-    [guard]?: () => string
     [sharedTemplates]?: TemplateSource
     private active: Stream
     private catalogue?: Stream
@@ -3005,7 +3064,7 @@ export class Notebook {
     private writable(){
         this.checkOpen()
         if(this.preview) throw Error('Read only')
-        this[guard]?.()
+        this.main.connection.directoryGuard?.()
     }
 
     async branchLog():Promise<BranchLog>{
@@ -3085,9 +3144,8 @@ export class Notebook {
     hasRevision(id:string){return this.active.log.contains(id)}
     confirmedTips(){return this.main.log.frontier()}
     coversProof(proof?:Proof, confirmed=false){
-        const pins:TabletPins=proof?JSON.parse(proof.file).pins:[]
-        const pair=pins.find(([scope])=>scope===this.library)
-        return !pair || pair[1].every(id=>confirmed ? this.main.confirmed(id) : this.main.log.contains(id))
+        return !proof || proof.key.tips(this.library).every(id =>
+            confirmed ? this.main.confirmed(id) : this.main.log.contains(id))
     }
 
     async commitDirectory(parent:string,before:Uint8Array|undefined,after:Uint8Array,initial?:Upload[],
@@ -3217,7 +3275,7 @@ export class Notebook {
         const stream=this.active
         const id=await stream.append(build,kind,parent,()=>{
             if(this.closed || this.active!==stream || changing.has(this.store)) return false
-            this[guard]?.()
+            this.main.connection.directoryGuard?.()
             return true
         })
         this.displayed=id
@@ -3431,7 +3489,7 @@ export class Notebook {
         const request = post({ saves: [proposal.save] })
         const headers = new Headers(request.headers)
         headers.set('if-match', parent)
-        const directory = this[guard]?.()
+        const directory = this.main.connection.directoryGuard?.()
         if (directory) headers.set('x-weft-directory', directory)
         try {
             const receipt = await json<{ ok: true }>(await stream.request(stream.path + 'append', { ...request, headers }))

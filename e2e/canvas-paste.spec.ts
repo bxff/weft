@@ -149,6 +149,56 @@ test('a fenced diagram uses the code from the plain flavor and the explicit past
     expect(group.y + group.height / 2).toBeCloseTo(y, 0)
 })
 
+test('keyboard paste uses the original plain text and still reads rich clipboard data', async ({ page }) => {
+    await inspectEditor(page)
+    const calls = await page.evaluateHandle(() => {
+        // Observe the original text before the SDK's ordinary indentation cleanup.
+        const { options } = (window as unknown as { editor: Editor }).editor
+        const before = options.onBeforePasteFromClipboard
+        const texts: string[] = []
+        options.onBeforePasteFromClipboard = info => {
+            if (info.content.type === 'text') texts.push(info.content.text)
+            return before?.(info)
+        }
+        const counts = { events: 0, reads: 0 }
+        window.addEventListener('paste', e => { if (e.isTrusted) counts.events++ }, true)
+        const read = navigator.clipboard.read.bind(navigator.clipboard)
+        navigator.clipboard.read = (...args) => {
+            counts.reads++
+            return read(...args)
+        }
+        return { counts, texts }
+    })
+    const text = shape(page, 'text')
+    const labels = ['Hello 24', '<b>literal</b>', 'https://paste.invalid/a?q=1#b']
+    const padded = '  padded  '
+    for (const label of [...labels, padded]) {
+        await save(page, () => paste(page, label))
+        await expect(text.filter({ hasText: label.trim() })).toHaveCount(1)
+        await page.keyboard.press('Escape')
+    }
+    const plain = await calls.jsonValue()
+    expect(plain.counts).toEqual({ events: 4, reads: 0 })
+    expect(plain.texts).toContain(padded)
+    await save(page, () => paste(page, 'My note', '<p>My <b>note</b></p>'))
+    await expect(text.locator('strong')).toHaveText('note')
+    expect((await calls.jsonValue()).counts).toEqual({ events: 5, reads: 1 })
+
+    // Model a host exposing only tldraw's one-space placeholder in the event.
+    // Keep the actual rich OS clipboard and the trusted keyboard action intact.
+    await page.evaluate(() => window.addEventListener('paste', event => {
+        const data = new DataTransfer()
+        data.setData('text/plain', ' ')
+        Object.defineProperty(event, 'clipboardData', { value: data })
+    }, { capture: true, once: true }))
+    await save(page, () => paste(page, ' ', '<p>Rich <b>fallback</b></p>'))
+    await expect(text.filter({ hasText: 'Rich fallback' }).locator('strong')).toHaveText('fallback')
+    expect((await calls.jsonValue()).counts).toEqual({ events: 6, reads: 2 })
+
+    await page.reload()
+    await expect.poll(async () => (await text.allTextContents()).sort()).toEqual([...labels, padded.trim(), 'My note', 'Rich fallback'].sort())
+})
+
 test('plain text, numbers, JSON and lists of links stay editable without fetching a preview', async ({ page }) => {
     const requests: string[] = []
     await page.route('https://paste.invalid/**', route => { requests.push(route.request().url()); return route.abort() })
@@ -285,4 +335,34 @@ test('Excalidraw clipboard data keeps the two shapes and their bound arrow', asy
         const arrow = editor.getCurrentPageShapes().find(s => s.type === 'arrow')!
         return editor.getBindingsFromShape(arrow, 'arrow').length
     })).toBe(2)
+})
+
+test('a complete text paste saves before the next frame and stays one undo step', async ({ page }) => {
+    const id = directoryId(page)
+    const requests: string[] = []
+    page.on('request', req => {
+        if (notebookAppend(req, id)) requests.push(req.url())
+    })
+    // Hold paint and longer debounce timers, leaving the real clipboard,
+    // local store, signer and network alone.
+    const now = Date.now()
+    await page.clock.install({ time: now })
+    await page.clock.pauseAt(now + 1000)
+    try {
+        await paste(page, 'Hello 24')
+        await page.clock.runFor(2)
+        await expect.poll(() => requests.length, { timeout: 2500 }).toBe(1)
+    } finally {
+        await page.clock.resume()
+    }
+    const text = shape(page, 'text')
+    await expect(text).toHaveText('Hello 24')
+    await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    expect(requests).toHaveLength(1)
+    await save(page, () => page.keyboard.press('ControlOrMeta+z'))
+    await expect(text).toHaveCount(0)
+    await page.reload()
+    await expect(canvas(page)).toBeVisible()
+    await expect(text).toHaveCount(0)
+    expect(requests).toHaveLength(2)
 })

@@ -1,8 +1,9 @@
-import { beforeAll, expect, spyOn, test } from 'bun:test'
+import { beforeAll, expect, spyOn, test, vi } from 'bun:test'
 import { startCloud } from '../../apps/cloud/src/server'
 import { testDatabase } from '../../apps/cloud/test/postgres'
-import { init, Library, MemoryStorage } from './client'
+import { EditSet, init, Library, MemoryStorage, pageNameFile } from './client'
 import { LocalLog } from './browser'
+import { SyncPass } from './transfer'
 
 beforeAll(async () => {
     await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
@@ -30,7 +31,7 @@ async function writers(db: Awaited<ReturnType<typeof testDatabase>>) {
     const requests: string[] = []
     const conflicts: string[] = []
     let before: ((path: string) => Promise<void>) | undefined
-    let after: ((path: string, response: Response) => Promise<void>) | undefined
+    let after: ((path: string, response: Response, signal?: AbortSignal | null) => Promise<Response | void>) | undefined
     let legacy = false
     const original = fetch
     const send = async (input: RequestInfo | URL, options?: RequestInit) => {
@@ -38,8 +39,8 @@ async function writers(db: Awaited<ReturnType<typeof testDatabase>>) {
         const path = new URL(String(input)).pathname
         requests.push(path)
         await before?.(path)
-        const response = await original(input, options)
-        await after?.(path, response)
+        const reply = await original(input, options)
+        const response = await after?.(path, reply, options?.signal) ?? reply
         if (response.status === 409) conflicts.push((await response.clone().json()).error)
         if (legacy && path.endsWith('/inventory')) {
             const headers = new Headers(response.headers)
@@ -333,6 +334,72 @@ test('old relays and queued or unregistered edits use only the normal exchange',
     expect(await book.pending()).toEqual([])
 })
 
+for (const change of ['sibling', 'pause', 'revoke']) test('a hinted read is cancelled before retry on ' + change, async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    await book.exchangeEditor()
+    const remote = await f.peer.open(f.first)
+    let id: string
+    try {
+        id = await remote.book.updatePageName(remote.tip, page, 'Tablet')
+    } finally { remote.book.close() }
+
+    const inventory = library + '/inventory'
+    const held = Promise.withResolvers<void>()
+    const order: string[] = []
+    let local = ''
+    f.requests.length = 0
+    f.reply(async (path, response, signal) => {
+        if (!path.endsWith(inventory) || order.length) return
+        expect(response.ok).toBe(true)
+        order.push('held')
+        held.resolve()
+        await new Promise<never>((_, reject) => {
+            signal!.addEventListener('abort', () => {
+                order.push('aborted')
+                reject(signal!.reason)
+            }, { once: true })
+        })
+    })
+    f.intercept(async path => {
+        if (path.endsWith(inventory) && order.length) order.push('retry')
+        if (!path.endsWith('/window') || local) return
+        expect(f.requests.some(request => request.endsWith(inventory))).toBe(true)
+        await held.promise
+        local = await book.saveText(tip, page, 'Hello 24')
+        if (change === 'sibling') await f.peer.createItem('folder', 'Other')
+        if (change === 'pause') await f.peer.setSync(f.first, false)
+        if (change === 'revoke') await f.revoke()
+    })
+    const pass = new SyncPass(new AbortController().signal, 5000)
+    try {
+        const check = f.library.refresh(pass.signal, { ...f.active, hinted: true, async onRead(changed) {
+            expect(changed).toBe(true)
+            order.push('presented')
+            await book.adoptEditor(book.editorTip(), book.editorUpdate()!, book.editorRepair)
+        } })
+        if (change === 'revoke') await expect(check).rejects.toMatchObject({ status: 401 })
+        else await check
+        expect(pass.signal.aborted).toBe(false)
+        expect(order).toEqual(change === 'sibling' ? ['held', 'aborted', 'retry', 'presented'] : ['held', 'aborted'])
+        expect(book.hasRevision(id)).toBe(change === 'sibling')
+        expect(await book.pending()).toEqual([local])
+        expect(f.requests.some(path => /\/(?:append|commit|agreement|checkpoints|objects\/)/.test(path))).toBe(false)
+    } finally { pass.close() }
+
+    if (change === 'revoke') await f.authorize()
+    if (change === 'pause') await f.peer.setSync(f.first, true)
+    await f.library.refresh()
+    await book.exchangeEditor()
+    expect(await book.text(local, page)).toBe('Hello 24')
+    expect(await book.pageNames(id)).toEqual({ [page]: 'Tablet' })
+    expect(book.trace().filter(row => row.revision === local && row.confirmed)).toHaveLength(1)
+    expect(book.trace().filter(row => row.revision === id && row.confirmed)).toHaveLength(1)
+})
+
 test('a moving directory admits one verified foreground read per poll, never an unapproved upload', async () => {
     await using db = await testDatabase()
     await using f = await writers(db)
@@ -424,6 +491,40 @@ test('a moving directory admits one verified foreground read per poll, never an 
     } finally { recovered.book.close() }
 })
 
+for (const race of ['local', 'twice', 'peer', 'pause']) test('a closed outbox retries only one eligible directory advance, ' + race, async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    const id = await book.saveText(tip, page, 'Queued')
+    await f.restart()
+    const statuses: number[] = []
+    const appending = (path: string) => path.endsWith(library + '/append')
+    f.intercept(async path => {
+        if (!appending(path) || statuses.length && race !== 'twice' || statuses.length >= 2) return
+        // Make the real relay reject the already-guarded request. A
+        // directory read in another client is not our verified successor.
+        if (race === 'pause') await f.library.setSync(f.first, false)
+        else await (race === 'peer' ? f.peer : f.library).createItem('folder', 'Other ' + statuses.length)
+    })
+    f.reply(async (path, response) => { if (appending(path)) statuses.push(response.status) })
+    const waiting = await f.library.resumeEdits(AbortSignal.timeout(5000))
+    expect(statuses).toEqual(race === 'local' ? [409, 200] : race === 'twice' ? [409, 409] : [409])
+    expect(waiting).toBe(race === 'local' ? 0 : 1)
+    expect(await LocalLog.pendingStreams(f.disk)).toEqual(waiting ? [library] : [])
+    f.intercept()
+    if (race === 'pause') await f.library.setSync(f.first, true)
+    await f.restart()
+    expect(await f.library.resumeEdits(AbortSignal.timeout(5000))).toBe(0)
+    expect(statuses.filter(status => status === 200)).toHaveLength(1)
+    await f.peer.refresh()
+    const recovered = await f.peer.open(f.first)
+    try {
+        expect(await recovered.book.text(recovered.tip, page)).toBe('Queued')
+        expect(recovered.book.trace().filter(row => row.revision === id && row.confirmed)).toHaveLength(1)
+    } finally { recovered.book.close() }
+})
+
 test('a stalled first outbox cannot consume every retry after a browser restart', async () => {
     await using db = await testDatabase()
     await using f = await writers(db)
@@ -471,6 +572,142 @@ test('a stalled first outbox cannot consume every retry after a browser restart'
     } finally { restored.book.close() }
 })
 
+// Drive the same foreground and drain turn as the editor. The two blocked
+// requests have real headers. Only actual signed bodies renew the deadline.
+for (const mode of ['editor', 'outbox', 'cap', 'navigation']) test('concurrent foreground read and outbox drain, ' + mode, async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const reverse = mode === 'outbox' || mode === 'navigation'
+    const queue = async (document: string) => {
+        const item = await f.library.open(document)
+        const page = (await item.book.pages(item.tip))[0]!
+        const [name, bytes] = pageNameFile(page, 'Pending')
+        const change = new EditSet()
+        change.put(name, undefined, bytes)
+        const id = await item.book.saveEdit(item.tip, change)
+        const cache = item.book.main.cache
+        item.book.close()
+        return { document, library: item.library, cache, page, id }
+    }
+    const b = await queue(f.second)
+    const c = await queue(await f.library.createItem('notebook', 'C', '', '30000000-1111-4111-8111-111111111111'))
+    const d = await queue(await f.library.createItem('notebook', 'D', '', '40000000-1111-4111-8111-111111111111'))
+    const a = f.active
+    const page = (await a.book.pages(a.tip))[0]!
+    await a.book.editorPage(page)
+    await a.book.exchangeEditor()
+    await f.library.refresh()
+    const { document, page: target, library, cache } = reverse ? b : { ...a, page, cache: a.book.main.cache }
+    const before = await cache.receipts()
+    await f.peer.refresh()
+    const other = await f.peer.open(document)
+    const text = Array.from({ length: mode === 'cap' ? 32_768 : 7000 }, (_, n) => String.fromCharCode(0x4e00 + (n * 7919) % 20_993)).join('')
+    const revision = await other.book.saveText(other.tip, target, text)
+    await other.book.sync()
+    other.book.close()
+
+    const blocked = [(reverse ? a : b).library, c.library]
+    const route = library + (reverse ? '/read' : '/inventory')
+    const ready = Promise.withResolvers<void>(), midway = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
+    const expired: number[] = [], shown: boolean[] = []
+    let entered = 0, sent = 0, total = 0, stopped: number | undefined
+    const chunk = 8 << 10, pauseAt = mode === 'navigation' ? chunk : 2 * chunk
+    f.reply(async (path, response, signal) => {
+        if (blocked.some(scope => path.endsWith(scope + '/inventory'))) {
+            await response.body?.cancel()
+            if (++entered === 2) ready.resolve()
+            return new Promise<never>((_, reject) => signal!.addEventListener('abort', () => {
+                expired.push(performance.now() - start)
+                reject(signal!.reason)
+            }, { once: true }))
+        }
+        if (!path.endsWith(route) || total) return
+        signal!.addEventListener('abort', () => { stopped = performance.now() - start })
+        const data = new Uint8Array(await response.arrayBuffer())
+        total = data.length
+        return new Response(new ReadableStream({
+            async pull(controller) {
+                if (!sent) await ready.promise
+                else vi.advanceTimersByTime(12_000)
+                if (sent === pauseAt) {
+                    midway.resolve()
+                    await resume.promise
+                }
+                if (signal!.aborted) return controller.error(signal!.reason)
+                const part = data.subarray(sent, sent + chunk)
+                controller.enqueue(part)
+                sent += part.length
+                if (sent === total) controller.close()
+            },
+        }, { highWaterMark: 0 }), { headers: response.headers })
+    })
+
+    vi.useFakeTimers()
+    const parent = new AbortController()
+    const pass = new SyncPass(parent.signal, 20_000)
+    // The outer pass has already used eight seconds before starting its children.
+    if (mode === 'cap') vi.advanceTimersByTime(8000)
+    const start = performance.now()
+    const drain = f.library.resumeEdits(pass.signal, a, true).catch(error => error.name)
+    const probe = f.library.foregroundRead({ ...a, async onRead(changed) { shown.push(changed) } }, pass.signal)
+    const read = probe().catch(error => error.name)
+    try {
+        await midway.promise
+        expect(sent).toBe(pauseAt)
+        if (!reverse) expect(pass.receiving).toBe(true)
+        expect(pass.signal.aborted).toBe(false)
+        expect(shown).toEqual([])
+        expect(await cache.receipts()).toEqual(before)
+        if (mode === 'navigation') {
+            // Leave the editor with two inventories waiting and B mid-read.
+            expect(expired).toEqual([])
+            parent.abort()
+            expect(stopped).toBe(12_000)
+            resume.resolve()
+            expect(await Promise.all([read, drain])).toEqual(['AbortError', 'AbortError'])
+            expect(expired).toEqual([12_000, 12_000])
+            expect(await cache.receipts()).toEqual(before)
+            expect((await LocalLog.pendingStreams(f.disk)).sort()).toEqual([b.library, c.library, d.library].sort())
+            return
+        }
+        expect(expired).toEqual([20_000, 20_000])
+        // D must drain before A's third chunk, without waiting for another turn.
+        if (!reverse) expect(await drain).toBe(2)
+        resume.resolve()
+        const result = await read
+        expect(await drain).toBe(reverse ? 1 : 2)
+        expect(pass.receiving).toBe(false)
+        expect((await LocalLog.pendingStreams(f.disk)).sort()).toEqual((reverse ? [c.library] : blocked).sort())
+        if (mode === 'cap') {
+            expect(pass.expired).toBe(true)
+            expect(stopped).toBe(112_000)
+            expect(sent).toBe(10 * chunk)
+            expect(result).toBe('TimeoutError')
+            expect(shown).toEqual([])
+            expect(await cache.receipts()).toEqual(before)
+            return
+        }
+        expect(result).toBe(reverse ? 'TimeoutError' : undefined)
+        expect(performance.now() - start).toBe(36_000)
+        expect(sent).toBe(total)
+        expect(shown).toEqual(reverse ? [] : [true])
+        expect((await cache.receipts()).filter(row => row.commitment === revision)).toHaveLength(1)
+        const local = await f.library.open(document, 'local')
+        try {
+            expect(await local.book.text(local.tip, target)).toBe(text)
+            if (reverse) expect(await local.book.pageNames(local.tip)).toEqual({ [target]: 'Pending' })
+        } finally { local.book.close() }
+        const healthy = await f.peer.open(d.document)
+        try { expect(healthy.book.trace().filter(row => row.revision === d.id && row.confirmed)).toHaveLength(1) }
+        finally { healthy.book.close() }
+    } finally {
+        resume.resolve()
+        pass.close()
+        await Promise.all([read, drain])
+        vi.useRealTimers()
+    }
+}, 30_000)
+
 test('a healthy edit reaches another writer while the first inventory is still open', async () => {
     await using db = await testDatabase()
     await using f = await writers(db)
@@ -515,4 +752,100 @@ test('a healthy edit reaches another writer while the first inventory is still o
     const received = await f.peer.open(f.first)
     try { expect(await received.book.text(received.tip, first)).toBe('Waiting locally') }
     finally { received.book.close() }
+})
+
+test('a fresh edit checks just its outbox before sending, then verifies retained receipts as usual', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const visited = spyOn(f.disk, 'visit')
+    try {
+        for (let i = 0; i < 4; i++) {
+            const id = await book.saveText(book.editorTip(), page, 'Hello ' + (24 + i))
+            f.requests.length = 0
+            visited.mockClear()
+            await f.library.publishEditor(f.active, id, AbortSignal.timeout(5000))
+            expect(f.requests).toEqual(['/api/encrypted/v3/' + library + '/append'])
+            expect(visited.mock.calls.map(([prefix]) => prefix)).toEqual(['v3/send/' + library + '/'])
+            expect(await book.pending()).toEqual([id])
+            visited.mockClear()
+            await book.exchangeEditor()
+            expect(visited.mock.calls.map(([prefix]) => prefix)).toContain('v3/' + library + '/seen/')
+            expect(await book.pending()).toEqual([])
+        }
+    } finally { visited.mockRestore() }
+    const peer = await f.peer.open(f.first)
+    try { expect(await peer.book.text(peer.tip, page)).toBe('Hello 27') }
+    finally { peer.book.close() }
+})
+
+for (const when of ['before', 'during a retry of', 'after']) test('a sibling append ' + when +
+    ' the local write still requires replay', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const peer = await f.library.open(f.first)
+    await peer.book.editorPage(page)
+    const visited = spyOn(f.disk, 'visit')
+    const update = f.disk.update.bind(f.disk)
+    try {
+        let other = ''
+        const sibling = async () => { other = await peer.book.saveText(peer.tip, page, 'Sibling') }
+        if (when === 'before') await sibling()
+        if (when === 'during a retry of') {
+            // IndexedDB can retry a prepared transaction after eviction.
+            // A sibling commits before the callback runs a second time.
+            f.disk.update = async (keys, change) => {
+                if (keys.includes('v3/' + library + '/writer')) {
+                    f.disk.update = update
+                    change(await Promise.all(keys.map(key => f.disk.get(key))))
+                    await sibling()
+                }
+                return update(keys, change)
+            }
+        }
+        const own = await book.saveText(tip, page, 'Own edit')
+        if (when === 'after') await sibling()
+        expect(other).toBeTruthy()
+        f.requests.length = 0
+        visited.mockClear()
+        await f.library.publishEditor(f.active, own, AbortSignal.timeout(5000))
+        expect(visited.mock.calls.map(([prefix]) => prefix)).toContain('v3/' + library + '/save/')
+        expect(f.requests).toEqual([])
+        expect(await book.pending()).toEqual(when === 'after' ? [own, other] : [other, own])
+        const saves = await book.main.cache.pending()
+        for (const save of saves)
+            expect(book.main.log.receipt(save.writer, BigInt(save.seq), save.commitment, save.signature)).toBe(true)
+        await book.exchangeEditor()
+        expect(await book.pending()).toEqual([])
+        const remote = await f.peer.open(f.first)
+        try {
+            const received = remote.book.trace().map(row => row.revision)
+            expect(received.filter(id => id === own || id === other).sort()).toEqual([own, other].sort())
+        } finally { remote.book.close() }
+    } finally {
+        f.disk.update = update
+        visited.mockRestore()
+        peer.book.close()
+    }
+})
+
+test('a local hold still fences an edit whose own replay is current', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const id = await book.saveText(tip, page, 'Held')
+    // Holds are checked alongside the cursor even when the epoch is unchanged.
+    await book.main.cache.hold()
+    f.requests.length = 0
+    await f.library.publishEditor(f.active, id, AbortSignal.timeout(5000))
+    expect(f.requests).toEqual([])
+    expect(book.main.disagreement).toBe(true)
+    expect(await book.pending()).toEqual([id])
 })

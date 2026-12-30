@@ -476,6 +476,10 @@ async function recoverPhotoDraft(page, _url, restart) {
         }))
         await route.fulfill({ json: { opened: true } })
     }, { times: 1 })
+    if (!safari) await page.clock.install()
+    let pickups = 0
+    const count = req => { if (req.url().endsWith('/api/pickup')) pickups++ }
+    if (!safari) page.on('request', count)
     await button(page, 'Send page').click()
     await button(page.getByRole('dialog'), 'Send and open reMarkable').click()
     await expect(page.getByText('Waiting for reMarkable', { exact: true })).toBeVisible()
@@ -484,9 +488,49 @@ async function recoverPhotoDraft(page, _url, restart) {
     await checkPatternFills(page)
     await editor(page).getByTestId('tools.draw').click()
     const frame = await page.locator('iframe[title="Weft page editor"]').elementHandle()
-    await index(library, files)
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
-    await expect(page.getByText('Seen by reMarkable', { exact: true })).toBeVisible()
+    const seen = page.getByText('Seen by reMarkable', { exact: true })
+    if (!safari) {
+        // Exhaust the bounded retries before the desktop finishes Check sync.
+        while (pickups < 7) {
+            const reply = page.waitForResponse('**/api/pickup')
+            await page.clock.fastForward(21_000)
+            await (await reply).finished()
+            await page.evaluate(() => new Promise(requestAnimationFrame))
+        }
+        assert(await frame.evaluate(el => document.activeElement === el))
+        // A frame cannot grant itself a new retry budget by sending focus hints.
+        await (await frame.contentFrame()).evaluate(() => {
+            window.dispatchEvent(new Event('blur'))
+            window.dispatchEvent(new Event('focus'))
+        })
+        await page.clock.fastForward(21_000)
+        await page.evaluate(() => new Promise(requestAnimationFrame))
+        // Playwright normally keeps every tab focused, including the background one.
+        const tab = await page.context().newCDPSession(page)
+        await tab.send('Emulation.setFocusEmulationEnabled', { enabled: false })
+        const other = await page.context().newPage()
+        try {
+            const peer = await page.context().newCDPSession(other)
+            await peer.send('Emulation.setFocusEmulationEnabled', { enabled: false })
+            await other.bringToFront()
+            await page.waitForFunction(() => !document.hasFocus())
+            assert.equal(pickups, 7)
+            await index(library, files)
+            await page.bringToFront()
+            await expect(seen).toBeVisible({ timeout: 4000 })
+            await other.bringToFront()
+            await page.waitForFunction(() => !document.hasFocus())
+            await page.bringToFront()
+            await page.waitForFunction(() => document.hasFocus())
+            await page.clock.fastForward(21_000)
+            assert.equal(pickups, 8)
+        } finally {
+            page.off('request', count)
+            await other.close()
+            await tab.detach()
+        }
+    } else await index(library, files)
+    await expect(seen).toBeVisible()
     assert(await frame.evaluate(el => el.isConnected), 'Receiving a receipt must not remount an editable canvas')
     await expect(label(page)).toHaveText('Hello')
 
@@ -540,6 +584,15 @@ async function photoDraft(page, url, restart) {
     const { base, version, state } = await call('page', address)
     assert.equal(state, 'original')
     await call('save', { ...address, base, version, ink: scene.next, overlay: scene.overlay })
+    // Hold the file until the placement mounts. The SDK debounces changes
+    // to an existing image by 32 ticks, even if it was just a placeholder.
+    let placeholder
+    await page.route(origin + '/api/asset', async route => {
+        const frame = page.frameLocator('.mac-canvas iframe')
+        placeholder = await frame.locator('[data-shape-type="image"]').evaluate(shape =>
+            !!shape.querySelector('.tl-image-container'))
+        await route.continue()
+    }, { times: 1 })
     async function open() {
         await button(page, /Native photo/).click()
         await expect(label(page)).toHaveText('I')
@@ -555,6 +608,7 @@ async function photoDraft(page, url, restart) {
         }), 'SecurityError')
     }
     await open()
+    assert.equal(placeholder, false, 'The first SDK image should be the real photo')
     assert.equal(await download(page, 'Download draft'), scene.next)
     await editor(page).getByTestId('tools.draw').click()
     const [saved] = await Promise.all([page.waitForResponse('**/api/save'), stroke(page)])

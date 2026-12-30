@@ -12,7 +12,11 @@ impl Log {
     // reviewed state. A change made after it saw the new file. A third
     // possibility is an offline change concurrent with the replacement.
     // HLC alone cannot tell these cases apart. Compare observed positions.
-    fn other_paper(&self, have: Option<&[Have]>) -> R<Vec<Have>> {
+    fn other_paper<'a>(
+        &'a self,
+        have: Option<&[Have]>,
+        hidden: &mut Vec<(&'a Rank, &'a Receipt)>,
+    ) -> R<Vec<Have>> {
         let mut separate = Vec::new();
         for name in ["pdf", "epub"] {
             let Some(path) = self.paths.get(name) else {
@@ -69,6 +73,9 @@ impl Log {
                             continue;
                         }
                         inventory::add(&mut separate, &rank.writer, rank.seq);
+                        if cfg!(unix) && have.is_none() {
+                            hidden.push((rank, receipt));
+                        }
                     }
                 }
                 before = Some(base);
@@ -206,8 +213,9 @@ impl Log {
             }
         }
         let layout = self.held_layout(have)?;
+        let mut hidden = Vec::new();
         let mut scope = Scope {
-            files: self.other_paper(have)?,
+            files: self.other_paper(have, &mut hidden)?,
             sheets: self.other_sheets(have, &layout)?,
             layout,
             ..Default::default()
@@ -347,6 +355,19 @@ impl Log {
                 }
             }
         }
+        // File replacements exclude a publication across the whole file.
+        // For the journal's page checks also index the pages it actually
+        // touched. Do this after building the shared selection so a split
+        // never needs another full inventory per page.
+        for (rank, receipt) in hidden {
+            for page in receipt.changed.iter().filter_map(|key| annotation(key)) {
+                inventory::add(
+                    scope.sheets.entry(page.into()).or_default(),
+                    &rank.writer,
+                    rank.seq,
+                );
+            }
+        }
         let scope = std::sync::Arc::new(scope);
         if have.is_none() {
             let _ = self.paper.set(scope.clone());
@@ -423,6 +444,17 @@ impl Log {
             }
         }
         Ok(true)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn excluded_from_page(&self, page: &str) -> Option<&[Have]> {
+        Some(
+            self.paper
+                .get()?
+                .sheets
+                .get(page)
+                .map_or(&[], Vec::as_slice),
+        )
     }
 
     pub fn separate_page(&self, id: &str, page: &str) -> R<bool> {

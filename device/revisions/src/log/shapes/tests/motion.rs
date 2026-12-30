@@ -54,7 +54,6 @@ fn typed_drags_preserve_signed_history_across_cold_replay_rotation_and_restart()
 }
 
 fn round_trip(drawing: bool) {
-    let compact = cfg!(feature = "compact-moves") && drawing;
     let mut writer = log();
     let mut blank = Batch::default();
     let mut ink = ink::empty_page(AUTHOR).unwrap();
@@ -72,8 +71,8 @@ fn round_trip(drawing: bool) {
         put(&mut batch, OVERLAY, last.as_deref(), &next);
         let packet = save(&writer, 2 + stage, 11 + stage as u64, batch);
         // A nonstandard path may have the same outer kind, but cannot be
-        // predicted. It must not pay for a separate upload in either build.
-        if compact {
+        // predicted. It must not pay for a separate upload.
+        if drawing {
             assert_eq!(packet.save.objects.len(), 1);
             assert!(packet.save.body.len() < 2048);
             if stage > 0 {
@@ -109,7 +108,7 @@ fn round_trip(drawing: bool) {
     let provisional = rotated
         .reseal(&[9; 32], 1, &packets[0].save, objects)
         .unwrap();
-    if compact {
+    if drawing {
         assert_eq!(
             rotated
                 .vault
@@ -135,7 +134,7 @@ fn round_trip(drawing: bool) {
         rotated.vault = updated.clone();
     }
     renewed.vault = updated;
-    if compact {
+    if drawing {
         // A late old-key paste must still open, but cannot be the file
         // behind a new move encrypted with the current key.
         accept(&mut renewed, &provisional);
@@ -173,7 +172,7 @@ fn round_trip(drawing: bool) {
         assert_eq!(s.commitment, new.save.commitment);
         assert_ne!(new.save.writer, new.save.sealer);
         assert_ne!(new.save.seal, s.seal);
-        if compact {
+        if drawing {
             assert_eq!(new.objects.len(), 1);
             assert!(new.save.body.len() < 2048);
             assert_ne!(new.save.objects, s.objects);

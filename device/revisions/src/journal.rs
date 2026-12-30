@@ -149,7 +149,7 @@ pub struct Journal {
     rows: IndexMap<String, Row>,
     keys: BTreeSet<String>,
     removed: BTreeSet<String>,
-    checked_pages: std::cell::RefCell<BTreeMap<String, bool>>,
+    checked_pages: std::cell::RefCell<BTreeMap<String, (Vec<Have>, bool)>>,
     checked_ink: std::cell::RefCell<std::collections::VecDeque<delivery::CheckedInk>>,
     uncertain: bool,
     disagreement: bool,
@@ -713,6 +713,15 @@ impl Journal {
                         pending.insert(marker.clone());
                     }
                 }
+                // A sparse overlay can be released by an unrelated predecessor.
+                // Keep its page held without caching a temporary read failure.
+                let held: Vec<_> = pending
+                    .iter()
+                    .filter_map(|key| key.strip_suffix("/overlay"))
+                    .filter(|page| crate::catalogue::uuid(page))
+                    .map(|page| format!("{page}/ink"))
+                    .collect();
+                pending.extend(held);
                 let active = self.log.keys("").unwrap_or_default();
                 let mut pages = self.checked_pages.borrow_mut();
                 for p in active
@@ -722,11 +731,26 @@ impl Journal {
                     .collect::<BTreeSet<_>>()
                 {
                     let ink = format!("{p}/ink");
-                    if !pending.contains(&ink)
-                        && !*pages
-                            .entry(p.to_owned())
-                            .or_insert_with(|| self.check_page("", p).is_ok())
-                    {
+                    if pending.contains(&ink) {
+                        pages.remove(p);
+                        continue;
+                    }
+                    // A change to the paper can hide or reveal an existing
+                    // annotation without writing the page itself.
+                    let excluded = self.log.excluded_from_page(p);
+                    let valid = match pages.get(p) {
+                        Some((prior, ok)) if excluded == Some(prior.as_slice()) => *ok,
+                        _ => {
+                            let ok = self.check_page("", p).is_ok();
+                            if let Some(hidden) = excluded {
+                                pages.insert(p.to_owned(), (hidden.to_vec(), ok));
+                            } else {
+                                pages.remove(p);
+                            }
+                            ok
+                        }
+                    };
+                    if !valid {
                         pending.insert(ink);
                     }
                 }
@@ -1063,26 +1087,67 @@ impl Journal {
         self.commit()
     }
 
+    /// A single new local record can use the last verified receipt as a
+    /// write precondition. Do not scan all rows or reseal a pending save.
+    #[cfg(feature = "relay")]
+    pub(crate) fn fresh_upload(
+        &self,
+        tag: &str,
+        generation: u32,
+    ) -> io::Result<Option<(Save, Vec<Have>)>> {
+        let (Some(receipt), Some((id, row))) = (&self.state.receipt, self.rows.last()) else {
+            return Ok(None);
+        };
+        if receipt.tag != tag
+            || self.state.generation != generation
+            || self.state.rewound
+            || self.state.fresh_import
+            || self.disagreement
+            || self.awaiting_key()
+            || row.edit_bytes > 64 << 10
+            || log::includes(&receipt.have, &row.writer, row.seq)
+            || row.writer != log::writer(&self.state.seed)
+        {
+            return Ok(None);
+        }
+        let mut selected = receipt.have.clone();
+        log::observe(&mut selected, &row.writer, row.seq);
+        // The previous exchange had no held keys. The only new record is
+        // already durable and eligible for an ordinary upload. Installation
+        // and the next confirmed boundary still check the current blockers.
+        if self.log.have() != selected {
+            return Ok(None);
+        }
+        let save = self.save(id)?;
+        Ok(
+            (save.objects.is_empty() && self.current_encryption(&save, generation)?)
+                .then_some((save, selected)),
+        )
+    }
+
+    #[cfg(feature = "relay")]
+    fn current_encryption(&self, save: &Save, generation: u32) -> io::Result<bool> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        // The conversion may predate the new vault key even when the
+        // account generation number is already current.
+        Ok(save.generation == generation
+            && (self.log.generation() == 0
+                || self
+                    .log
+                    .vault()
+                    .generation(&STANDARD.decode(&save.header).map_err(|_| invalid())?)
+                    .map_err(io::Error::other)?
+                    == self.log.generation() as usize))
+    }
+
     #[cfg(feature = "relay")]
     pub(crate) fn upload(&mut self, id: &str, generation: u32) -> io::Result<Save> {
         if self.archive_pending() {
             return Err(stale());
         }
         let save = self.save(id)?;
-        if save.generation == generation {
-            use base64::{engine::general_purpose::STANDARD, Engine};
-            // A provisional conversion can predate the new key even when
-            // its account generation number is already current.
-            if self.log.generation() == 0
-                || self
-                    .log
-                    .vault()
-                    .generation(&STANDARD.decode(&save.header).map_err(|_| invalid())?)
-                    .map_err(io::Error::other)?
-                    == self.log.generation() as usize
-            {
-                return Ok(save);
-            }
+        if self.current_encryption(&save, generation)? {
+            return Ok(save);
         }
         if save.generation > generation {
             return Err(stale());

@@ -6,9 +6,10 @@ import { button, canvas, createItem, createLibrary, login, openNotebook, test, u
 test.use({ serviceWorkers: 'block', trace: 'off', video: 'off', screenshot: 'off' })
 
 type Probe = {
+    bookReads: number, bookReplies: number, appends: number,
     active: number, opened: number, aborted: number, pulls: number, changed: number, writes: number, notebookChanges: number, unsafe: boolean,
     hold: false | 'directory' | 'inventory' | 'append', expire?: () => void, held: boolean, last: number, mock: 'none' | 'wire' | 'deny',
-    send?: (wire: string) => void, release?: () => void, unavailable?: 'directory' | 'notebook'
+    send?: (wire: string) => void, bookSend?: (wire: string) => void, release?: () => void, unavailable?: 'directory' | 'notebook'
 }
 declare global { interface Window { weftWatch: Probe } }
 
@@ -17,6 +18,7 @@ declare global { interface Window { weftWatch: Probe } }
 async function observe(page: Page, mock: Probe['mock'] = 'none') {
     await page.addInitScript(mock => {
         const probe: Probe = window.weftWatch = {
+            bookReads: 0, bookReplies: 0, appends: 0,
             active: 0, opened: 0, aborted: 0, pulls: 0, changed: 0, writes: 0, notebookChanges: 0, unsafe: false,
             hold: false, held: false, last: Date.now(), mock,
         }
@@ -27,12 +29,15 @@ async function observe(page: Page, mock: Probe['mock'] = 'none') {
             if (!match) return fetch(input, init)
             if (match[2] !== 'events') {
                 const root = match[1] === location.hash.slice(1).split('/')[0]
+                if (!root && match[2] === 'append') probe.appends++
                 if (match[2] === 'inventory') {
                     probe.last = Date.now()
                     probe.pulls++
+                    if (!root) probe.bookReads++
                     if (probe.unavailable === (root ? 'directory' : 'notebook')) return new Response(null, { status: 503 })
                 }
                 const response = await fetch(input, init)
+                if (response.ok && !root && match[2] === 'inventory') probe.bookReplies++
                 if (response.ok && (root ? probe.hold === 'directory' && match[2] === 'inventory' : probe.hold === match[2])) {
                     probe.hold = false
                     probe.held = true
@@ -54,6 +59,7 @@ async function observe(page: Page, mock: Probe['mock'] = 'none') {
             const response = probe.mock === 'wire' ? new Response(new ReadableStream({
                 start(controller) {
                     probe.send = wire => controller.enqueue(new TextEncoder().encode(wire))
+                    if (match[1] !== location.hash.slice(1).split('/')[0]) probe.bookSend = probe.send
                     probe.send(': connected\n\n')
                 },
             }), { headers: { 'Content-Type': 'text/event-stream' } }) : await fetch(input, init)
@@ -75,7 +81,7 @@ async function observe(page: Page, mock: Probe['mock'] = 'none') {
     }, mock)
 }
 
-const count = (page: Page, name: keyof Pick<Probe, 'active' | 'opened' | 'aborted' | 'pulls' | 'changed' | 'writes' | 'notebookChanges'>) =>
+const count = (page: Page, name: keyof Pick<Probe, 'active' | 'opened' | 'aborted' | 'pulls' | 'changed' | 'writes' | 'notebookChanges' | 'bookReads' | 'bookReplies' | 'appends'>) =>
     page.evaluate(name => window.weftWatch[name], name)
 
 async function feeds(page: Page, total: number) {
@@ -87,8 +93,16 @@ async function quiet(page: Page) {
 }
 
 // The previous response can still be held when the next hold is armed.
-async function held(page: Page) {
-    await expect.poll(() => page.evaluate(() => window.weftWatch.held && !window.weftWatch.hold)).toBe(true)
+async function held(page: Page, timeout = 5000) {
+    await expect.poll(() => page.evaluate(() => window.weftWatch.held && !window.weftWatch.hold), { timeout }).toBe(true)
+}
+
+async function holdDirectory(page: Page) {
+    return page.evaluate(() => {
+        const { bookReads, bookReplies, appends } = window.weftWatch
+        window.weftWatch.hold = 'directory'
+        return { bookReads, bookReplies, appends }
+    })
 }
 
 async function holdUntilDeadline(page: Page) {
@@ -471,14 +485,17 @@ test('a visible tab retries a failed directory check after missing an edit while
     await openNotebook(page, 'Background')
     const synced = page.getByText('Synced with Weft.', { exact: true })
     await expect(synced).toBeVisible()
+    await quiet(page)
     await show(page, false)
     await feeds(page, 0)
+    const hiddenReads = await count(page, 'bookReads')
     const peer = await browser.newPage()
     try {
         await login(peer)
         await unlock(peer, code)
         await openNotebook(peer, 'Background')
         await label(peer, 'Written while hidden')
+        expect(await count(page, 'bookReads')).toBe(hiddenReads)
         await page.evaluate(() => { window.weftWatch.unavailable = 'directory' })
         await show(page, true)
         await feeds(page, 2)
@@ -491,6 +508,104 @@ test('a visible tab retries a failed directory check after missing an edit while
         await expect(synced).toBeVisible()
     } finally { await peer.close() }
 })
+
+test('an idle poll without a notebook hint checks the directory first', async ({ page }) => {
+    await observe(page)
+    await page.clock.install()
+    await createLibrary(page)
+    await createItem(page, 'Quiet')
+    await openNotebook(page, 'Quiet')
+    await feeds(page, 2)
+    await quiet(page)
+    const { bookReads } = await holdDirectory(page)
+    await page.clock.fastForward(30_100)
+    await held(page)
+    expect(await count(page, 'bookReads')).toBe(bookReads)
+    await page.evaluate(() => window.weftWatch.release!())
+    await expect.poll(() => count(page, 'bookReads')).toBeGreaterThan(bookReads)
+})
+
+test('a live page read overlaps the directory check but cannot display or publish before it finishes', async ({ page, browser }) => {
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, 'Together')
+    await openNotebook(page, 'Together')
+    await feeds(page, 2)
+    const text = page.locator('.tl-shape[data-shape-type=text]')
+    const synced = page.getByText('Synced with Weft.', { exact: true })
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, 'Together')
+        await quiet(page)
+        const before = await holdDirectory(page)
+        await label(peer, 'Across the wire')
+        await held(page)
+        await expect.poll(() => count(page, 'bookReplies'), { timeout: 2400 }).toBe(before.bookReplies + 1)
+        await expect(text).toHaveCount(0)
+        await expect(synced).toBeHidden()
+        expect(await count(page, 'appends')).toBe(before.appends)
+        await page.evaluate(() => window.weftWatch.release!())
+        await expect(text).toHaveText('Across the wire')
+        await expect(synced).toBeVisible()
+        expect(await count(page, 'bookReads')).toBe(before.bookReads + 1)
+        expect(await count(page, 'bookReplies')).toBe(before.bookReplies + 1)
+        expect(await count(page, 'appends')).toBe(before.appends)
+    } finally { await peer.close() }
+})
+
+for (const race of ['rejected', 'superseded']) test('a ' + race + ' live read cannot cover the next update',
+    async ({ page, browser }) => {
+        await observe(page)
+        let errors = 0
+        page.on('pageerror', () => errors++)
+        const code = await createLibrary(page)
+        await createItem(page, 'Overlap')
+        await openNotebook(page, 'Overlap')
+        await feeds(page, 2)
+        const text = page.locator('.tl-shape[data-shape-type=text]')
+        const synced = page.getByText('Synced with Weft.', { exact: true })
+        const peer = await browser.newPage()
+        try {
+            await login(peer)
+            await unlock(peer, code)
+            await openNotebook(peer, 'Overlap')
+            await quiet(page)
+            if (race === 'rejected') await page.evaluate(() => { window.weftWatch.unavailable = 'notebook' })
+            const before = await holdDirectory(page)
+            await label(peer, 'First')
+            await held(page)
+            await expect.poll(() => count(page, 'bookReads')).toBe(before.bookReads + 1)
+            if (race === 'superseded') {
+                // The first response is already back. Only a fresh inventory
+                // can cover the notification received during the same pass.
+                await expect.poll(() => count(page, 'bookReplies')).toBe(before.bookReplies + 1)
+                const changes = await count(page, 'notebookChanges')
+                await writeLabel(peer, 'Second', 400)
+                await expect.poll(() => count(page, 'notebookChanges')).toBeGreaterThan(changes)
+            }
+            await expect(text).toHaveCount(0)
+            await expect(synced).toBeHidden()
+            await page.evaluate(() => {
+                delete window.weftWatch.unavailable
+                window.weftWatch.hold = 'inventory'
+                window.weftWatch.release!()
+            })
+            await held(page, 9000)
+            await expect(synced).toBeHidden()
+            if (race === 'rejected') {
+                await expect(page.getByText('Couldn’t check for updates. Weft will retry.', { exact: true })).toBeVisible()
+                await expect(text).toHaveCount(0)
+            } else await expect(text.filter({ hasText: 'Second' })).toHaveCount(0)
+            await page.evaluate(() => window.weftWatch.release!())
+            await expect.poll(async () => (await text.allTextContents()).sort())
+                .toEqual(race === 'rejected' ? ['First'] : ['First', 'Second'])
+            await expect(synced).toBeVisible()
+            expect(await count(page, 'appends')).toBe(before.appends)
+            expect(errors).toBe(0)
+        } finally { await peer.close() }
+    })
 
 test('a single change survives an expired directory check on a live connection', async ({ page, browser }) => {
     await observe(page)
@@ -507,12 +622,14 @@ test('a single change survives an expired directory check on a live connection',
         await openNotebook(peer, 'Deadline')
         await quiet(page)
         const before = await count(page, 'notebookChanges')
+        const reads = await count(page, 'bookReplies')
         // Expire the next real refresh exactly when its directory response
         // is held. Leave both event feeds running without a second hint.
         await holdUntilDeadline(page)
         await label(peer, 'One notification')
         await expect.poll(() => count(page, 'notebookChanges')).toBeGreaterThan(before)
         await held(page)
+        await expect.poll(() => count(page, 'bookReplies')).toBe(reads + 1)
         await page.evaluate(() => {
             window.weftWatch.hold = 'inventory'
             window.weftWatch.expire!()
@@ -522,10 +639,62 @@ test('a single change survives an expired directory check on a live connection',
         await expect(synced).toBeHidden()
         await page.evaluate(() => window.weftWatch.release!())
         await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveText('One notification', { timeout: 4200 })
+        expect(await count(page, 'bookReplies')).toBeGreaterThan(reads + 1)
         await expect(synced).toBeVisible()
         await feeds(page, 2)
     } finally { await peer.close() }
 })
+
+for (const policy of ['pause', 'move to Trash']) test('a completed notebook read cannot bypass a ' + policy,
+    async ({ page, browser }) => {
+        await observe(page)
+        const code = await createLibrary(page)
+        await createItem(page, 'Retired', 'folder')
+        await button(page, 'Retired').click()
+        await createItem(page, 'Draft')
+        await openNotebook(page, 'Draft')
+        await feeds(page, 2)
+        const peer = await browser.newPage()
+        let release!: () => void
+        const allow = new Promise<void>(resolve => { release = resolve })
+        try {
+            await login(peer)
+            await unlock(peer, code)
+            await button(peer, 'Retired').click()
+            await openNotebook(peer, 'Draft')
+            await quiet(page)
+            // Hold the outgoing request, so the directory response will include
+            // the change even though the notebook inventory predates it.
+            const root = '**/api/encrypted/v3/' + directoryId(page) + '/inventory'
+            await page.route(root, async route => { await allow; await route.continue() }, { times: 1 })
+            const checked = page.waitForRequest(root)
+            const before = await count(page, 'bookReplies')
+            const sent = await count(page, 'appends')
+            await label(peer, 'Unverified')
+            await checked
+            await expect.poll(() => count(page, 'bookReplies')).toBe(before + 1)
+            await button(peer, 'Close').click()
+            if (policy === 'pause') {
+                await peer.goto('/settings')
+                await button(peer, 'Storage & sync').click()
+                const choice = peer.getByRole('checkbox', { name: 'Sync Retired' })
+                await choice.click()
+                await expect(choice).not.toBeChecked()
+            } else {
+                await button(peer, 'Back to Library').click()
+                await button(peer, 'Actions for Retired').click()
+                peer.once('dialog', dialog => dialog.accept())
+                await peer.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click()
+                await button(peer, 'Trash').click()
+                await expect(button(peer, 'Restore Retired')).toBeEnabled()
+            }
+            release()
+            await expect(page.getByText(policy === 'pause' ? 'Sync is off. Edits stay in this browser.'
+                : 'Moved to Trash. Unsynced edits stay in this browser.')).toBeVisible()
+            await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveCount(0)
+            expect(await count(page, 'appends')).toBe(sent)
+        } finally { release(); await peer.close() }
+    })
 
 test('manual sync rechecks Trash before sending a queued edit', async ({ page, browser, context }) => {
     await observe(page)
@@ -618,9 +787,13 @@ test('a second profile wakes the editor while an older verified read is stalled'
         await openNotebook(peer, 'Together')
         await quiet(page)
         const before = await count(page, 'changed')
+        const { bookReads } = await holdDirectory(page)
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+        await held(page)
+        expect(await count(page, 'bookReads')).toBe(bookReads)
         await page.evaluate(() => {
             window.weftWatch.hold = 'inventory'
-            window.dispatchEvent(new Event('focus'))
+            window.weftWatch.release!()
         })
         await held(page)
         await label(peer, 'Arrived remotely')
@@ -699,7 +872,11 @@ test('following a private branch tracks its own saves and archive state without 
             await peer.goto(page.url())
             await expect(button(peer, 'Branches')).toContainText('Draft')
             await quiet(page)
+            const { bookReads } = await holdDirectory(page)
             await label(peer, 'Draft only')
+            await held(page)
+            expect(await count(page, 'bookReads')).toBe(bookReads)
+            await page.evaluate(() => window.weftWatch.release!())
             await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveText('Draft only', { timeout: 4200 })
             await button(peer, 'Close').click()
             await openNotebook(peer, 'Review')
@@ -902,7 +1079,11 @@ test('a verified download does not wake hidden tabs for a redundant upload pass'
     } finally { await peer.close() }
 })
 
-test('a visible peer refreshes a verified download even when its live feed missed the change', async ({ page, context, browser }) => {
+for (const delayed of [false, true]) test(delayed
+    ? 'a late notebook hint does not refetch the edit just verified by a sibling'
+    : 'a visible peer refreshes a verified download even when its live feed missed the change',
+    async ({ page, context, browser }) => {
+    if (delayed) await page.clock.install()
     await observe(page, 'wire')
     const code = await createLibrary(page)
     await createItem(page, 'Unrelated')
@@ -949,6 +1130,7 @@ test('a visible peer refreshes a verified download even when its live feed misse
             }))
             const otherReads = await count(unrelated, 'pulls')
             const before = await count(page, 'pulls')
+            if (delayed) await page.clock.pauseAt(await page.evaluate(() => Date.now() + 250))
             await append.continue()
             expect((await append.request().response())?.ok()).toBe(true)
             return { otherReads, before }
@@ -956,6 +1138,17 @@ test('a visible peer refreshes a verified download even when its live feed misse
         const [{ otherReads, before }] = await Promise.all([publish(), label(peer, 'Received elsewhere')])
         await sibling.evaluate(() => window.dispatchEvent(new Event('pageshow')))
         const shape = '.tl-shape[data-shape-type=text]'
+        if (delayed) {
+            // The browser clock is shared. Start the sibling's zero-delay
+            // pageshow check, leaving the visible tab's 16ms poll pending.
+            await page.clock.runFor(2)
+            await expect(page.getByText('Checking for updates…', { exact: true })).toHaveCount(1)
+            expect(await count(page, 'pulls')).toBe(before)
+            const old = await count(page, 'notebookChanges')
+            await page.evaluate(() => window.weftWatch.bookSend!('data: changed\n\n'))
+            await expect.poll(() => count(page, 'notebookChanges')).toBe(old + 1)
+            await page.clock.resume()
+        }
         await expect(sibling.locator(shape)).toHaveText('Received elsewhere')
         await expect(page.locator(shape)).toHaveText('Received elsewhere', { timeout: 3500 })
         await expect(synced).toBeVisible()

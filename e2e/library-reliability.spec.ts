@@ -611,13 +611,16 @@ test('an edit during a failed active inventory leaves a sibling free to upload',
     } finally { await reader.close() }
 })
 
-test('a stalled sibling yields to active ink and resumes its exact offline save', async ({ page, browser, context }) => {
+for (const throttled of [false, true]) test(throttled
+    ? 'a stalled sibling cannot turn a rejected foreground probe into a per-stroke retry'
+    : 'a stalled sibling yields to active ink and resumes its exact offline save', async ({ page, browser, context }) => {
     const code = await createLibrary(page)
     const stalled = await createStream(page, 'Stalled')
     const foreground = await createStream(page, 'Foreground')
     const peer = await browser.newPage()
     const delayed = Promise.withResolvers<void>()
     const visit = Promise.withResolvers<void>(), incoming = Promise.withResolvers<void>()
+    const releaseSecond = Promise.withResolvers<void>()
     try {
         await login(peer)
         await unlock(peer, code)
@@ -627,7 +630,32 @@ test('a stalled sibling yields to active ink and resumes its exact offline save'
         await offlineText(page, 'Preserved offline')
         await button(page, 'Close').click()
         await openNotebook(page, 'Foreground')
-        let waiting = 0, interrupted = 0, reads = 0
+        let waiting = 0, interrupted = 0, reads = 0, secondHeld = false
+        let uploaded = 0, echoed = 0
+        page.on('request', request => {
+            if (request.url().endsWith('/' + stalled + '/append')) uploaded++
+            if (request.url().endsWith('/' + foreground + '/append')) echoed++
+        })
+        // Observe the actual notebook feed. Wait for the third notification
+        // before releasing the older reply, regardless of network timing.
+        await page.evaluate(id => {
+            const fetch = window.fetch.bind(window)
+            window.fetch = async (...args) => {
+                const response = await fetch(...args)
+                if (response.ok && response.url.endsWith('/' + id + '/events')) {
+                    let pending = ''
+                    void response.clone().body!.pipeThrough(new TextDecoderStream()).pipeTo(new WritableStream({
+                        write(chunk) {
+                            const frames = (pending + chunk).split('\n\n')
+                            pending = frames.pop()!
+                            if (frames.some(frame => frame.startsWith('data: changed')))
+                                document.body.dataset.pageChanged = 'yes'
+                        },
+                    })).catch(() => {}) // navigation cancels the stream
+                }
+                return response
+            }
+        }, foreground)
         page.on('requestfailed', request => {
             if (request.url().endsWith('/' + stalled + '/inventory')) interrupted++
         })
@@ -645,6 +673,13 @@ test('a stalled sibling yields to active ink and resumes its exact offline save'
         await page.route('**/' + foreground + '/inventory', async route => {
             if (waiting) {
                 reads++
+                if (reads === 2) {
+                    const response = await route.fetch()
+                    secondHeld = true
+                    await releaseSecond.promise
+                    if (throttled) return route.fulfill({ status: 429, body: '' })
+                    return route.fulfill({ response })
+                }
                 await incoming.promise
             }
             await route.continue().catch(() => {})
@@ -660,31 +695,65 @@ test('a stalled sibling yields to active ink and resumes its exact offline save'
         // The sibling still has no reply. Waiting for the old, shared 20 s
         // deadline would leave the active page stale.
         await expect(page.locator(text)).toHaveText('Incoming', { timeout: 6000 })
-        // A new foreground hint must never cancel an otherwise viable
-        // transfer. A busy page could starve every retry the same way.
-        const next = peer.waitForResponse(r => r.ok() && r.url().endsWith('/' + foreground + '/append'))
-        await peer.keyboard.press('t')
-        await canvas(peer).click({ position: { x: 350, y: 400 } })
-        await peer.keyboard.type('Follow-up')
-        await peer.keyboard.press('Escape')
-        await next
-        await expect(peer.locator(text)).toHaveCount(2)
-        expect(reads).toBe(1)
+        const send = async (label: string, y: number) => {
+            await page.evaluate(() => { delete document.body.dataset.pageChanged })
+            const next = peer.waitForResponse(r => r.ok() && r.url().endsWith('/' + foreground + '/append'))
+            await peer.keyboard.press('t')
+            await canvas(peer).click({ position: { x: 350, y } })
+            await peer.keyboard.type(label)
+            await peer.keyboard.press('Escape')
+            await next
+            await page.waitForFunction(() => document.body.dataset.pageChanged, undefined, { timeout: 3000 })
+        }
+        await send('Follow-up', 400)
+        await expect.poll(() => secondHeld).toBe(true)
+        await send('During read', 520)
+        expect(reads).toBe(2)
+        releaseSecond.resolve()
+        const labels = async (tab: Page) => {
+            const expected = ['Incoming', 'Follow-up', 'During read']
+            if (throttled) expected.push('After limit', 'One more')
+            await expect(tab.locator(text)).toHaveCount(expected.length)
+            for (const label of expected) {
+                const shape = tab.locator(text).filter({ hasText: label })
+                await expect(shape).toHaveText(label)
+                await expect(shape).toBeVisible()
+            }
+        }
+        if (throttled) {
+            // A rejected inventory cannot certify the page. A fresh hint
+            // still gets a normal policy-checked exchange after the drain.
+            await expect(page.locator(text)).toHaveCount(1)
+            await send('After limit', 160)
+            await send('One more', 590)
+            expect(reads).toBe(2)
+        } else {
+            await labels(page)
+            expect(reads).toBe(3)
+        }
+        expect(uploaded).toBe(0)
         expect(waiting).toBe(1)
         const accepted = page.waitForResponse(r => r.url().endsWith('/' + stalled + '/append') && r.ok())
         delayed.resolve()
         await accepted
         expect(interrupted).toBe(0)
-        // The coalesced follow-up gets a normal exchange after the
-        // original upload finishes, without having to wake the tab.
-        await expect(page.locator(text).filter({ hasText: 'Follow-up' })).toBeVisible()
-        await expect(page.locator(text).filter({ hasText: 'Incoming' })).toBeVisible()
-        await button(peer, 'Close').click()
-        await openNotebook(peer, 'Stalled')
-        await expect(peer.locator(text)).toHaveText('Preserved offline')
+        await labels(page)
+        const fresh = await browser.newPage()
+        try {
+            await login(fresh)
+            await unlock(fresh, code)
+            await openNotebook(fresh, 'Stalled')
+            await expect(fresh.locator(text)).toHaveText('Preserved offline')
+            await button(fresh, 'Close').click()
+            await openNotebook(fresh, 'Foreground')
+            await labels(fresh)
+        } finally { await fresh.close() }
+        expect(uploaded).toBe(1)
+        expect(echoed).toBe(0)
     } finally {
         visit.resolve()
         incoming.resolve()
+        releaseSecond.resolve()
         delayed.resolve()
         await peer.close()
     }
@@ -808,16 +877,9 @@ test(`a timed-out ${slow} inventory yields to a closed save after a fresh direct
     await offlineText(page, 'Survive the stall')
     await button(page, 'Close').click()
     await openNotebook(page, 'Stalled')
-    // Shorten only the first pass. The next active inventory will hang
-    // for the full deadline unless the closed save gets a turn first.
-    await page.evaluate(() => {
-        const timeout = AbortSignal.timeout.bind(AbortSignal)
-        AbortSignal.timeout = ms => {
-            if (ms !== 20_000) return timeout(ms)
-            AbortSignal.timeout = timeout
-            return timeout(1000)
-        }
-    })
+    // A complete inline directory response can renew the idle alarm.
+    // Let the real deadline expire. A second trip through the same
+    // stalled inventory would consume another full 20 seconds.
     const directory = directoryId(page)
     let release!: () => void
     const held = new Promise<void>(resolve => { release = resolve })
@@ -844,7 +906,7 @@ test(`a timed-out ${slow} inventory yields to a closed save after a fresh direct
     try {
         await context.setOffline(false)
         await expect.poll(() => stalls).toBeGreaterThan(0)
-        await expect.poll(() => accepted, { timeout: 8500 }).toEqual([true])
+        await expect.poll(() => accepted, { timeout: 28_500 }).toEqual([true])
         await login(peer)
         await unlock(peer, code)
         await openNotebook(peer, 'Healthy')

@@ -1,5 +1,5 @@
 import { flowSeeds } from "../../../scripts/flow-seeds";
-import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import type { SQL } from "bun";
 import {
@@ -694,6 +694,33 @@ test("stream events observe committed changes only and end on revocation", async
   expect(await next(unrelated)).toBe("closed");
 }, 6_000);
 
+test("the first idle edit wakes immediately and a following burst shares the next check", async () => {
+  const abort = new AbortController();
+  const response = await route(new Request(api(stream, "events"), { signal: abort.signal }));
+  const reader = response.body!.getReader();
+  await reader.read();
+  const clock = spyOn(performance, "now").mockReturnValue(1000);
+  const timer = spyOn(globalThis, "setTimeout");
+  try {
+    // Commit through the same storage path as another server process.
+    await alice.transaction(true, (tx, admit, g) =>
+      appendPack(tx, alice, admit, g, stream, [save(a, stream, 1)]), stream);
+    timer.mockClear();
+    notifyChanges("alice", stream);
+    expect(timer.mock.calls.map(call => call[1])).toEqual([0]);
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: changed\n\n");
+
+    clock.mockReturnValue(1007);
+    timer.mockClear();
+    for (let i = 0; i < 300; i++) notifyChanges("alice", stream);
+    expect(timer.mock.calls.map(call => call[1])).toEqual([18]);
+  } finally {
+    timer.mockRestore();
+    clock.mockRestore();
+    abort.abort();
+  }
+});
+
 test("a burst of local hints triggers a single authorized check, isolated by owner and stream", async () => {
   const abort = new AbortController();
   let checks = 0;
@@ -1098,4 +1125,36 @@ test("a warm inventory includes only missing signed saves under the normal read 
   expect(await get(have)).toEqual(await json("inventory"));
   await append([save(a, stream, 3), ...Array.from({ length: 18 }, (_, i) => save(a, stream, i + 5))]);
   expect(await get(have)).toEqual(await json("inventory"));
+});
+
+test("inventory and guarded appends use the tag of the same authorized stream", async () => {
+  let lookups = 0;
+  const viewer: PackContext = {
+    ...alice,
+    transaction(write, fn, scope) {
+      return alice.transaction(write, (tx, admit, generation) => fn(new Proxy(tx, {
+        apply(target, self, args) {
+          if (Array.isArray(args[0]) && /(?:FROM|JOIN) pack_streams\b/.test(args[0].join("?"))) lookups++;
+          return Reflect.apply(target, self, args);
+        },
+      }), admit, generation), scope);
+    },
+  };
+  const empty = tag(stream, []);
+  expect((await json("inventory", undefined, 200, viewer)).tag).toBe(empty);
+  await put(randomBytes(20)); // The stream exists with no published tag.
+  expect((await json("inventory", undefined, 200, viewer)).tag).toBe(empty);
+  const one = save(a, stream, 1), two = save(a, stream, 2);
+  await append([one], 200, viewer, stream, empty);
+  const current = tag(stream, [one]);
+  lookups = 0;
+  expect((await json("inventory", undefined, 200, viewer)).tag).toBe(current);
+  expect(lookups).toBe(1);
+  lookups = 0;
+  await append([two], 412, viewer, stream, empty);
+  expect(lookups).toBe(1);
+  lookups = 0;
+  await append([two], 200, viewer, stream, current);
+  expect(lookups).toBe(1);
+  expect((await json("inventory")).tag).toBe(tag(stream, [one, two]));
 });

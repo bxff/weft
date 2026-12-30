@@ -223,7 +223,7 @@ mod tests {
         let book = root.join(BOOK);
         let page = book.join(PAGE);
         fs::create_dir(&book).unwrap();
-        store.publish_page(&page, b"ours", true, || Ok(())).unwrap();
+        store.publish_file(&page, b"ours", true, || Ok(())).unwrap();
         post(rename(RenameMode::To, &page));
         assert!(store.quiet_in(BOOK).is_none());
         assert_eq!(later.try_recv().unwrap(), Change::Book(BOOK.into()));

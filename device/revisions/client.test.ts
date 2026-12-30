@@ -4,7 +4,7 @@ import { testDatabase } from '../../apps/cloud/test/postgres'
 import { beforeAll, expect, spyOn, test } from 'bun:test'
 import { fileURLToPath } from 'node:url'
 import { serveApiKey, localProof } from './examples/http'
-import { Vault, Kind, merge_scene } from '../target/revisions/weft_revisions.js'
+import { Vault, Kind, merge_scene, parse_recovery_key } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
@@ -409,6 +409,70 @@ test('an erased layer keeps concurrent ink and honours the stroke erased with it
     expect(merge_scene(base, deleted.serialize(), ink, false, [])).toBeUndefined()
 })
 
+test('checked recovery pins distinguish a local edit from a confirmed edit without reparsing the file', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const token = (await relay.store.mintApiKey('u', 'pins')).key
+    const child = newNotebookKey(url), root = newNotebookKey(url)
+    const book = await Notebook.open(child, async () => token, new MemoryStorage())
+    try {
+        const page = crypto.randomUUID()
+        const first = await book.stage(child.library, 'new', blankNotebook(crypto.randomUUID(), 'Pins', '', page))
+        await book.publish(first)
+        const local = await book.saveText(first, page, 'Not uploaded yet')
+        const missing = 'ff'.repeat(32)
+        const both = [first, local].sort()
+        type Pin = [string, string[]]
+        const before: Pin = ['00'.repeat(16), [missing]], after: Pin = ['ff'.repeat(16), [missing]]
+        const parse = (pins: Pin[], version = 3) =>
+            parse_recovery_key(encode(JSON.stringify({ ...root, version, revision: first, pins })), url)
+        function check(pins: Pin[], version = 3) {
+            const key = parse(pins, version)
+            try {
+                const proof = { key, get file(): string { throw Error('Read the checked key instead') } }
+                const expected = pins.find(([scope]) => scope === child.library)?.[1] ?? []
+                expect(key.tips(child.library)).toEqual(expected)
+                expect(book.coversProof(proof)).toBe(expected.every(id => book.hasRevision(id)))
+                expect(book.coversProof(proof, true)).toBe(expected.every(id => book.main.confirmed(id)))
+            } finally { key.free() }
+        }
+        expect(book.coversProof()).toBe(true)
+        expect(book.main.confirmed(first)).toBe(true)
+        expect(book.hasRevision(local)).toBe(true)
+        expect(book.main.confirmed(local)).toBe(false)
+        check([])
+        check([before, after], 4)
+        check([[child.library, [first]]])
+        check([before, [child.library, both], after])
+        check([[child.library, [first, missing]]], 4)
+        expect(() => parse([[child.library, []]])).toThrow()
+        await book.publish(local)
+        expect(book.main.confirmed(local)).toBe(true)
+        check([[child.library, both]], 4)
+    } finally { book.close(); await relay.stop() }
+})
+
+test('closing a recovered library between notebooks stops verification before the next pin', async () => {
+    await using db = await testDatabase()
+    const relay = await startCloud({ db: db.url, port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const { key } = await relay.store.mintApiKey('u', 'pins')
+    const owner = await Library.create(url, async () => key, new MemoryStorage())
+    try {
+        await owner.createItem('notebook', 'First')
+        await owner.createItem('notebook', 'Second')
+        const loaded = await Library.recover(await owner.verifiedKeyFile(), url, async () => key, new MemoryStorage())
+        const close = Notebook.prototype.close
+        const first = spyOn(Notebook.prototype, 'close').mockImplementationOnce(function (this: Notebook) {
+            close.call(this)
+            loaded.close()
+        })
+        try { await expect(loaded.verifyPins()).rejects.toThrow('Library closed') }
+        finally { first.mockRestore(); loaded.close() }
+    } finally { owner.close(); await relay.stop() }
+})
+
 test('one local API key keeps saved child pins and checks authorization on every open', async () => {
     await using db = await testDatabase()
     const cloud = await startCloud({ db: db.url, port: 0, testLocal: true })
@@ -420,6 +484,7 @@ test('one local API key keeps saved child pins and checks authorization on every
         const doc = await library.createItem('notebook', 'Script')
         const file = ' \n' + await library.verifiedKeyFile() + '\n'
         const loaded = await Library.recover(file, url, token, new MemoryStorage())
+        expect(await loaded.verifyPins()).toBe(0)
         const key = loaded.apiKey(account.key)
         loaded.close()
         const saved = await Library.fromApiKey(key, url, new MemoryStorage())

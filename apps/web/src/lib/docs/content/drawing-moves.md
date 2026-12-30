@@ -12,7 +12,7 @@ Weft calls the instruction the `body`. The `objects` list names the files it use
 
 Open History and you have a different task. You want to know when the edit happened and where it belongs. The `header` holds that summary. Weft can read it without downloading the drawing.
 
-The example below uses 748 generated pen strokes and an **experimental writer**. The first line moves from (−440.75, 405.33) to (−410.75, 415.33). Its points and brush stay the same. Regular builds still write the existing format for new edits so older devices can read them. The recordings below show where the design changed during testing.
+The example below uses 748 generated pen strokes. The first line moves from (−440.75, 405.33) to (−410.75, 415.33). Its points and brush stay the same. The writer in this draft automatically uses compact v3 records for eligible pastes, resizes and moves. The recordings below show where the design changed during testing.
 
 ## Two saves, one drawing
 
@@ -27,7 +27,7 @@ objects[0]       610f1eab…      610f1eab…
 
 **Which save?** The commitment identifies one edit. Each save has its own. A device can re-encrypt the same edit and keep its commitment.
 
-**Which drawing?** The object ID identifies a file by the SHA-256 fingerprint of its encrypted bytes. The browser uploads the original once. The drag refers to the same file. In the current experiment a whole-drawing move applies to *every stroke in the one listed file*, in native insertion order. Other drawings on the page stay put.
+**Which drawing?** The object ID identifies a file by the SHA-256 fingerprint of its encrypted bytes. The browser uploads the original once. The drag refers to the same file. A whole-drawing move applies to *every stroke in the one listed file*, in native insertion order. Other drawings on the page stay put.
 
 When you move just three strokes, the writer uses the ordinary format. It also uses that format when the original is unavailable to the writer, a property changed in a way it cannot reproduce, or the compact version would be larger.
 
@@ -96,7 +96,7 @@ Weft encodes this [history record](https://github.com/bxff/weft/blob/main/device
 
 The compact writer rebuilds the ordinary record locally and compares it byte for byte before using the shortcut. The original goes into a separate encrypted file. The first save’s decrypted instruction is a single byte, `03`. It means “use the one file in the signed list as the original drawing.” After opening and decompressing the file, the reader gets the following fields in order.
 
-1. **Earlier saves** (`observed`). Each writer appears once with inclusive ranges of save numbers. The test writer packs a 32-byte public key with its ranges. The earlier recording used a 64-character hex string. A gap stays a gap. This tells the reader which edits the writer had already seen.
+1. **Earlier saves** (`observed`). Each writer appears once with inclusive ranges of save numbers. The writer packs a 32-byte public key with its ranges. The earlier recording used a 64-character hex string. A gap stays a gap. This tells the reader which edits the writer had already seen.
 2. **Page** (`page`). The page ID applies to both ink and shapes.
 3. **Styles** (`shapes.styles`). Each distinct template appears once. It contains the shared JSON properties in their original order, with placeholders for fields that vary. This paste used one black pen style.
 4. **Entries** (`shapes.entries`). Each editable shape stores a style number, pen scale, tldraw ID, stacking index, starting position, timestamp and count of six-byte groups. A distinct editable line keeps its own ID even if you paste the same drawing twice.
@@ -112,13 +112,13 @@ See the [editable paths](https://github.com/bxff/weft/blob/main/device/revisions
 
 A tablet stroke can be replaced during a resize. The editor still needs to know which object to select, undo or recolor. It keeps the original tldraw ID. The native binding tells it which strokes currently represent that shape.
 
-The current experiment groups the entries by field in [eight lists](https://github.com/bxff/weft/blob/main/device/revisions/src/log/shapes/motion/paths/entries.rs). The order is style, scale, ID, index, x, y, time, group count. The third item in every list describes the third stroke. A mismatched length is an error. The earlier recording wrote those values one entry at a time.
+The writer groups the entries by field in [eight lists](https://github.com/bxff/weft/blob/main/device/revisions/src/log/shapes/motion/paths/entries.rs). The order is style, scale, ID, index, x, y, time, group count. The third item in every list describes the third stroke. A mismatched length is an error. The earlier recording wrote those values one entry at a time.
 
 An ID like `shape:` followed by 21 URL-safe Base64 characters uses 126 bits for its variable part. A tag and 16 bytes preserve the exact suffix. The reader restores the fixed prefix. Other IDs keep the full string. The drag needs neither list of IDs again.
 
 ## How the drag names its target
 
-The first byte of the decrypted [instruction](https://github.com/bxff/weft/blob/main/device/revisions/src/log/wire.rs) selects the format. The existing formats use `00` for an inline edit and `01` for a larger record split into files. The experiment adds `03` for a drawing and `02` for a move.
+The first byte of the decrypted [instruction](https://github.com/bxff/weft/blob/main/device/revisions/src/log/wire.rs) selects the format. The v3 reader accepts `00` for an inline edit, `01` for a larger record split into files, `02` for a move or resize and `03` for a drawing.
 
 The move starts with `02`, then the length of its compressed instructions, then the instructions themselves. Save 2’s signed list contains the same file as save 1. That’s the target. The tablet can open the fourth move without unpacking the first three. Earlier history still matters for merging and verification.
 
@@ -149,4 +149,4 @@ In the JSON request, encrypted header and body bytes use Base64. Public keys, si
 
 The [native tests](https://github.com/bxff/weft/blob/main/device/revisions/src/log/shapes/tests/motion.rs) check signed saves, damaged and missing objects, reverse delivery, re-encryption and restart. The [browser tests](https://github.com/bxff/weft/blob/main/e2e/tablet-delivery.e2e.ts) paste generated paths, resize, move, reconnect and undo while comparing the browser’s export to the receiver’s native file.
 
-A compact reader must be available on every device that might open the history before a writer uses it. Keep test builds on disposable notebooks.
+Before sharing these saves, update every reader of the library, including offline clients and recovery tools, to a build that includes [drawing support](https://github.com/bxff/weft/pull/632). Earlier v3 readers cannot open these two new records. Existing inline and chunked saves remain readable without conversion.

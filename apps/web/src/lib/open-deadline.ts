@@ -31,10 +31,10 @@ async function openWithReplay<T>(stop: AbortController, signal: AbortSignal, loa
                 progress()
             }
             if (typeof MessageChannel !== 'undefined') replay.inputTurn = inputTurn
-            if (maximum === Infinity) {
-                replay.transferred = progress
-                replay.synchronous = synchronous
-            }
+            // A single encrypted save or attachment can take longer than
+            // the idle window to arrive. Bytes renew only that window.
+            replay.transferred = progress
+            if (maximum === Infinity) replay.synchronous = synchronous
             return load(progress, replay)
         }, maximum)
     } finally {
