@@ -516,3 +516,99 @@ test('a healthy edit reaches another writer while the first inventory is still o
     try { expect(await received.book.text(received.tip, first)).toBe('Waiting locally') }
     finally { received.book.close() }
 })
+
+test('a fresh edit checks just its outbox before sending, then verifies retained receipts as usual', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const visited = spyOn(f.disk, 'visit')
+    try {
+        for (let i = 0; i < 4; i++) {
+            const id = await book.saveText(book.editorTip(), page, 'Hello ' + (24 + i))
+            f.requests.length = 0
+            visited.mockClear()
+            await f.library.publishEditor(f.active, id, AbortSignal.timeout(5000))
+            expect(f.requests).toEqual(['/api/encrypted/v3/' + library + '/append'])
+            expect(visited.mock.calls.map(([prefix]) => prefix)).toEqual(['v3/send/' + library + '/'])
+            expect(await book.pending()).toEqual([id])
+            visited.mockClear()
+            await book.exchangeEditor()
+            expect(visited.mock.calls.map(([prefix]) => prefix)).toContain('v3/' + library + '/seen/')
+            expect(await book.pending()).toEqual([])
+        }
+    } finally { visited.mockRestore() }
+    const peer = await f.peer.open(f.first)
+    try { expect(await peer.book.text(peer.tip, page)).toBe('Hello 27') }
+    finally { peer.book.close() }
+})
+
+for (const when of ['before', 'during a retry of', 'after']) test('a sibling append ' + when +
+    ' the local write still requires replay', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const peer = await f.library.open(f.first)
+    await peer.book.editorPage(page)
+    const visited = spyOn(f.disk, 'visit')
+    const update = f.disk.update.bind(f.disk)
+    try {
+        let other = ''
+        const sibling = async () => { other = await peer.book.saveText(peer.tip, page, 'Sibling') }
+        if (when === 'before') await sibling()
+        if (when === 'during a retry of') {
+            // IndexedDB can retry a prepared transaction after eviction.
+            // A sibling commits before the callback runs a second time.
+            f.disk.update = async (keys, change) => {
+                if (keys.includes('v3/' + library + '/writer')) {
+                    f.disk.update = update
+                    change(await Promise.all(keys.map(key => f.disk.get(key))))
+                    await sibling()
+                }
+                return update(keys, change)
+            }
+        }
+        const own = await book.saveText(tip, page, 'Own edit')
+        if (when === 'after') await sibling()
+        expect(other).toBeTruthy()
+        f.requests.length = 0
+        visited.mockClear()
+        await f.library.publishEditor(f.active, own, AbortSignal.timeout(5000))
+        expect(visited.mock.calls.map(([prefix]) => prefix)).toContain('v3/' + library + '/save/')
+        expect(f.requests).toEqual([])
+        expect(await book.pending()).toEqual(when === 'after' ? [own, other] : [other, own])
+        const saves = await book.main.cache.pending()
+        for (const save of saves)
+            expect(book.main.log.receipt(save.writer, BigInt(save.seq), save.commitment, save.signature)).toBe(true)
+        await book.exchangeEditor()
+        expect(await book.pending()).toEqual([])
+        const remote = await f.peer.open(f.first)
+        try {
+            const received = remote.book.trace().map(row => row.revision)
+            expect(received.filter(id => id === own || id === other).sort()).toEqual([own, other].sort())
+        } finally { remote.book.close() }
+    } finally {
+        f.disk.update = update
+        visited.mockRestore()
+        peer.book.close()
+    }
+})
+
+test('a local hold still fences an edit whose own replay is current', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const id = await book.saveText(tip, page, 'Held')
+    // Holds are checked alongside the cursor even when the epoch is unchanged.
+    await book.main.cache.hold()
+    f.requests.length = 0
+    await f.library.publishEditor(f.active, id, AbortSignal.timeout(5000))
+    expect(f.requests).toEqual([])
+    expect(book.main.disagreement).toBe(true)
+    expect(await book.pending()).toEqual([id])
+})
