@@ -286,3 +286,37 @@ test('Excalidraw clipboard data keeps the two shapes and their bound arrow', asy
         return editor.getBindingsFromShape(arrow, 'arrow').length
     })).toBe(2)
 })
+
+test('a complete text paste saves before the next frame and stays one undo step', async ({ page }) => {
+    const id = directoryId(page)
+    const text = shape(page, 'text')
+    await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    const requests: string[] = []
+    page.on('request', req => {
+        if (notebookAppend(req, id)) requests.push(req.url())
+    })
+    // Hold paint and longer debounce timers, leaving the real clipboard,
+    // local store, signer and network alone.
+    const now = Date.now()
+    await page.clock.install({ time: now })
+    await page.clock.pauseAt(now + 1000)
+    try {
+        await paste(page, 'Hello 24')
+        // ClipboardItem and FileReader finish on real browser tasks. Keep the
+        // virtual clock frozen until the text handler has actually run.
+        await expect(text).toHaveText('Hello 24')
+        await page.clock.runFor(2)
+        await expect.poll(() => requests.length, { timeout: 2500 }).toBe(1)
+    } finally {
+        await page.clock.resume()
+    }
+    await expect(text).toHaveText('Hello 24')
+    await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+    expect(requests).toHaveLength(1)
+    await save(page, () => page.keyboard.press('ControlOrMeta+z'))
+    await expect(text).toHaveCount(0)
+    await page.reload()
+    await expect(canvas(page)).toBeVisible()
+    await expect(text).toHaveCount(0)
+    expect(requests).toHaveLength(2)
+})
