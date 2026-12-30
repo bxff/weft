@@ -103,8 +103,6 @@ pub(crate) use native::changes::{pending_ink, restore_annotation};
 pub(crate) use native::guest_delta;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use native::recovered_preview;
-#[cfg(test)]
-pub(crate) use native::PEN_READS;
 #[cfg(unix)]
 pub(crate) use native::{appended_to, erased_new, extended_parent};
 pub(crate) use native::{
@@ -114,6 +112,8 @@ pub(crate) use native::{
     retired_edit, retired_erasures, uuid_string, vacant_covered_pens, LineChanges,
 };
 pub use native::{empty_page, guest_assets, guest_ink, Portable};
+#[cfg(test)]
+pub(crate) use native::{LINE_PROJECTIONS, PEN_READS};
 
 /// Legacy pages have no v6 image bindings. A malformed v6 page must not
 /// silently bypass the check as legacy data.

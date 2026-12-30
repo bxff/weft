@@ -97,9 +97,13 @@ fn prior(retention: Retention, origin: u8) -> Log {
         matches!(retention, Overlay | Merged)
     );
     let old = include_bytes!("../../../../../fixtures/format-origin-v1.postcard");
-    log.cache
-        .borrow_mut()
-        .insert(INK.into(), Cached::Page(postcard::from_bytes(old).unwrap()));
+    log.cache.borrow_mut().insert(
+        INK.into(),
+        delta::CacheRow {
+            value: Cached::Page(postcard::from_bytes(old).unwrap()),
+            overlay_checked: false,
+        },
+    );
     log
 }
 

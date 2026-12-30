@@ -96,7 +96,7 @@ fn a_first_inspection_uses_the_stored_projection_without_cloning() -> R<()> {
         log.cache.get_mut().clear();
         log.inspect(key, None, |value| {
             assert!(
-                std::ptr::eq(value, &log.cache.borrow()[key]),
+                std::ptr::eq(value, &log.cache.borrow()[key].value),
                 "copied {key}"
             );
             assert_eq!(value.bytes(&log, |_| Err(MISSING))?, expected);
@@ -195,7 +195,7 @@ fn validation_borrows_inline_bytes_and_respects_deletion_and_pins() -> R<()> {
                 |_| Err(MISSING),
                 |bytes| {
                     let cache = log.cache.borrow();
-                    let row = match &cache[name] {
+                    let row = match &cache[name].value {
                         delta::Cached::Page(page) => page.page(),
                         delta::Cached::Original(b, _)
                         | delta::Cached::File(delta::File::Inline(b))

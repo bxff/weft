@@ -1187,7 +1187,7 @@ impl DesktopOrder {
 
 #[cfg(test)]
 thread_local! {
-    static LINE_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LINE_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[test]

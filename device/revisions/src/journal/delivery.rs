@@ -170,11 +170,19 @@ impl Journal {
     pub fn check_page(&self, tip: &str, page: &str) -> io::Result<()> {
         let ink = self.read(tip, &format!("{page}/ink"))?;
         let bytes = ink.as_deref().unwrap_or_default();
-        let valid = self.inspect_file(tip, &format!("{page}/overlay"), |sheet| {
-            sheet.is_none_or(|s| {
-                crate::overlay::reconcile_overlay(bytes, bytes, s).as_deref() == Some(s)
-            })
-        })?;
+        let overlay = format!("{page}/overlay");
+        let valid = if tip.is_empty()
+            && self.view(tip).is_none()
+            && self.log.checked_current_overlay(&overlay)
+        {
+            true
+        } else {
+            self.inspect_file(tip, &overlay, |sheet| {
+                sheet.is_none_or(|s| {
+                    crate::overlay::reconcile_overlay(bytes, bytes, s).as_deref() == Some(s)
+                })
+            })?
+        };
         if !valid {
             return Err(stale());
         }

@@ -121,8 +121,93 @@ fn checking_the_current_overlay_borrows_the_warm_scene() {
 
 #[cfg(unix)]
 #[test]
+fn resolved_overlay_proof_reuses_the_exact_warm_native_projection() -> std::io::Result<()> {
+    let (mut base, seed, ink, overlay) = setup("abc");
+    let more = page(&ink, &[], &[(17, None)]);
+    let p = concurrent(&base, 2, 20, &ink, Some(&more), &overlay, None);
+    accept(&mut base, &p);
+    let dir = tempfile::tempdir()?;
+    let open = || crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
+    let mut j = open()?;
+    j.receive(&seed.save, &seed.objects)?;
+    j.receive(&p.save, &p.objects)?;
+    let verify = |j: &crate::Journal| {
+        assert!(!j.log().checked_current_overlay(OVERLAY));
+        assert!(j.pending_keys().is_empty());
+        let ink = read(j.log(), INK);
+        let overlay = read(j.log(), OVERLAY);
+        assert_eq!(
+            crate::overlay::reconcile_overlay(&ink, &ink, &overlay),
+            Some(overlay)
+        );
+        assert!(j.log().checked_current_overlay(OVERLAY));
+        ink::LINE_PROJECTIONS.set(0);
+        assert!(j.check_page("", AUTHOR).is_ok());
+        assert_eq!(ink::LINE_PROJECTIONS.get(), 0);
+    };
+    verify(&j);
+    // Cache is disposable and does not change replay or signed checkpoint bytes.
+    j.log().cache.borrow_mut().clear();
+    verify(&j);
+    // An ink-only arrival invalidates the paired overlay proof. Historical
+    // reads cannot use a proof for the new head, even after cache refill.
+    let pin = p.save.commitment.clone();
+    let newest = page(&more, &[], &[(18, None)]);
+    let next = concurrent(&base, 4, 30, &more, Some(&newest), &overlay, None);
+    j.receive(&next.save, &next.objects)?;
+    verify(&j);
+    ink::LINE_PROJECTIONS.set(0);
+    assert!(j.check_page(&pin, AUTHOR).is_ok());
+    assert_eq!(ink::LINE_PROJECTIONS.get(), 1);
+    drop(j);
+    let j = open()?;
+    verify(&j);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn paper_replacement_discards_the_current_overlay_proof() -> std::io::Result<()> {
+    let (mut base, seed, ink, overlay) = setup("abc");
+    let more = page(&ink, &[], &[(17, None)]);
+    let edit = concurrent(&base, 2, 20, &ink, Some(&more), &overlay, None);
+    accept(&mut base, &edit);
+    let dir = tempfile::tempdir()?;
+    let open = || crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
+    let mut j = open()?;
+    j.receive(&seed.save, &seed.objects)?;
+    j.receive(&edit.save, &edit.objects)?;
+    assert!(j.pending_keys().is_empty());
+    assert!(j.log().checked_current_overlay(OVERLAY));
+
+    let mut changes = Batch::default();
+    put(&mut changes, "pdf", None, b"new background");
+    let paper = save(&base, 3, 30, changes);
+    j.receive(&paper.save, &paper.objects)?;
+    assert!(!j.log().checked_current_overlay(OVERLAY));
+
+    // Recomputed projection agrees with full reconciliation and with a cold log.
+    let check = |j: &crate::Journal| {
+        let ink = read(j.log(), INK);
+        let overlay = read(j.log(), OVERLAY);
+        let valid = crate::overlay::reconcile_overlay(&ink, &ink, &overlay).as_deref()
+            == Some(overlay.as_slice());
+        assert_eq!(j.check_page("", AUTHOR).is_ok(), valid);
+    };
+    check(&j);
+    drop(j);
+    check(&open()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn live_claims_do_not_release_an_invalid_arrow_or_missing_placement() -> std::io::Result<()> {
-    let (base, seed, ink, overlay) = setup("a");
+    let (mut base, seed, ink, overlay) = setup("a");
+    let more = page(&ink, &[], &[(17, None)]);
+    let advance = concurrent(&base, 3, 15, &ink, Some(&more), &overlay, None);
+    accept(&mut base, &advance);
+    let ink = more;
     // Keep the label bound to its real line throughout. Change only a link
     // that isn't a rendered line claim, then compare the warm and cold page.
     for case in ["valid", "bad-link", "missing-target"] {
@@ -147,12 +232,19 @@ fn live_claims_do_not_release_an_invalid_arrow_or_missing_placement() -> std::io
         let open = || crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
         let mut j = open()?;
         j.receive(&seed.save, &seed.objects)?;
+        j.receive(&advance.save, &advance.objects)?;
         assert!(j.pending_keys().is_empty());
+        assert!(j.log().checked_current_overlay(OVERLAY));
         j.receive(&change.save, &change.objects)?;
         let check = |j: &crate::Journal| {
             assert!(j.log().pending().is_empty(), "{case}");
+            assert!(!j.log().checked_current_overlay(OVERLAY), "{case}");
             assert_eq!(j.pending_keys().contains(INK), case != "valid", "{case}");
+            ink::LINE_PROJECTIONS.set(0);
             assert_eq!(j.check_page("", AUTHOR).is_ok(), case == "valid", "{case}");
+            if case == "valid" {
+                assert_eq!(ink::LINE_PROJECTIONS.get(), 1);
+            }
             assert_eq!(read(j.log(), INK), read(&base, INK));
         };
         check(&j);

@@ -342,7 +342,7 @@ pub struct Log {
     // Optional acceleration for packing and reading. Never serialized
     // into checkpoints or used as proof of receipt.
     anchor: wire::DrawingCache,
-    cache: std::cell::RefCell<BTreeMap<String, delta::Cached>>,
+    cache: std::cell::RefCell<BTreeMap<String, delta::CacheRow>>,
     archive_cut: std::cell::RefCell<Option<delta::ArchiveCut>>,
     page_order: std::cell::OnceCell<std::sync::Arc<[String]>>,
     paper: std::cell::OnceCell<std::sync::Arc<paper::Scope>>,
@@ -1239,6 +1239,14 @@ impl Log {
         })
     }
 
+    #[cfg(unix)]
+    pub(crate) fn checked_current_overlay(&self, key: &str) -> bool {
+        self.cache
+            .borrow()
+            .get(key)
+            .is_some_and(|row| row.overlay_checked)
+    }
+
     fn page_boundary(&self, key: &str, have: Option<&[Have]>) -> Option<(&Rank, &Located)> {
         self.paths.get(key)?.iter().rev().find(|(_, p)| {
             matches!(p.data, Change::Remove | Change::ArchiveAppend(..)) && p.visible(have)
@@ -1581,7 +1589,10 @@ impl Log {
         use std::cell::Ref;
         if have.is_none() {
             self.require_link()?;
-            let hit = Ref::filter_map(self.cache.borrow(), |cache| cache.get(name)).ok();
+            let hit = Ref::filter_map(self.cache.borrow(), |cache| {
+                cache.get(name).map(|row| &row.value)
+            })
+            .ok();
             let value = if let Some(view) = hit {
                 view
             } else {
@@ -1591,7 +1602,7 @@ impl Log {
                 // Fold with no cache borrow, then store the only copy.
                 let value = self.fold_visible(name, path, None, None)?;
                 self.cache.borrow_mut().insert(name.into(), value);
-                Ref::map(self.cache.borrow(), |cache| &cache[name])
+                Ref::map(self.cache.borrow(), |cache| &cache[name].value)
             };
             if !matches!(
                 &*value,
@@ -1667,8 +1678,8 @@ impl Log {
         if cache {
             if let Some(value) = self.cache.borrow().get(name) {
                 #[cfg(test)]
-                cache_tests::copied(value);
-                return Ok(value.clone());
+                cache_tests::copied(&value.value);
+                return Ok(value.value.clone());
             }
         }
         // Catalogue, background and metadata assignments are retained in
@@ -1686,7 +1697,7 @@ impl Log {
         if cache {
             self.cache.borrow_mut().insert(name.into(), value.clone());
         }
-        Ok(value)
+        Ok(value.value)
     }
 
     fn fold_visible(
@@ -1695,7 +1706,7 @@ impl Log {
         path: &Path,
         have: Option<&[Have]>,
         archive: Option<(&[u8], &mut bool)>,
-    ) -> R<delta::Cached> {
+    ) -> R<delta::CacheRow> {
         // A sparse assignment can look well-formed without its base. Never
         // fabricate the metadata, overlay, or native row of a missing save.
         if have.is_some() || !self.waiting.is_empty() {

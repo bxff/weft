@@ -134,7 +134,7 @@ impl Log {
                 .cache
                 .borrow()
                 .values()
-                .any(|v| matches!(v, Cached::Page(page) if page.extended_evidence()))
+                .any(|v| matches!(&v.value, Cached::Page(page) if page.extended_evidence()))
     }
 
     pub fn checkpoint(&self, seed: &[u8; 32], generation: u32) -> R<(Checkpoint, Objects)> {
@@ -474,7 +474,7 @@ impl Log {
                 // replay itself to prove an omitted command starting
                 // from an original, never a witness in a cached prefix.
                 let rewritten = result.cache.borrow().iter().any(|(key, value)| {
-                    matches!(value, Cached::Page(page) if page.has_omitted_format())
+                    matches!(&value.value, Cached::Page(page) if page.has_omitted_format())
                         && key.ends_with("/ink")
                         && result.base(key).is_none()
                         && result.published_original(&scope, key)

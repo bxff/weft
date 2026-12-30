@@ -327,14 +327,28 @@ impl Cached {
     }
 }
 
+// Disposable proof stored beside the exact cached projection. Never serialized
+// or reused when ink, paper selection or the overlay is invalidated.
+#[derive(Clone)]
+pub(super) struct CacheRow {
+    pub value: Cached,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub overlay_checked: bool,
+}
+
 pub(super) fn fold(
     log: &Log,
     name: &str,
     path: &Path,
     have: Option<&[Have]>,
     archive: Option<(&[u8], &mut bool)>,
-) -> R<Cached> {
-    fold_selected(log, name, path, have, archive, None)
+) -> R<CacheRow> {
+    let mut overlay_checked = false;
+    let value = fold_selected(log, name, path, have, archive, None, &mut overlay_checked)?;
+    Ok(CacheRow {
+        value,
+        overlay_checked,
+    })
 }
 
 // Replay the exact visible imports observed by the binding's owner.
@@ -350,7 +364,8 @@ pub(super) fn binding_page(
     if log.base(name).is_some() {
         return None;
     }
-    let Cached::Page(page) = fold_selected(log, name, path, have, None, Some(observed)).ok()?
+    let Cached::Page(page) =
+        fold_selected(log, name, path, have, None, Some(observed), &mut false).ok()?
     else {
         return None;
     };
@@ -380,6 +395,7 @@ fn fold_selected(
     have: Option<&[Have]>,
     archive: Option<(&[u8], &mut bool)>,
     binding: Option<&dyn Fn(&Rank) -> bool>,
+    _overlay_checked: &mut bool,
 ) -> R<Cached> {
     let source = have;
     // The binding caller has already selected the page's paper domain.
@@ -461,7 +477,19 @@ fn fold_selected(
                 let failed = log.inspect(&ink, source, |view| {
                     let page = view.display(log, |_| Err(UNREADABLE))?.ok_or(UNREADABLE)?;
                     match projection.check(&page, matches!(view, Cached::Original(..))) {
-                        Ok(()) => Ok(None),
+                        Ok(()) => {
+                            // The standard native parser has already proved
+                            // all rendered claims. Check the remaining overlay
+                            // semantics without parsing identical ink twice.
+                            #[cfg(unix)]
+                            if source.is_none() && matches!(view, Cached::Page(_)) {
+                                *_overlay_checked = crate::overlay::checked_bound_overlay(
+                                    &projection.bytes,
+                                    |id| projection.claims.contains_key(&id),
+                                );
+                            }
+                            Ok(None)
+                        }
                         Err(error) => Ok(Some((error, page.into_owned()))),
                     }
                 })?;

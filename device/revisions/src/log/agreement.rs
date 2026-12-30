@@ -158,7 +158,7 @@ mod tests {
             .cache
             .get_mut()
             .values_mut()
-            .find_map(|value| match value {
+            .find_map(|value| match &mut value.value {
                 delta::Cached::Original(bytes, _) => Some(bytes),
                 _ => None,
             })
@@ -206,7 +206,10 @@ mod tests {
         // Model a faulty renderer or damaged cache under the same signed log.
         right.cache.borrow_mut().insert(
             "pdf".to_string(),
-            delta::Cached::File(delta::File::Inline(vec![0])),
+            delta::CacheRow {
+                value: delta::Cached::File(delta::File::Inline(vec![0])),
+                overlay_checked: false,
+            },
         );
         assert_eq!(right.compare(&report), Ok(Comparison::Conflict));
         let mut tampered = report.clone();

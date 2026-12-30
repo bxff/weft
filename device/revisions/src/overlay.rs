@@ -1107,6 +1107,26 @@ pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) 
     reconcile_edit(current_ink, merged_ink, overlay, None)
 }
 
+/// Strict native ownership was already checked for the exact page. The
+/// simple case has neither placements nor arrow link semantics to reconcile.
+/// Anything else takes the normal full validation path.
+#[cfg(unix)]
+pub(crate) fn checked_bound_overlay(
+    overlay: &[u8],
+    mut bound: impl FnMut(Portable) -> bool,
+) -> bool {
+    let Some(page) = Overlay::read(Some(overlay)) else {
+        return false;
+    };
+    page.shapes.iter().all(|s| {
+        s.data["kind"] != "arrow"
+            && ["inkChildren", "inkTargets"]
+                .iter()
+                .all(|field| s.data[*field].as_array().is_none_or(Vec::is_empty))
+            && s.projections(&mut bound).is_some()
+    })
+}
+
 pub(super) fn reconcile_edit(
     before: &[u8],
     after: &[u8],
