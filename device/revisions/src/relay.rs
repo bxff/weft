@@ -20,6 +20,8 @@ use std::{
 
 mod agreement;
 mod checkpoint;
+#[cfg(test)]
+mod conditional_tests;
 mod sdk;
 pub use sdk::{Library, Notebook};
 
@@ -30,6 +32,19 @@ fn invalid() -> io::Error {
 fn disconnected(e: reqwest::Error) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, e.without_url())
 }
+
+// A stale book tag can be retried after a pull. A directory refusal
+// (also AlreadyExists) must return to the owner of the library policy.
+#[derive(Debug)]
+struct HistoryChanged;
+
+impl std::fmt::Display for HistoryChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        reqwest::StatusCode::PRECONDITION_FAILED.fmt(f)
+    }
+}
+
+impl std::error::Error for HistoryChanged {}
 
 pub mod window;
 
@@ -190,6 +205,7 @@ impl Connection {
             feed: Feed::new(&self.relay, library, auth, client, self.generation.clone())?,
             writer: self.replica.clone(),
             window_enabled: false,
+            prior: None,
             stock: None,
             checkpoint: Default::default(),
             agreement: Default::default(),
@@ -201,6 +217,7 @@ impl Connection {
 pub struct Relay {
     feed: Feed,
     window_enabled: bool,
+    prior: Option<String>,
     pub writer: String,
     stock: Option<[String; 2]>,
     checkpoint: checkpoint::Progress,
@@ -259,6 +276,7 @@ fn prefix(have: &[Have]) -> Option<String> {
 struct ResponseFlags {
     wait: bool,
     window: bool,
+    inline: bool,
     import_retired: bool,
 }
 
@@ -270,6 +288,7 @@ impl ResponseFlags {
                 .get("preference-applied")
                 .is_some_and(|v| v == CHANGE_WAIT),
             window: headers.get("x-weft-window").is_some_and(|v| v == "1"),
+            inline: headers.get("x-weft-inline").is_some_and(|v| v == "1"),
             import_retired: values.next().is_some_and(|v| v == "retired")
                 && values.next().is_none(),
         }
@@ -483,7 +502,8 @@ impl Feed {
             let kind = match response.status().as_u16() {
                 401 | 403 => io::ErrorKind::PermissionDenied,
                 404 => io::ErrorKind::NotFound,
-                409 | 412 => io::ErrorKind::AlreadyExists,
+                409 => io::ErrorKind::AlreadyExists,
+                412 => return Err(io::Error::new(io::ErrorKind::AlreadyExists, HistoryChanged)),
                 426 => io::ErrorKind::Unsupported,
                 429 => io::ErrorKind::WouldBlock,
                 500 | 502..=504 => io::ErrorKind::ConnectionAborted,
@@ -903,7 +923,7 @@ impl Feed {
         Ok(())
     }
 
-    async fn append(&self, saves: &mut Vec<Save>) -> io::Result<()> {
+    async fn append(&self, saves: &[Save], prior: Option<&str>) -> io::Result<()> {
         #[derive(serde::Serialize)]
         struct Append<'a> {
             saves: &'a [Save],
@@ -921,11 +941,15 @@ impl Feed {
             .post(format!("{}/append", self.url))
             .header("content-type", "application/json")
             .body(body);
+        let req = if let Some(tag) = prior {
+            req.header("if-match", tag)
+        } else {
+            req
+        };
         let response: Reply = serde_json::from_slice(&self.write(req, 1024, None).await?)?;
         if !response.ok {
             return Err(invalid());
         }
-        saves.clear();
         Ok(())
     }
 
@@ -943,7 +967,8 @@ impl Feed {
             let save = disk.with(|j| j.upload(&id, inventory.generation))?;
             let n = serde_json::to_vec(&save)?.len() + 1;
             if flush_before(batch.len(), size, n) {
-                self.append(&mut batch).await?;
+                self.append(&batch, None).await?;
+                batch.clear();
                 size = 16;
             }
             for object in &save.objects {
@@ -958,7 +983,7 @@ impl Feed {
             batch.push(save);
         }
         if !batch.is_empty() {
-            self.append(&mut batch).await?
+            self.append(&batch, None).await?
         }
         Ok(())
     }
@@ -984,18 +1009,26 @@ impl Feed {
             return Ok((inventory, flags));
         }
         let result = self.push(&mut disk, &inventory, &wanted).await;
-        if result
-            .as_ref()
-            .is_err_and(|e| e.kind() != io::ErrorKind::ConnectionAborted)
-        {
-            return result.map(|_| (inventory, flags));
-        }
-        let (after, flags) = self.pull(&mut disk).await?;
-        if !log::missing(&selected, &after.have)
+        self.verify_upload(&mut disk, &selected, result).await
+    }
+
+    async fn verify_upload(
+        &self,
+        disk: &mut Storage<'_>,
+        selected: &[Have],
+        result: io::Result<()>,
+    ) -> io::Result<(Inventory, ResponseFlags)> {
+        let interrupted = match result {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => Some(e),
+            Err(e) => return Err(e),
+            Ok(()) => None,
+        };
+        let (after, flags) = self.pull(disk).await?;
+        if !log::missing(selected, &after.have)
             .map_err(io::Error::other)?
             .is_empty()
         {
-            return Err(result.err().unwrap_or_else(invalid));
+            return Err(interrupted.unwrap_or_else(invalid));
         }
         Ok((after, flags))
     }
@@ -1133,16 +1166,48 @@ impl Relay {
     fn observed(&mut self, (inventory, flags): (Inventory, ResponseFlags)) {
         self.window_enabled = flags.window;
         self.checkpoint.observe(inventory.checkpoints.first());
+        self.prior = None;
+    }
+
+    async fn exchange_book(
+        &mut self,
+        disk: &Mutex<Journal>,
+    ) -> io::Result<(Inventory, ResponseFlags)> {
+        let mut storage = Storage::Tablet(disk);
+        // The relay checks both the book and the library in the append
+        // transaction. Only a stale book tag takes the pull-first path.
+        // Never reuse this hint after an interrupted exchange.
+        if let Some(tag) = self.prior.take() {
+            let next = storage.with(|j| {
+                if j.log().scope() != self.feed.live {
+                    return Err(invalid());
+                }
+                let generation = self.feed.generation.load(Ordering::Acquire);
+                j.fresh_upload(&tag, generation)
+            })?;
+            if let Some((save, selected)) = next {
+                let sent = self.feed.append(&[save], Some(&tag)).await;
+                if !sent.as_ref().is_err_and(|e| {
+                    e.get_ref()
+                        .is_some_and(|cause| cause.is::<HistoryChanged>())
+                }) {
+                    return self.feed.verify_upload(&mut storage, &selected, sent).await;
+                }
+            }
+        }
+        self.feed.sync(storage, None).await
     }
 
     pub async fn exchange(&mut self, disk: &Mutex<Journal>) -> io::Result<Vec<String>> {
-        self.observed(self.feed.sync(Storage::Tablet(disk), None).await?);
-        Ok(disk
-            .lock()
-            .map_err(|_| invalid())?
-            .pending_keys()
-            .into_iter()
-            .collect())
+        let verified = self.exchange_book(disk).await?;
+        let warm = verified.1.inline && self.feed.directory.is_some();
+        self.observed(verified);
+        let journal = disk.lock().map_err(|_| invalid())?;
+        let pending = journal.pending_keys();
+        if warm && pending.is_empty() && journal.fully_confirmed() {
+            self.prior = journal.confirmed_head();
+        }
+        Ok(pending.into_iter().collect())
     }
 
     pub async fn pull_pinned(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
