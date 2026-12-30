@@ -9,9 +9,6 @@ include = ["src/**", "tests/**", "README.md", "Cargo.toml", "examples/**"]
 
 [features]
 default = ["relay"]
-# Reader first. Enable the writer only in a closed test library where
-# every participant already understands the new frame.
-compact-moves = []
 relay = ["dep:reqwest", "dep:tokio"]
 
 [dependencies]

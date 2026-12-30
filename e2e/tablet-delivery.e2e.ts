@@ -855,7 +855,6 @@ async function dragDrawing(page: Page, resize: boolean, dx: number, dy: number) 
 }
 
 timed('recovering a lost paste receipt does not pin its physical attachment', async ({ page, link }) => {
-    timed.skip(process.env.WEFT_TEST_COMPACT_MOVES !== '1', 'Requires a compatible writer and receiver')
     await liveNotebook(page, link, async ({ file, health, canvas }) => {
         const directory = directoryId(page)
         const uploads: string[] = []
@@ -893,7 +892,6 @@ timed('recovering a lost paste receipt does not pin its physical attachment', as
 })
 
 timed('a directory race and offline moves reuse the confirmed drawing', async ({ page, link }) => {
-    timed.skip(process.env.WEFT_TEST_COMPACT_MOVES !== '1', 'Requires a compatible writer and receiver')
     timed.setTimeout(90_000)
     await liveNotebook(page, link, async ({ file, health, canvas, refreshes }) => {
         const directory = directoryId(page)
@@ -1034,11 +1032,9 @@ timed('irregular mouse paths survive two resizes and two translations on the nat
         }
         console.log('resize and move ms', timings, 'append bytes', saves, 'object bytes', uploads)
         expect(saves).toHaveLength(5)
-        if (process.env.WEFT_TEST_COMPACT_MOVES === '1') {
-            expect(uploads).toHaveLength(1)
-            expect(uploads[0]).toBeLessThan(180_000)
-            for (const n of saves) expect(n).toBeLessThan(4_500)
-        }
+        expect(uploads).toHaveLength(1)
+        expect(uploads[0]).toBeLessThan(180_000)
+        for (const n of saves) expect(n).toBeLessThan(4_500)
     })
 })
 
@@ -1107,18 +1103,14 @@ timed('large paste and four real moves reach the native editor with every stroke
         }
         console.log('paste and move ms', samples, 'append bytes', bytes, 'object bytes', snapshots)
         expect(bytes).toBeGreaterThan(0)
-        // On a local link there is no quiet period between these gestures.
-        // A checkpoint upload here competes with the next foreground save.
-        if (process.env.WEFT_TEST_COMPACT_MOVES === '1') {
-            // One encrypted base for the entire run. Include JSON, author
-            // and envelope signatures, base64 and all object PUT bodies.
-            expect(uploads).toHaveLength(1)
-            expect(snapshots).toBeGreaterThan(0)
-            expect(snapshots).toBeLessThan(72_000)
-            expect(saves).toHaveLength(5)
-            for (const n of saves) expect(n).toBeLessThan(2_000)
-            expect(bytes + snapshots).toBeLessThan(80_000)
-        } else if (!process.env.WEFT_TEST_RTT_MS && !process.env.WEFT_TEST_KBPS) expect(snapshots).toBe(0)
+        // One encrypted base for the entire run. Include JSON, author
+        // and envelope signatures, base64 and all object PUT bodies.
+        expect(uploads).toHaveLength(1)
+        expect(snapshots).toBeGreaterThan(0)
+        expect(snapshots).toBeLessThan(72_000)
+        expect(saves).toHaveLength(5)
+        for (const n of saves) expect(n).toBeLessThan(2_000)
+        expect(bytes + snapshots).toBeLessThan(80_000)
         expect(refreshes()).toHaveLength(5)
         await expect(ink).toHaveCount(748)
         expect(pens(await exported(page))).toEqual(pens(readFileSync(file)))
