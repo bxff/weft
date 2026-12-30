@@ -58,7 +58,7 @@ The `head_offsets` array locates the encrypted header, sealer, signature, body h
 
 ## Publish a save
 
-See [Inside a drawing save](/docs/drawing-moves) for the meaning of each field in an append request and an experimental encoding of a paste and drag.
+See [Inside a drawing save](/docs/drawing-moves) for the meaning of each field in an append request and the compact encoding of a paste and drag.
 
 Use the same [stream prefix](https://github.com/bxff/weft/blob/main/apps/cloud/src/packs.ts) as for `/read`.
 

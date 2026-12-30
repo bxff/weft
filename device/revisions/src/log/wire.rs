@@ -473,7 +473,7 @@ impl Save {
         let binding = self.body_key(&scope);
         let compact = if let Some(opening) = prior {
             opening.reseal(log, self.generation, &mut objects)?
-        } else if cfg!(feature = "compact-moves") && head.kind == "edit" && objects.is_empty() {
+        } else if head.kind == "edit" && objects.is_empty() {
             Some(motion::package(
                 log,
                 self.generation,

@@ -108,6 +108,14 @@ fn move_first_checks_the_original_drawing_inventory() {
     assert!(decode::<Motion>(&encode(&motion).unwrap()).is_err());
 }
 
+// Keep the original v3 frame boundary independent of the current enum.
+// A verified routing envelope does not mean an older reader can open it.
+#[derive(Serialize, Deserialize)]
+enum BeforeDrawings {
+    Inline(#[serde(with = "serde_bytes")] Vec<u8>),
+    Indirect(Chunks),
+}
+
 #[test]
 fn signed_files_identify_the_only_drawing_even_for_a_cold_first_move() {
     let log = Log::new(Vault::new(&[6; 16], &[2; 32]).unwrap());
@@ -129,11 +137,13 @@ fn signed_files_identify_the_only_drawing_even_for_a_cold_first_move() {
     let files = Objects::from([(id.clone(), file), (wrong.clone(), different)]);
     let writer = [4; 32];
     let mut shared = None;
-    for (frame, body) in [
-        (Frame::Drawing, bytes),
-        (Frame::Motion(patch), encode(&next).unwrap()),
+    for (tag, frame, body) in [
+        (3, Frame::Drawing, bytes),
+        (2, Frame::Motion(patch), encode(&next).unwrap()),
     ] {
         let raw = encode(&frame).unwrap();
+        assert_eq!(raw[0], tag);
+        assert!(decode::<BeforeDrawings>(&raw).is_err());
         assert!(!raw.windows(32).any(|w| hex::encode(w) == id));
         let signed = |kind: &str, mut refs: Vec<String>| {
             let head = Header {
@@ -179,7 +189,7 @@ fn signed_files_identify_the_only_drawing_even_for_a_cold_first_move() {
             body
         );
         assert!(valid.open(&log.vault, &Objects::new()).is_err());
-        // A default reader can rotate a drawing it cannot create.
+        // Rotation keeps the original receipt and the exact frame.
         let renewed = log.reseal(&[5; 32], 1, &valid, &files).unwrap();
         let updated = &renewed.save;
         assert_eq!(updated.signature, valid.signature);
@@ -214,14 +224,18 @@ fn signed_files_identify_the_only_drawing_even_for_a_cold_first_move() {
 
 #[test]
 fn original_inline_and_chunked_frame_tags_are_stable() {
-    // The v3 layout before drawing frames were added.
-    let inline: Frame = decode(&[0, 3, 0, 11, 12]).unwrap();
+    let read = |data: &[u8]| -> Frame {
+        let previous: BeforeDrawings = decode(data).unwrap();
+        assert_eq!(encode(&previous).unwrap(), data);
+        decode(data).unwrap()
+    };
+    let inline = read(&[0, 3, 0, 11, 12]);
     assert!(matches!(inline, Frame::Inline(ref v) if v == &[0, 11, 12]));
     let mut chunked = vec![1, 13];
     chunked.extend([7; 32]);
     chunked.extend([1, 64]);
     chunked.extend([b'a'; 64]);
-    let f: Frame = decode(&chunked).unwrap();
+    let f = read(&chunked);
     assert!(matches!(&f, Frame::Indirect(c) if c.len == 13 && c.ids == vec!["a".repeat(64)]));
     assert_eq!(encode(&f).unwrap(), chunked);
 }

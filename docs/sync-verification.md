@@ -204,6 +204,17 @@ WEFT_TEST_RTT_MS=150 WEFT_TEST_KBPS=5000 WEFT_TEST_STRICT_LATENCY=1 \
 - The clipboard case pastes 748 editable paths, moves them four times and reports append and object upload bytes separately. Use `WEFT_TEST_STRICT_LATENCY=1` to require each large gesture to meet the 500 ms goal. Test that goal separately from fidelity on slower links. At 5 Mbit/s a 1 MB upload alone needs at least 1.6 s.
 - MCP timings cover the complete tool call through its response, including its relay round trips. Check the receiving device separately.
 
+### Drawing compatibility before release
+
+This draft changes the shared v3 writer. Ship the [reader](https://github.com/bxff/weft/pull/632) first. Verify the browser, installed and offline clients, CLI and MCP tools, tablet companion, self-hosted builds and independent recovery readers before releasing the writer. A relay that accepts the signed envelope cannot prove that those clients understand the encrypted body. Keep the writer out of production until that prerequisite is met.
+
+Use a disposable library and unmodified builds for this release check.
+
+1. In `fd63c60d` (before drawing support), save a small edit and a chunked edit. Keep another edit pending offline. Preserve the browser profile and the signed archive.
+2. Open the archive with `397bd000` (reader first) and the candidate. Compare the original receipts, native strokes and editable shapes. Use the candidate to paste and move the 748-stroke drawing. Check one encrypted object and the same object ID on each move. Reopen from an empty cache with `397bd000` and verify both versions, including undo.
+3. Use a separate pre-reader copy to confirm it cannot decode the compact edit. Upgrade the offline profile in place before reconnecting. Verify the queued edit and the drawing both arrive once. Restore from the signed archive and its objects with a compatible recovery reader. A rollback must keep at least the drawing reader.
+4. Check the packaged Mac app offline with its matching engine and SDK license. Local Try Weft drafts and native desktop files have their own format. Opening those files does not exercise the encrypted relay path.
+
 ### Reproduce a busy hosted directory
 
 Use the web build and Chromium above, with PostgreSQL 18 and its backup tools available. The [hosted replay](../e2e/hosted-contention.ts) creates a private relay, a synthetic Free account and a fresh browser. It reopens a cached blank page after a second writer adds ink. Cases 0 and 9 race the opened-date commit. Case 9 also advances the directory nine times during policy checks. Browser CI runs one case per shard on shards 2 through 5.

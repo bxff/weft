@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+[ "$#" -eq 0 ] || { echo 'Usage: sh device/revisions/build.sh' >&2; exit 1; }
 cd "$(dirname "$0")/.."
 command -v cargo >/dev/null || { echo 'Install Rust from https://rustup.rs/ to build the editor.' >&2; exit 1; }
 
@@ -20,11 +21,6 @@ if [ "$(wasm-bindgen --version 2>/dev/null || true)" != "wasm-bindgen $version" 
 fi
 
 output=${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}
-case "${1-}" in
-  "") set -- ;;
-  --test-compact-moves) set -- --features compact-moves ;;
-  *) echo "Unknown browser build option" >&2; exit 1 ;;
-esac
-cargo rustc --lib --crate-type cdylib --locked --release -p weft-revisions --target "$target" --target-dir "$output" "$@"
+cargo rustc --lib --crate-type cdylib --locked --release -p weft-revisions --target "$target" --target-dir "$output"
 "$bindgen" "$output/$target/release/weft_revisions.wasm" \
   --target web --out-dir target/revisions
