@@ -520,9 +520,16 @@ function applyLocalOps(
                 const parentId = target ?? undefined
                 if (layer && !parentId) throw Error('The selected layer is no longer available')
                 const placed = target ? { ...op.shape, layer: layerIdToRef(doc, target) } : op.shape
-                const projection = (next: OverlayShape, blocks: SceneLineItemBlock[] = []) =>
+                const projection = (next: OverlayShape, blocks: SceneLineItemBlock[] = []) => {
+                    // Only accepted content replaces pending native links.
+                    // A legacy order-only edit keeps the prior content writer.
+                    if ((targets.size || children.size) && (!existing || compareVersion(next.version, existing.version) > 0)) {
+                        if (next.kind === 'arrow' && !op.inkTargets) targets.delete(next.shapeId)
+                        if (next.kind === 'group' && !op.inkChildren) children.delete(next.shapeId)
+                    }
                     upsert(next, existing, blocks, op.shape.browserIndexVersion && op.shape.browserIndex !== next.browserIndex
                         ? undefined : op.paint)
+                }
                 if (op.inkChildren && op.shape.kind === 'group') children.set(op.shape.shapeId, op.inkChildren)
                 if (op.inkTargets && op.shape.kind === 'arrow') targets.set(op.shape.shapeId, op.inkTargets)
                 // A second projection would duplicate the ink. A detached
