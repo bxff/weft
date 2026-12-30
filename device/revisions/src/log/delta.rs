@@ -334,6 +334,7 @@ pub(super) struct CacheRow {
     pub value: Cached,
     #[cfg_attr(not(unix), allow(dead_code))]
     pub overlay_checked: bool,
+    pub pen_run: Option<ink::PenRun>,
 }
 
 pub(super) fn fold(
@@ -343,11 +344,12 @@ pub(super) fn fold(
     have: Option<&[Have]>,
     archive: Option<(&[u8], &mut bool)>,
 ) -> R<CacheRow> {
-    let mut overlay_checked = false;
-    let value = fold_selected(log, name, path, have, archive, None, &mut overlay_checked)?;
+    let mut proof = (false, None);
+    let value = fold_selected(log, name, path, have, archive, None, &mut proof)?;
     Ok(CacheRow {
         value,
-        overlay_checked,
+        overlay_checked: proof.0,
+        pen_run: proof.1,
     })
 }
 
@@ -364,8 +366,16 @@ pub(super) fn binding_page(
     if log.base(name).is_some() {
         return None;
     }
-    let Cached::Page(page) =
-        fold_selected(log, name, path, have, None, Some(observed), &mut false).ok()?
+    let Cached::Page(page) = fold_selected(
+        log,
+        name,
+        path,
+        have,
+        None,
+        Some(observed),
+        &mut (false, None),
+    )
+    .ok()?
     else {
         return None;
     };
@@ -395,7 +405,7 @@ fn fold_selected(
     have: Option<&[Have]>,
     archive: Option<(&[u8], &mut bool)>,
     binding: Option<&dyn Fn(&Rank) -> bool>,
-    _overlay_checked: &mut bool,
+    proof: &mut (bool, Option<ink::PenRun>),
 ) -> R<Cached> {
     let source = have;
     // The binding caller has already selected the page's paper domain.
@@ -476,14 +486,23 @@ fn fold_selected(
                 let ink = format!("{id}/ink");
                 let failed = log.inspect(&ink, source, |view| {
                     let page = view.display(log, |_| Err(UNREADABLE))?.ok_or(UNREADABLE)?;
-                    match projection.check(&page, matches!(view, Cached::Original(..))) {
+                    let exact_run = source.is_none()
+                        && log.cache.borrow().get(&ink).is_some_and(|row| {
+                            std::ptr::eq(&row.value, view)
+                                && row.pen_run.is_some_and(|run| projection.covers_run(run))
+                        });
+                    match if exact_run {
+                        Ok(())
+                    } else {
+                        projection.check(&page, matches!(view, Cached::Original(..)))
+                    } {
                         Ok(()) => {
                             // The standard native parser has already proved
                             // all rendered claims. Check the remaining overlay
                             // semantics without parsing identical ink twice.
                             #[cfg(unix)]
                             if source.is_none() && matches!(view, Cached::Page(_)) {
-                                *_overlay_checked = projection.checked_simple_sheet()
+                                proof.0 = projection.checked_simple_sheet()
                                     || crate::overlay::checked_bound_overlay(
                                         &projection.bytes,
                                         |id| projection.claims.contains_key(&id),
@@ -981,8 +1000,9 @@ fn fold_selected(
                     std::ptr::eq(*edit, signed).then_some((signed, &row.checked_pen))
                 }))
             };
-            let Some(page) = appended().or_else(|| ink::apply_borrowed(initial.as_deref(), &edits))
-            else {
+            let Some((page, run)) = appended().or_else(|| {
+                ink::apply_borrowed(initial.as_deref(), &edits).map(|page| (page, None))
+            }) else {
                 if initial.is_none() {
                     if let Some(raw) = split_original() {
                         if binding.is_none() && ink::retained_page(raw) {
@@ -1030,6 +1050,9 @@ fn fold_selected(
                 if let Some(raw) = edits[0].original() {
                     return Ok(Cached::Original(raw.to_vec(), page.normalized_hash()));
                 }
+            }
+            if state.is_none() && source.is_none() && archive.is_none() {
+                proof.1 = run;
             }
             Cached::Page(state.unwrap_or(page))
         }

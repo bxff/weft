@@ -41,7 +41,7 @@ fn read(bytes: &[u8]) -> Page<'_> {
 
 #[test]
 fn large_first_pen_run_keeps_the_full_checkpoint_across_slot_moves_and_gaps() {
-    use crate::ink::{append_pens, apply_borrowed, native_changes, NativeChange};
+    use crate::ink::{apply_borrowed, native_changes, NativeChange};
     use std::cell::Cell;
     for names in [[[1; 16], [2; 16], [3; 16]], [[3; 16], [2; 16], [1; 16]]] {
         let empty = blank(&names[..1]);
@@ -163,7 +163,7 @@ fn large_first_pen_run_keeps_the_full_checkpoint_across_slot_moves_and_gaps() {
 
 #[test]
 fn checked_opening_and_suffix_exchange_roles_only_with_a_consecutive_edge() {
-    use crate::ink::{append_pens, apply_borrowed, native_changes};
+    use crate::ink::{apply_borrowed, native_changes};
     use std::cell::Cell;
     let names = [[1; 16], [2; 16], [3; 16]];
     let blank_sheet = blank(&names);
@@ -249,7 +249,7 @@ fn checked_opening_and_suffix_exchange_roles_only_with_a_consecutive_edge() {
 
 #[test]
 fn warm_opening_rechecks_the_predecessor_when_only_its_author_moves() {
-    use crate::ink::{append_pens, apply_borrowed, native_changes, NativeChange};
+    use crate::ink::{apply_borrowed, native_changes, NativeChange};
     use std::cell::Cell;
 
     let mut one = blank(&[[3; 16], [2; 16], [1; 16]]);
@@ -299,7 +299,7 @@ fn warm_opening_rechecks_the_predecessor_when_only_its_author_moves() {
 
 #[test]
 fn checked_opening_rewrites_the_same_row_when_a_different_seed_moves_its_author() {
-    use crate::ink::{append_pens, apply_borrowed, native_changes};
+    use crate::ink::{apply_borrowed, native_changes};
     use std::cell::Cell;
     let a = blank(&[[1; 16], [3; 16]]);
     let b = blank(&[[1; 16], [2; 16], [3; 16]]);
@@ -3374,7 +3374,7 @@ mod rewrite;
 
 #[test]
 fn appended_pen_spans_recheck_their_edges_on_every_selection() {
-    use crate::ink::{append_pens, apply_borrowed, native_changes};
+    use crate::ink::{apply_borrowed, native_changes};
     use std::cell::Cell;
     let mut bytes = page(2);
     let mut edits = vec![native_changes(None, &bytes.data).unwrap()];
@@ -3546,7 +3546,7 @@ fn appended_pen_spans_recheck_their_edges_on_every_selection() {
 
 #[test]
 fn checked_suffix_never_certifies_another_opening() {
-    use crate::ink::{append_pens, apply_borrowed, native_changes, NativeChange};
+    use crate::ink::{apply_borrowed, native_changes, NativeChange};
     use std::cell::Cell;
     fn edits(author: u8, color: u8) -> Vec<NativeChange> {
         let mut native = page(author);
@@ -3698,4 +3698,121 @@ fn singleton_projection_ranges_match_the_full_oracle() {
         }
     }
     assert!(checked > 0);
+}
+
+fn append_pens<'a>(
+    rows: impl Iterator<Item = Option<(&'a crate::ink::NativeChange, &'a std::cell::Cell<bool>)>>,
+) -> Option<crate::ink::NativeCheckpoint> {
+    crate::ink::append_pens(rows).map(|(page, _)| page)
+}
+
+// Proof-only controls: the native appender retains its original acceptance
+// for valid gapped/mixed opening pages but must not describe them as a run.
+#[test]
+fn native_owner_run_requires_one_consecutive_portable_writer() {
+    use crate::ink::{append_pens as with_proof, apply_borrowed, native_changes};
+    use std::cell::Cell;
+    let names = [[1; 16], [2; 16]];
+    for (start, second, expected) in [
+        (13, (1, 14), true), // root membership clock 13 has slot 0, not this writer
+        (14, (1, 16), false),
+        (14, (2, 15), false),
+    ] {
+        let blank = blank(&names);
+        let mut first = Writer {
+            data: blank.data.clone(),
+            ..Default::default()
+        };
+        stroke(&mut first, (1, start), END, 1, false);
+        stroke(&mut first, second, (1, start), 1, false);
+        let seed = native_changes(None, &blank.data).unwrap();
+        let opening = native_changes(Some(&blank.data), &first.data).unwrap();
+        let view = apply_borrowed(None, &[&seed, &opening]).unwrap();
+        let (&last, _) = read(view.page()).items.last().unwrap();
+        let mut more = Writer {
+            data: view.page().to_vec(),
+            ..Default::default()
+        };
+        stroke(&mut more, (last.0, last.1 + 1), last, 1, false);
+        let tail = native_changes(Some(view.page()), &more.data).unwrap();
+        let flags = [const { Cell::new(false) }; 3];
+        let edits = [&seed, &opening, &tail];
+        let (fast, proof) = with_proof(edits.iter().copied().zip(&flags).map(Some))
+            .expect("valid ordinary opening and consecutive tail");
+        assert_eq!(fast, apply_borrowed(None, &edits).unwrap());
+        assert_eq!(proof.is_some(), expected);
+        if let Some(proof) = proof {
+            assert_eq!(proof.first, ([1; 16], start));
+            assert_eq!(proof.last, ([1; 16], last.1 + 1));
+            assert_eq!(proof.parent, ([0; 16], 11));
+        }
+    }
+}
+
+// Invalid or ambiguous parent membership and nonzero group clocks must
+// never receive the optional proof, even if the generic appender rejects.
+#[test]
+fn native_owner_run_never_certifies_missing_duplicate_or_writer_group_membership() {
+    use crate::ink::{append_pens as with_proof, native_changes};
+    use std::cell::Cell;
+    let source = blank(&[[1; 16]]);
+    for case in ["missing", "duplicate", "writer_group"] {
+        let mut opening = source.data[..HEADER.len()].to_vec();
+        let mut data = source.data.strip_prefix(HEADER).unwrap();
+        let mut group = None;
+        while !data.is_empty() {
+            let before = data;
+            let (kind, _, _) = block(&mut data).unwrap();
+            let raw = &before[..before.len() - data.len()];
+            if kind == 4 {
+                let header = raw[4..8].try_into().unwrap();
+                let table = authors(&source.data).unwrap();
+                // Keep original dictionary; change just the root membership.
+                let (_, _, body) = block(&mut &raw[..]).unwrap();
+                let item = Item::read(header, body, &Slots::new(&table, &table).unwrap())
+                    .unwrap()
+                    .0;
+                if case != "missing" {
+                    let mut altered = item;
+                    altered.links.id = if case == "writer_group" {
+                        (1, 13)
+                    } else {
+                        (0, 12)
+                    };
+                    let mut writer = Writer::default();
+                    altered.write(&mut writer);
+                    group = Some(writer.data);
+                }
+                if case != "duplicate" {
+                    continue;
+                }
+            }
+            opening.extend_from_slice(raw);
+        }
+        if let Some(g) = group {
+            opening.extend(g);
+        }
+        let blank = opening.clone();
+        let mut first = Writer {
+            data: opening,
+            ..Default::default()
+        };
+        stroke(&mut first, (1, 14), END, 1, false);
+        let mut tail = Writer {
+            data: first.data.clone(),
+            ..Default::default()
+        };
+        stroke(&mut tail, (1, 15), (1, 14), 1, false);
+        let rejected_or_unproved = (|| {
+            let a = native_changes(None, &blank)?;
+            let b = native_changes(Some(&blank), &first.data)?;
+            let c = native_changes(Some(&first.data), &tail.data)?;
+            let flags = [const { Cell::new(false) }; 3];
+            with_proof([&a, &b, &c].into_iter().zip(&flags).map(Some))
+        })();
+        assert!(
+            rejected_or_unproved.is_none_or(|(_, run)| run.is_none()),
+            "{case}"
+        );
+    }
 }

@@ -1325,9 +1325,16 @@ pub(crate) fn apply_borrowed(
 // remap), then require its exact dictionary and migration on every suffix.
 // The boolean belongs to ONE immutable signed row. It never certifies its
 // position in a selected history, which we check again on every read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PenRun {
+    pub first: Portable,
+    pub last: Portable,
+    pub parent: Portable,
+}
+
 pub(crate) fn append_pens<'a>(
     mut rows: impl Iterator<Item = Option<(&'a NativeChange, &'a std::cell::Cell<bool>)>>,
-) -> Option<NativeCheckpoint> {
+) -> Option<(NativeCheckpoint, Option<PenRun>)> {
     let (a, _) = rows.next()??;
     let (b, opening_checked) = rows.next()??;
     let opening = a.records.bytes.len().checked_add(b.records.bytes.len())?;
@@ -1407,10 +1414,15 @@ pub(crate) fn append_pens<'a>(
     let parent = final_pen.parent;
     require(last.0 != 0 && last.1 == cp.max_clock() && parent.0 == 0 && parent != ROOT)?;
     let mut prior = END;
+    let mut first = None;
+    let mut contiguous = true;
     for (&id, row) in &page.items {
         if matches!(row.value, Value::Group(_)) && row.parent == ROOT {
+            contiguous &= id.0 == 0;
             continue;
         }
+        contiguous &= id.0 == last.0 && (prior == END || id.1 == prior.1 + 1);
+        first.get_or_insert(id.1);
         require(
             row.parent == parent
                 && row.links.left == prior
@@ -1421,6 +1433,25 @@ pub(crate) fn append_pens<'a>(
         prior = id;
     }
     require(prior == last)?;
+    // Optional exact ownership proof. Nonzero layer/tree/membership clocks
+    // could otherwise collide with subsequent pens. Never reject an append
+    // merely because this stronger proof is unavailable.
+    let run = (contiguous
+        && parent.0 == 0
+        && page
+            .layers
+            .keys()
+            .chain(page.trees.keys())
+            .all(|id| id.0 == 0)
+        && page.layers.values().all(|node| node.target(0x7c).is_none())
+        && page
+            .attached([parent])
+            .is_some_and(|a| a.get(&parent) == Some(&true)))
+    .then(|| PenRun {
+        first: (uuid(table[&last.0]), first.unwrap()),
+        last: (uuid(table[&last.0]), last.1),
+        parent: (SYSTEM, parent.1),
+    });
     drop(page);
     // Check later edges against the claimed end before rebuilding a large
     // opening. The opening must still prove that exact end below.
@@ -1505,7 +1536,13 @@ pub(crate) fn append_pens<'a>(
         cp.view.bytes.extend_from_slice(span);
     }
     cp.view.evidence.clock = prior.1;
-    Some(cp)
+    Some((
+        cp,
+        run.map(|mut r| {
+            r.last.1 = prior.1;
+            r
+        }),
+    ))
 }
 
 fn append_run(

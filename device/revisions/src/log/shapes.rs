@@ -190,6 +190,20 @@ pub(super) struct Projection {
 }
 
 impl Projection {
+    pub(super) fn covers_run(&self, run: ink::PenRun) -> bool {
+        self.claims
+            .first_key_value()
+            .is_some_and(|(id, _)| *id >= run.first)
+            && self
+                .claims
+                .last_key_value()
+                .is_some_and(|(id, _)| *id <= run.last)
+            && self
+                .layers
+                .iter()
+                .all(|layer| layer.is_none_or(|id| id == run.parent))
+    }
+
     /// A claimed stroke must be attached to the original native layer.
     /// Older records without a layer still have to agree on one parent.
     pub(super) fn check(&self, page: &[u8], original: bool) -> R<()> {

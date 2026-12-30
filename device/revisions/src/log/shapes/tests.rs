@@ -1780,3 +1780,124 @@ fn suffix_reuse_multiple_new_labels_reuses_old_rows() {
     assert_eq!(read(&book, INK), read(&cold, INK));
     assert_eq!(book.state_hash().unwrap(), cold.state_hash().unwrap());
 }
+
+// A real three-row journal path, with initial blank enrollment separately
+// signed before the first ink assignment. No fabricated private proof.
+#[test]
+fn appended_owner_run_belongs_only_to_current_native_cache_and_claims() {
+    let mut book = log();
+    let blank = ink::empty_page(AUTHOR).unwrap();
+    let mut init = Batch::default();
+    put(&mut init, INK, None, &blank);
+    let seed = save(&book, 1, 10, init);
+    accept(&mut book, &seed);
+    let first = page(&blank, &[], &[(14, None), (15, None), (16, None)]);
+    let label = drawing("abc", &[14, 15, 16], 20);
+    let mut change = Batch::default();
+    put(&mut change, INK, Some(&blank), &first);
+    put(&mut change, OVERLAY, None, label.to_string().as_bytes());
+    let opened = save(&book, 2, 20, change);
+    accept(&mut book, &opened);
+    let next = page(&first, &[], &[(17, None)]);
+    let added = concurrent(&book, 3, 30, &first, Some(&next), &label, None);
+    accept(&mut book, &added);
+    assert_eq!(read(&book, INK), next);
+    let run = book.cache.borrow()[INK]
+        .pen_run
+        .expect("ordinary appended run");
+    assert_eq!(run.first, ([0x11; 16], 14));
+    assert_eq!(run.last, ([0x11; 16], 17));
+
+    // Force the overlay validation route to use the actual stored native page.
+    book.cache.borrow_mut().remove(OVERLAY);
+    ink::PEN_READS.set(0);
+    let shown = read(&book, OVERLAY);
+    assert_eq!(ink::PEN_READS.get(), 0);
+    let projection = fold(&book, OVERLAY, &book.paths[OVERLAY], None, None).unwrap();
+    let native = ink::live_lines(&next).unwrap();
+    assert!(projection.check(&next, false).is_ok() && projection.covers_run(run));
+    assert!(projection.claims.keys().all(|id| native.contains_key(id)));
+    for (author, clock, layer) in [
+        ([0x11; 16], 18, None),
+        ([0x22; 16], 15, None),
+        ([0; 16], 13, None),
+        ([0x11; 16], 15, Some(([0; 16], 29))),
+    ] {
+        let mut wrong = projection.clone();
+        wrong.claims.clear();
+        wrong.claims.insert((author, clock), 0);
+        wrong.layers[0] = layer;
+        assert!(!wrong.covers_run(run));
+        assert!(wrong.check(&next, false).is_err());
+    }
+
+    // The same signed historical or archive selection cannot export a cache proof.
+    assert!(
+        delta::fold(&book, INK, &book.paths[INK], Some(&book.have()), None)
+            .unwrap()
+            .pen_run
+            .is_none()
+    );
+    let mut recovered = false;
+    if let Ok(row) = delta::fold(
+        &book,
+        INK,
+        &book.paths[INK],
+        None,
+        Some((&next, &mut recovered)),
+    ) {
+        assert!(row.pen_run.is_none());
+    }
+
+    // A serialized checkpoint restores the native view, never CacheRow's
+    // transient proof (it may only be independently established by replay).
+    let (checkpoint, objects) = book.checkpoint(&[7; 32], 0).unwrap();
+    let mut reopened = log();
+    reopened.resume(&checkpoint.id, &objects).unwrap();
+    assert_eq!(read(&reopened, INK), next);
+    // A resumed log may rederive the proof from retained signed rows.
+    // The serialized Cached variant itself contains only the native value.
+    let encoded = postcard::to_allocvec(&book.cache.borrow()[INK].value).unwrap();
+    let decoded: delta::Cached = postcard::from_bytes(&encoded).unwrap();
+    let restored = delta::CacheRow {
+        value: decoded,
+        overlay_checked: false,
+        pen_run: None,
+    };
+    assert_eq!(
+        restored
+            .value
+            .bytes(&book, |_| Err("unavailable"))
+            .unwrap()
+            .unwrap(),
+        next
+    );
+    assert_eq!(read(&reopened, OVERLAY), shown);
+
+    // A native replacement from a changed browser projection may retire
+    // old pens even though the signed native history is entirely append-only.
+    // The complete projected result cannot inherit the pre-retirement range.
+    let mut redraw = book.clone();
+    let replacement = drawing("x", &[17], 40);
+    let change = concurrent(&redraw, 5, 40, &next, None, &label, Some(&replacement));
+    accept(&mut redraw, &change);
+    let projected = read(&redraw, INK);
+    assert_ne!(projected, next);
+    assert!(redraw.cache.borrow()[INK].pen_run.is_none());
+    assert!(redraw.pending().is_empty());
+    let displayed: Value = serde_json::from_slice(&read(&redraw, OVERLAY)).unwrap();
+    assert_eq!(
+        displayed["shapes"][0]["rendered"][0]["items"][0]["clock"],
+        json!(17)
+    );
+    assert_eq!(ink::live_lines(&projected).unwrap().len(), 1);
+
+    // A non-append erase similarly invalidates the range even when the
+    // visible overlay remains unchanged.
+    let erased = page(&next, &[17], &[]);
+    let erase = concurrent(&book, 4, 40, &next, Some(&erased), &label, None);
+    accept(&mut book, &erase);
+    assert_eq!(read(&book, INK), erased);
+    assert!(book.cache.borrow()[INK].pen_run.is_none());
+    assert_eq!(read(&book, OVERLAY), shown);
+}

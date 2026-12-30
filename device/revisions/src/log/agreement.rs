@@ -209,6 +209,7 @@ mod tests {
             delta::CacheRow {
                 value: delta::Cached::File(delta::File::Inline(vec![0])),
                 overlay_checked: false,
+                pen_run: None,
             },
         );
         assert_eq!(right.compare(&report), Ok(Comparison::Conflict));
