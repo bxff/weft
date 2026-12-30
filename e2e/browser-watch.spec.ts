@@ -555,6 +555,55 @@ test('a live page read overlaps the directory check but cannot display or publis
     } finally { await peer.close() }
 })
 
+for (const pause of [false, true]) test('a live edit can start during a last-opened check ' +
+    (pause ? 'without bypassing a newer pause' : 'and consumes one verified reply'), async ({ page, browser }) => {
+    await observe(page)
+    const code = await createLibrary(page)
+    await createItem(page, 'Together')
+    await openNotebook(page, 'Together')
+    await feeds(page, 2)
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await quiet(page)
+        // Arm before opening the peer so its lastOpened, not the later
+        // notebook edit, starts the held directory check.
+        const before = await holdDirectory(page)
+        const visit = peer.waitForResponse(r => r.ok() && r.url().endsWith('/api/encrypted/v3/commit'))
+        await openNotebook(peer, 'Together')
+        await visit
+        await held(page)
+        await label(peer, 'Only once')
+        await expect.poll(() => count(page, 'bookReplies'), { timeout: 2400 }).toBe(before.bookReplies + 1)
+        const text = page.locator('.tl-shape[data-shape-type=text]')
+        await expect(text).toHaveCount(0)
+        await expect(page.getByText('Synced with Weft.', { exact: true })).toBeHidden()
+        if (pause) {
+            const notices = () => page.evaluate(() => window.weftWatch.changed - window.weftWatch.notebookChanges)
+            const previous = await notices()
+            await button(peer, 'Close').click()
+            await peer.goto('/settings')
+            await button(peer, 'Storage & sync').click()
+            const choice = peer.getByRole('checkbox', { name: 'Sync Together' })
+            await choice.click()
+            await expect(choice).not.toBeChecked()
+            await expect.poll(notices).toBeGreaterThan(previous)
+        }
+        await page.evaluate(() => window.weftWatch.release!())
+        if (pause) {
+            await expect(page.getByText('Sync is off. Edits stay in this browser.')).toBeVisible()
+            await expect(text).toHaveCount(0)
+        } else {
+            await expect(text).toHaveText(['Only once'])
+            await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+        }
+        expect(await count(page, 'bookReads')).toBe(before.bookReads + 1)
+        expect(await count(page, 'bookReplies')).toBe(before.bookReplies + 1)
+        expect(await count(page, 'appends')).toBe(before.appends)
+    } finally { await peer.close() }
+})
+
 for (const race of ['rejected', 'superseded']) test('a ' + race + ' live read cannot cover the next update',
     async ({ page, browser }) => {
         await observe(page)
