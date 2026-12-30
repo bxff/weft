@@ -20,8 +20,8 @@ pub struct Delivery {
 // scene hash. Checking the next selection immediately precedes installation,
 // so keep the most recent two checks (the old and the new page).
 pub(super) struct CheckedInk {
-    tag: String,
-    page: String,
+    pub(super) tag: String,
+    pub(super) page: String,
     digest: [u8; 32],
 }
 

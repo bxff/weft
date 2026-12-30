@@ -1240,6 +1240,15 @@ impl Log {
         self.inspect(key, selected.as_deref(), |v| v.bytes(self, &mut fetch))
     }
 
+    // Pure current projection cache fill. Do not display/copy bytes or
+    // resolve external objects, and let ordinary validation retry errors.
+    #[cfg(unix)]
+    pub(crate) fn warm_page_projection(&self, page: &str) {
+        for suffix in ["ink", "overlay"] {
+            let _ = self.inspect(&format!("{page}/{suffix}"), None, |_| Ok(()));
+        }
+    }
+
     // Only local, non-reentrant validation may run on a borrowed file.
     // External fetches retain inspect's ordinary unlocked path.
     #[cfg(unix)]

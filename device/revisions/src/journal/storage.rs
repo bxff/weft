@@ -916,3 +916,154 @@ fn bounded_combined_receipt_cannot_exceed_its_reserved_state_growth() -> io::Res
     assert!(!local.disk.room_for_receipt(&head));
     Ok(())
 }
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn receipt_projection_overlap_preserves_durable_bytes_and_refetch() -> io::Result<()> {
+    const PAGE: &str = "00000000-0000-4000-8000-000000000001";
+    let key = format!("{PAGE}/ink");
+    let writer = "02".repeat(16);
+    let raw = include_bytes!("../../../../fixtures/ferrari-poc-append-history.rm");
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let src = tempfile::tempdir()?;
+    let mut sender = Journal::open(src.path(), vault.clone())?;
+    let edit = |j: &mut Journal, bytes: &[u8]| -> io::Result<String> {
+        let mut b = Batch::default();
+        b.put(key.clone(), j.read("", &key)?, Some(bytes.to_vec()))
+            .unwrap();
+        j.publish("edit", b)
+    };
+    let first = edit(&mut sender, &raw[..2450])?;
+    let base = sender.save(&first)?;
+    let initial = sender.inventory();
+    let next = edit(&mut sender, &raw[..3437])?;
+    let save = sender.save(&next)?;
+    let target = sender.inventory();
+    assert!(save.objects.is_empty());
+    let desired = sender.read("", &key)?;
+    let mut control_hash = None;
+    // Real fsyncs in each arm. Mode 1 is failed-spawn synchronous fallback;
+    // mode 2 injects an advisory projection panic after successful spawn;
+    // mode 4 corrupts state before the actual commit checks its digest.
+    #[cfg(target_os = "linux")]
+    let modes = [1, 0, 2, 4, 5, 6, 7];
+    #[cfg(not(target_os = "linux"))]
+    let modes = [1, 0, 2, 4, 7];
+    for mode in modes {
+        let home = tempfile::tempdir()?;
+        let open = || Journal::open(home.path(), vault.clone());
+        let mut local = open()?;
+        local.receive(&base, &Objects::new())?;
+        local.confirm(&initial)?;
+        local.attach(&writer, Provenance::Editor, Some(&initial.tag))?;
+        local.check_page("", PAGE)?;
+        assert!(local.pending_keys().is_empty());
+        let progress = local.progress();
+        let path = home.path().join(STATE);
+        let durable = fs::read(&path)?;
+        if mode == 4 {
+            fs::write(&path, b"changed")?;
+        }
+        if mode == 7 {
+            local.checked_ink.borrow_mut().clear(); // no proof of existing page
+        }
+        // Actual post-rename sync_all failure: O_PATH names the same
+        // directory but cannot fsync. The original locked FD stays alive.
+        #[cfg(target_os = "linux")]
+        let previous_lock = if mode == 5 || mode == 6 {
+            use rustix::fs::{open, Mode, OFlags};
+            let bad = File::from(open(
+                home.path(),
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            let old = std::mem::replace(&mut Arc::get_mut(&mut local.disk.lock).unwrap().0, bad);
+            local.disk.check()?;
+            Some(old)
+        } else { None };
+        OVERLAP_TEST.with(|flag| flag.set(mode));
+        let result = local.receive_page([&save], Some(&target));
+        #[cfg(target_os = "linux")]
+        if let Some(old) = previous_lock {
+            Arc::get_mut(&mut local.disk.lock).unwrap().0 = old;
+            assert_eq!(result.as_ref().unwrap_err().raw_os_error(),
+                Some(rustix::io::Errno::BADF.raw_os_error()));
+        }
+        let entered = OVERLAP_TEST.with(|flag| flag.replace(0));
+        assert_eq!(entered, if mode == 1 || mode == 7 { mode } else { 3 });
+        if mode >= 2 && mode <= 6 {
+            assert!(result.is_err());
+            assert!(local.uncertain && local.check_root().is_err());
+            assert_eq!(local.frontier(), [initial.tag.clone()]);
+            assert!(!local.is_confirmed(&next));
+            drop(local);
+            if mode == 4 || mode == 6 {
+                // Exercise the old-state recovery/refetch outcome separately.
+                // Mode 6 has an actually failed directory sync after rename;
+                // restoring the prior state models its alternative crash outcome.
+                if mode == 4 {
+                    assert_eq!(fs::read(&path)?, b"changed");
+                } else {
+                    assert_ne!(fs::read(&path)?, durable);
+                }
+                fs::write(&path, &durable)?;
+                local = open()?;
+                assert_eq!(local.progress(), progress);
+                assert!(local.ids().eq([&first]));
+                local.receive_page([&save], Some(&target))?;
+            } else {
+                // Mode 2: projection panic did not interrupt durable write.
+                // Mode 5: new state survived a failed directory fsync.
+                // Reopening reconstructs the actual authenticated boundary.
+                local = open()?;
+            }
+        } else {
+            result?;
+        }
+        assert_eq!(local.progress(), progress + 1);
+        assert_eq!(local.frontier(), [target.tag.clone()]);
+        assert!(local.fully_confirmed());
+        OVERLAP_TEST.with(|flag| flag.set(9));
+        local.receive_page([&save], Some(&target))?; // duplicate/no-op
+        assert_eq!(OVERLAP_TEST.with(|flag| flag.replace(0)), 9);
+        assert_eq!(local.progress(), progress + 1);
+        assert!(local.ids().eq([&first, &next]));
+        assert_eq!(local.read("", &key)?, desired);
+        assert!(local.pending_keys().is_empty());
+        assert!(local.delivery(&writer, true)?.is_none());
+        let delivery = local.delivery(&writer, false)?.unwrap();
+        assert_eq!(delivery.parent, initial.tag);
+        assert_eq!(delivery.source, target.tag);
+        let hash = local.log.state_hash().unwrap();
+        if let Some(control) = &control_hash {
+            assert_eq!(&hash, control);
+        } else {
+            control_hash = Some(hash.clone());
+        }
+        drop(local);
+        let recovered = open()?;
+        assert_eq!(recovered.log.state_hash().unwrap(), hash);
+        assert!(recovered.delivery(&writer, false)?.as_ref() == Some(&delivery));
+        assert_eq!(recovered.read("", &key)?, desired);
+    }
+    // A complete multi-save page must not spawn even if its first save
+    // individually met all of the warm-page guards.
+    let mut third = Batch::default();
+    third.put("api/other".into(), None, Some(vec![1])).unwrap();
+    let id = sender.publish("edit", third)?;
+    let extra = sender.save(&id)?;
+    let home = tempfile::tempdir()?;
+    let mut local = Journal::open(home.path(), vault.clone())?;
+    local.receive(&base, &Objects::new())?;
+    local.confirm(&initial)?;
+    local.attach(&writer, Provenance::Editor, Some(&initial.tag))?;
+    local.check_page("", PAGE)?;
+    assert!(local.pending_keys().is_empty());
+    let progress = local.progress();
+    OVERLAP_TEST.with(|flag| flag.set(9));
+    local.receive_page([&save, &extra], Some(&sender.inventory()))?;
+    assert_eq!(OVERLAP_TEST.with(|flag| flag.replace(0)), 9);
+    assert_eq!(local.progress(), progress + 1);
+    assert_eq!(local.log.state_hash().unwrap(), sender.log.state_hash().unwrap());
+    Ok(())
+}

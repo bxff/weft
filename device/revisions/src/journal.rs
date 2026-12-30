@@ -26,6 +26,12 @@ pub use capture::{source_files, Provenance, MAX_SOURCE_BYTES};
 pub use delivery::{Delivery, OriginalInk};
 use storage::{Boundary, Disk, Slot};
 
+#[cfg(test)]
+thread_local! {
+    // 0 normal, 1 no thread, 2 panic during warming, 3 warm entered.
+    pub(crate) static OVERLAP_TEST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid encrypted journal")
 }
@@ -1000,9 +1006,48 @@ impl Journal {
     }
 
     fn commit(&mut self) -> io::Result<()> {
+        self.commit_warming(None)
+    }
+
+    fn commit_warming(&mut self, page: Option<&str>) -> io::Result<()> {
         self.uncertain = true;
         self.state.progress = self.state.progress.checked_add(1).ok_or_else(invalid)?;
-        self.disk.commit(self.log.vault(), &self.state)?;
+        let overlap = page.and_then(|page| {
+            // The caller owns the journal mutex; only Disk crosses threads.
+            // The projection stays on its original thread (including its
+            // single-hot drawing eviction slot). Neither task uses the other
+            // task's mutable fields or touches the native notebook.
+            let disk = &mut self.disk;
+            let state = &self.state;
+            let log = &self.log;
+            let vault = log.vault();
+            std::thread::scope(|scope| {
+                #[cfg(test)]
+                if OVERLAP_TEST.with(|mode| mode.get() == 1) {
+                    return None; // deterministic failed thread creation
+                }
+                let handle = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || disk.commit(vault, state))
+                    .ok()?;
+                let warm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    OVERLAP_TEST.with(|mode| {
+                        let old = mode.replace(3);
+                        assert_ne!(old, 2, "injected projection panic");
+                    });
+                    log.warm_page_projection(page);
+                }));
+                let result = handle.join()
+                    .map_err(|_| io::Error::other("Journal commit panicked"))
+                    .and_then(|result| result);
+                Some(result.and_then(|_| warm.map_err(|_| io::Error::other("Reopen after projection panic"))))
+            })
+        });
+        // If thread creation failed, no worker ran; same durable write once.
+        match overlap {
+            Some(result) => result?,
+            None => self.disk.commit(self.log.vault(), &self.state)?,
+        }
         self.uncertain = false;
         Ok(())
     }
@@ -1025,11 +1070,50 @@ impl Journal {
         offered: Option<&Inventory>,
     ) -> io::Result<()> {
         let mut changed = false;
-        for save in saves {
-            match self.write(save, &Objects::new()) {
+        let prior = self.state.receipt.as_ref().filter(|receipt| {
+            offered.is_some()
+                && self.pending_keys.get().is_some_and(BTreeSet::is_empty)
+                && self.state.copies.len() == 1
+                && self.state.copies.values().all(|copy|
+                    copy.pending.is_none() && copy.stale.is_empty()
+                    && copy.view.basis.tag == receipt.tag)
+                && self.unverified_v2.is_empty()
+                && self.fully_confirmed()
+        }).map(|receipt| receipt.tag.clone());
+        let mut warm = None;
+        let mut first = true;
+        for incoming in saves {
+            let input: log::Incoming<'a> = incoming.into();
+            let save = input.save();
+            match self.write(input, &Objects::new()) {
                 Ok(fresh) => {
                     changed |= fresh;
                     self.uncertain = false;
+                    warm = prior.as_ref().filter(|_| first && fresh && save.objects.is_empty())
+                        .and_then(|tag| {
+                            if self.log.kind(&save.commitment) != Some("edit")
+                                || self.log.names_draft(&save.commitment)
+                                || self.log.legacy_pin(&save.commitment).is_some()
+                                || save.generation != self.state.generation
+                            {
+                                return None;
+                            }
+                            let keys = self.log.changed(&save.commitment).ok()?;
+                            let page = keys.iter().find_map(|k| k.strip_suffix("/ink"))?;
+                            if !crate::catalogue::uuid(page)
+                                || keys.iter().any(|k| match k.split_once('/') {
+                                    Some((p, "ink" | "overlay")) => p != page,
+                                    _ => true,
+                                })
+                                || !self.log.removed(&save.commitment).ok()?.is_empty()
+                                || !self.checked_ink.borrow().iter().any(|row|
+                                    row.tag == *tag && row.page == page)
+                            {
+                                return None;
+                            }
+                            Some(page.to_owned())
+                        });
+                    first = false;
                 }
                 Err(e) => {
                     if changed && !self.uncertain {
@@ -1053,7 +1137,10 @@ impl Journal {
                     && self.state.previous_seeds.is_empty()
                     && self.disk.room_for_receipt(head)
             }) {
-                match self.commit_receipt(head) {
+                let warm = warm.as_deref().filter(|_| head.tag == self.log.tag()
+                    && head.have == self.log.have() && !self.install_blocked()
+                    && !self.archive_pending());
+                match self.commit_receipt(head, warm) {
                     Ok(true) => return Ok(()),
                     // A mismatched inventory must not discard the separately
                     // verified saves. Never retry an uncertain write.
@@ -1081,12 +1168,12 @@ impl Journal {
     /// acknowledged boundary. Keep old receipts across a relay rewind.
     pub fn confirm(&mut self, inventory: &Inventory) -> io::Result<()> {
         self.check_root()?;
-        self.commit_receipt(inventory).map(drop)
+        self.commit_receipt(inventory, None).map(drop)
     }
 
     /// Verify the inventory fingerprint before changing the durable receipt.
     /// Return false when the receipt was already confirmed.
-    fn commit_receipt(&mut self, inventory: &Inventory) -> io::Result<bool> {
+    fn commit_receipt(&mut self, inventory: &Inventory, warm: Option<&str>) -> io::Result<bool> {
         let Inventory {
             version,
             generation,
@@ -1136,7 +1223,7 @@ impl Journal {
         if self.state.migrated && !have.is_empty() {
             self.state.fresh_import = false;
         }
-        if let Err(error) = self.commit() {
+        if let Err(error) = self.commit_warming(warm) {
             // Even advisory access must not expose an uncertain receipt.
             self.state.receipt = prior_receipt;
             self.state.rewound = previous_rewound;

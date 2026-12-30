@@ -1980,3 +1980,48 @@ fn appended_owner_run_belongs_only_to_current_native_cache_and_claims() {
     assert!(book.cache.borrow()[INK].pen_run.is_none());
     assert_eq!(read(&book, OVERLAY), shown);
 }
+
+#[cfg(all(unix, feature = "relay"))]
+#[test]
+fn receipt_overlap_warms_exact_bound_overlay_against_serial_and_reopened_log() -> std::io::Result<()> {
+    use crate::journal::OVERLAP_TEST;
+    use crate::{Journal, journal::Provenance};
+    let (mut book, seed, ink, initial) = setup("a");
+    let next = suffix_claim(&suffix_claim(&initial, "shape:z", 17), "shape:a", 18);
+    let after = page(&ink, &[], &[(17, None), (18, None)]);
+    let edit = concurrent(&book, 2, 20, &ink, Some(&after), &initial, Some(&next));
+    assert!(edit.save.objects.is_empty());
+    accept(&mut book, &edit);
+    let expected_ink = read(&book, INK);
+    let expected_overlay = read(&book, OVERLAY);
+    let expected_hash = book.state_hash().unwrap();
+    let desired = crate::log::Inventory { version: 3, generation: book.generation(), have: book.have(), checkpoints: vec![], tag: book.tag() };
+    let page = INK.strip_suffix("/ink").unwrap();
+    for mode in [1, 0] {
+        let dir = tempfile::tempdir()?;
+        let open = || Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
+        let mut j = open()?;
+        j.receive(&seed.save, &seed.objects)?;
+        let before = j.inventory();
+        j.confirm(&before)?;
+        j.attach(&"02".repeat(16), Provenance::Editor, Some(&before.tag))?;
+        j.check_page("", page)?;
+        assert!(j.pending_keys().is_empty());
+        let progress = j.progress();
+        OVERLAP_TEST.with(|flag| flag.set(mode));
+        j.receive_page([&edit.save], Some(&desired))?;
+        assert_eq!(OVERLAP_TEST.with(|flag| flag.replace(0)), if mode == 1 { 1 } else { 3 });
+        assert_eq!(j.progress(), progress + 1);
+        assert_eq!(j.inventory().tag, desired.tag);
+        assert!(j.pending_keys().is_empty());
+        assert_eq!(j.read("", INK)?.as_deref(), Some(expected_ink.as_slice()));
+        assert_eq!(j.read("", OVERLAY)?.as_deref(), Some(expected_overlay.as_slice()));
+        assert_eq!(j.log().state_hash().unwrap(), expected_hash);
+        drop(j);
+        let reopened = open()?;
+        assert_eq!(reopened.log().state_hash().unwrap(), expected_hash);
+        assert_eq!(reopened.read("", INK)?.as_deref(), Some(expected_ink.as_slice()));
+        assert_eq!(reopened.read("", OVERLAY)?.as_deref(), Some(expected_overlay.as_slice()));
+    }
+    Ok(())
+}
