@@ -651,6 +651,59 @@ test('independent appends and opposite erasures join with a photo and survive an
     expect((await openSheet(sheet)).state).toBe('review')
 }))
 
+// Vary which author sorts first and which of two coincident pens is retired.
+// The first handoff has a slot collision. Both writers reuse their new slots
+// after pickup, so a cached slot or a match by geometry erases the wrong pen.
+for (const seed of [0, 1, 2, 3]) test(`two Mac handoffs preserve distinct pen identities, seed ${seed}`, () =>
+    desktop(async ({ sheet, ink }) => {
+        const { base, asset, sync } = await photos(sheet, ink)
+        const a = '11111111-1111-4111-8111-111111111111', b = '22222222-2222-4222-8222-222222222222'
+        const writer = seed & 1 ? a : b, tablet = seed & 1 ? b : a
+        const retire = seed & 2 ? writer : tablet
+        let prior = base, first = 0, installs = 0
+        for (const round of [0, 1]) {
+            const local = RmDocument.parse(prior), remote = RmDocument.parse(prior)
+            const left = local.appendLine(stroke(40), { authorUuid: writer }).itemId
+            const right = remote.appendLine(stroke(40), { authorUuid: tablet }).itemId
+            expect(left.part2).toBe(right.part2)
+            expect(left.part1 === right.part1).toBe(round === 0)
+            if (!round) first = left.part2
+            else expect(remote.tombstone({ part1: remote.resolveAuthor(retire), part2: first })).toBeTrue()
+
+            const draft = Buffer.from(local.serialize()), stock = Buffer.from(remote.serialize())
+            const { version } = await save(sheet, draft)
+            await writeFile(ink, stock)
+            await sync()
+            const view = await openSheet(sheet, true)
+            expect(view).toMatchObject({ state: 'draft', merged: true, version })
+            const joined = Buffer.from(view.ink, 'base64')
+            // Only the desktop side can have an erase in this history.
+            const expected = new Map([...lines(draft), ...lines(stock)])
+            expect(expected.size).toBe(lines(base).size + 2 * (round + 1))
+            expect(lines(joined)).toEqual(expected)
+            const [photo, ...pens] = paintOrder(joined)
+            expect(photo).toBe(paintOrder(base)[0]!)
+            const erased = round ? retire + ':' + first : ''
+            expect(pens.sort()).toEqual([...expected.keys()].filter(id => id !== erased).sort())
+
+            const send = () => sendFromMac(sheet, version, view.base, undefined, async (...args) => {
+                await exchange(...args)
+                installs++
+                if (!round) throw Error('interrupted after exchange')
+            })
+            if (!round) await expect(send()).rejects.toThrow('interrupted after exchange')
+            else await send()
+            expect((await openSheet(sheet, true)).state).toBe('waiting')
+            await sync()
+            expect(await openSheet(sheet)).toMatchObject({ state: 'received', ink: view.ink })
+            await expect(send()).rejects.toThrow()
+            expect(installs).toBe(round + 1)
+            expect(await readFile(ink)).toEqual(joined)
+            expect(await readFile(asset)).toEqual(png)
+            prior = joined
+        }
+    }))
+
 test('a pen before first save, later local edits and another remote save keep each exact ancestor', () => desktop(async ({ sheet, ink, sync }) => {
     let opened!: MacPaper
     const first = await openSheet(sheet, false, paper => { opened = paper })

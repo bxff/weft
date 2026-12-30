@@ -967,6 +967,13 @@ async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo(
         assert_eq!(health(&dir)["registrationPending"], 1);
         assert!(dir.enrollment_due());
     }
+    // Each failed check arms a new deadline. A stable pending count alone
+    // would also pass if every unrelated discovery pass rechecked this book.
+    let retry_at = |dir: &Directory| {
+        let checked = dir.local.books[doc].checked.as_ref().unwrap();
+        checked.retry.unwrap()
+    };
+    let first_retry = retry_at(&dir);
     let before = writer.report_state();
     assert!(before.1 && before.2);
     assert_eq!(dir.enrolling(), 1);
@@ -978,6 +985,7 @@ async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo(
         for now in 1..120 {
             if now == due {
                 assert!(scan(&mut dir, &[])?.is_empty());
+                assert_eq!(retry_at(&dir), first_retry);
                 passes += 1;
                 due = now + dir.scan_interval(window).as_secs();
             }
@@ -1038,6 +1046,8 @@ async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo(
         assert!(!other_writer.registration_changed(&log, &open.key.library));
     }
     dir.local.books.remove(other);
+    assert!(scan(&mut dir, &listed)?.is_empty());
+    assert_eq!(retry_at(&dir), first_retry);
     assert_eq!(dir.scan_interval(true), Duration::from_secs(10));
     // Another device registered the same notebook while local admission
     // was deferred. Its download can finish without a local file event.
@@ -1062,8 +1072,15 @@ async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo(
     assert_eq!(health(&dir)["registrationPending"], 1);
     assert_eq!(dir.scan_interval(false), Duration::from_secs(30));
     assert_eq!(dir.scan_interval(true), Duration::from_secs(10));
-    for page in [a, b] {
-        fs::write(native.join(doc).join(page).join(&photo), png)?;
+    // These pages name the same asset but must retain different bytes.
+    let alternate = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC",
+    )
+    .unwrap();
+    let assets = [(a, png.as_slice()), (b, alternate.as_slice())];
+    for (page, image) in assets {
+        fs::write(native.join(doc).join(page).join(&photo), image)?;
         writer.received.notify_one();
         tokio::time::timeout(Duration::from_secs(4), root.received.notified()).await?;
         assert_eq!(dir.scan_interval(true), Duration::from_secs(1));
@@ -1074,6 +1091,10 @@ async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo(
             assert_eq!(writer.report_state(), before);
             assert_eq!(health(&dir)["registrationPending"], 1);
             assert!(ready.is_empty());
+            let second_retry = retry_at(&dir);
+            assert!(second_retry > first_retry);
+            assert!(scan(&mut dir, &listed)?.is_empty());
+            assert_eq!(retry_at(&dir), second_retry);
             assert_eq!(dir.scan_interval(true), Duration::from_secs(10));
         } else {
             assert_eq!(ready.len(), 1);
@@ -1081,8 +1102,8 @@ async fn blocked_registration_sleeps_between_scans_and_wakes_on_each_late_photo(
             let pending = &dir.local.books[doc];
             assert!(pending.upload.is_some());
             let log = pending.log.as_ref().unwrap().lock().unwrap();
-            for sheet in [a, b] {
-                assert!(log.matches_entry("", &format!("{sheet}/{photo}"), png));
+            for (sheet, expected) in assets {
+                assert!(log.matches_entry("", &format!("{sheet}/{photo}"), expected));
             }
         }
     }
