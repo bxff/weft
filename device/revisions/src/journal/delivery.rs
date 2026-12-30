@@ -1024,3 +1024,84 @@ fn checked_ink_is_bound_to_the_exact_selection_and_physical_copy() -> io::Result
     assert_eq!(log.prior_ink_digest(&before, &key)?, original);
     Ok(())
 }
+
+#[test]
+fn a_split_rechecks_only_the_affected_page_and_a_rename_rechecks_neither() -> io::Result<()> {
+    const PAGE: &str = "00000000-0000-4000-8000-000000000001";
+    const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+    let ink = format!("{PAGE}/ink");
+    let raw = include_bytes!("../../../../fixtures/ferrari-poc-append-history.rm");
+    let edit = |j: &Journal, writer: u8, changes: &[(&str, &[u8])]| -> io::Result<Package> {
+        let mut batch = Batch::default();
+        for &(key, bytes) in changes {
+            batch
+                .put(key.into(), j.read("", key)?, Some(bytes.to_vec()))
+                .unwrap();
+        }
+        let seed = [writer; 32];
+        let ctx = log::WriteContext::new(&seed, 1, (0, 0), writer.into(), 0);
+        j.log()
+            .prepare(ctx, "edit", batch)
+            .map_err(io::Error::other)
+    };
+    let map = |pages: [&str; 2], sheets: [i32; 2]| {
+        serde_json::json!({"fileType":"pdf", "pages":pages, "redirectionPageMap":sheets})
+            .to_string()
+    };
+    let first = map([PAGE, OTHER], [0, 1]);
+    let moved = map([OTHER, PAGE], [1, 0]);
+    let remap = map([PAGE, OTHER], [2, 1]);
+    for (file, old, next, split) in [
+        ("pdf", "A", "B", true),
+        ("epub", "A", "B", true),
+        ("content", &first, &moved, false),
+        ("content", &first, &remap, true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut j = Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap())?;
+        let seed = edit(
+            &j,
+            1,
+            &[
+                (file, old.as_bytes()),
+                (&ink, &raw[..2450]),
+                (&format!("{OTHER}/ink"), &raw[..2450]),
+            ],
+        )?;
+        j.receive(&seed.save, &seed.objects)?;
+        let replacement = edit(&j, 3, &[(file, next.as_bytes())])?;
+        let offline = edit(&j, 2, &[(&ink, &raw[..3437])])?;
+        j.receive(&offline.save, &offline.objects)?;
+        assert!(j.pending_keys().is_empty());
+        assert_eq!(j.checked_ink.borrow().len(), 2);
+        // Clear just the digests recorded on a successful physical check.
+        // Keep the actual page-validation results warm.
+        j.checked_ink.borrow_mut().clear();
+        let rename = edit(&j, 4, &[("metadata", br#"{"visibleName":"Notes"}"#)])?;
+        j.receive(&rename.save, &rename.objects)?;
+        assert!(j.pending_keys().is_empty());
+        assert!(j.checked_ink.borrow().is_empty());
+
+        j.receive(&replacement.save, &replacement.objects)?;
+        assert_eq!(
+            j.log().separate_page(&offline.save.commitment, PAGE),
+            Ok(split)
+        );
+        assert!(j.pending_keys().is_empty());
+        let checked = j.checked_ink.borrow();
+        if !split {
+            assert!(checked.is_empty());
+            continue;
+        }
+        assert_eq!(checked.len(), 1);
+        assert_eq!(checked[0].page, PAGE);
+        assert_eq!(checked[0].tag, j.log().tag());
+        drop(checked);
+        j.checked_ink.borrow_mut().clear();
+        let rename = edit(&j, 5, &[("metadata", br#"{"visibleName":"Renamed"}"#)])?;
+        j.receive(&rename.save, &rename.objects)?;
+        assert!(j.pending_keys().is_empty());
+        assert!(j.checked_ink.borrow().is_empty());
+    }
+    Ok(())
+}
