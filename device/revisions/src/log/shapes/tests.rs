@@ -876,3 +876,177 @@ fn compact_retirements_preserve_gaps_authors_and_releases() {
 }
 
 mod motion;
+
+#[cfg(unix)]
+#[test]
+fn a_late_unrelated_predecessor_releases_the_waiting_overlay() -> std::io::Result<()> {
+    let (mut base, seed, ink, label) = setup("a");
+    let mut fields = Batch::default();
+    put(&mut fields, "metadata", None, br#"{"visibleName":"Notes"}"#);
+    let predecessor = save(&base, 2, 20, fields);
+    accept(&mut base, &predecessor);
+    let mut styled = label.clone();
+    styled["shapes"][0]["opacity"] = json!(0.5);
+    let style = concurrent(&base, 3, 30, &ink, None, &label, Some(&styled));
+    accept(&mut base, &style);
+    let dir = tempfile::tempdir()?;
+    let open = || crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
+    let mut j = open()?;
+    j.receive(&seed.save, &seed.objects)?;
+    assert!(j.pending_keys().is_empty());
+    j.receive(&style.save, &style.objects)?;
+    let held = j.pending_keys();
+    assert!(held.contains(OVERLAY) && held.contains(INK));
+    assert!(j.check_page("", AUTHOR).is_err());
+
+    j.receive(&predecessor.save, &predecessor.objects)?;
+    assert!(j.log().pending().is_empty());
+    assert_eq!(read(j.log(), OVERLAY), read(&base, OVERLAY));
+    assert_eq!(read(j.log(), INK), read(&base, INK));
+    j.check_page("", AUTHOR)?;
+    let warm = j.pending_keys();
+    drop(j);
+    assert!(open()?.pending_keys().is_empty());
+    assert!(warm.is_empty(), "held after predecessor arrived: {warm:?}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_paper_rechecks_the_projected_links_even_without_an_ink_edit() -> std::io::Result<()> {
+    for initially_valid in [false, true] {
+        let (mut base, seed, ink, label) = setup("a");
+        let mut files = Batch::default();
+        put(&mut files, "pdf", None, b"first");
+        let paper = save(&base, 2, 20, files);
+        accept(&mut base, &paper);
+
+        let linked = |valid: bool, ts: u8| {
+            let mut page = label.clone();
+            let target = if valid {
+                json!("shape:label")
+            } else {
+                json!(42)
+            };
+            page["shapes"].as_array_mut().unwrap().push(json!({
+                "shapeId": "shape:arrow", "kind": "arrow", "state": "live",
+                "x": 8, "y": 1, "rotation": 0, "rendered": [], "renderRevision": "a",
+                "version": {"ts": ts, "actor": "web"},
+                "props": {"weftArrowLinks": [{"toId": target}]}
+            }));
+            page
+        };
+        let old = linked(initially_valid, 30);
+        let original = concurrent(&base, 3, 30, &ink, None, &label, Some(&old));
+        accept(&mut base, &original);
+
+        // Both peers saw the same page. One edits only the link on the old
+        // background, the other changes only the document's background.
+        let edited = linked(!initially_valid, 40);
+        let offline = concurrent(&base, 4, 40, &ink, None, &old, Some(&edited));
+        let mut files = Batch::default();
+        put(&mut files, "pdf", Some(b"first"), b"second");
+        let replacement = save(&base, 5, 50, files);
+
+        // A third peer saw the offline link and the original background,
+        // but not the concurrent replacement. Its paper includes that link.
+        let mut reviewed = base.clone();
+        accept(&mut reviewed, &offline);
+        let mut files = Batch::default();
+        put(&mut files, "pdf", Some(b"first"), b"third");
+        let restored = save(&reviewed, 6, 60, files);
+
+        let dir = tempfile::tempdir()?;
+        let open = || crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
+        let mut j = open()?;
+        for p in [&seed, &paper, &original, &offline] {
+            j.receive(&p.save, &p.objects)?;
+        }
+        assert!(j.log().pending().is_empty());
+        assert_eq!(j.pending_keys().contains(INK), initially_valid);
+        assert_eq!(j.check_page("", AUTHOR).is_ok(), !initially_valid);
+
+        j.receive(&replacement.save, &replacement.objects)?;
+        assert!(j
+            .log()
+            .separate_page(&offline.save.commitment, AUTHOR)
+            .unwrap());
+        assert_eq!(read(j.log(), OVERLAY), read(&base, OVERLAY));
+        assert_eq!(read(j.log(), INK), read(&base, INK));
+        assert!(j.log().pending().is_empty());
+        assert_eq!(j.check_page("", AUTHOR).is_ok(), initially_valid);
+        let warm = j.pending_keys();
+        drop(j);
+        let mut j = open()?;
+        assert_eq!(warm, j.pending_keys(), "initially_valid={initially_valid}");
+
+        j.receive(&restored.save, &restored.objects)?;
+        assert!(!j
+            .log()
+            .separate_page(&offline.save.commitment, AUTHOR)
+            .unwrap());
+        assert_eq!(read(j.log(), OVERLAY), read(&reviewed, OVERLAY));
+        assert_eq!(j.pending_keys().contains(INK), initially_valid);
+        let resumed = j.pending_keys();
+        drop(j);
+        assert_eq!(resumed, open()?.pending_keys());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_remap_rechecks_links_even_when_the_winning_catalogue_is_identical() -> std::io::Result<()>
+{
+    let map = |sheet: i32| {
+        json!({"fileType":"pdf","pages":[AUTHOR],"redirectionPageMap":[sheet]})
+            .to_string()
+            .into_bytes()
+    };
+    let (first, other) = (map(0), map(2));
+    let (mut base, seed, ink, label) = setup("a");
+    let catalogue = |book: &Log, who: u8, old: Option<&[u8]>, next: &[u8]| {
+        let mut changes = Batch::default();
+        if old.is_none() {
+            put(&mut changes, "pdf", None, b"same PDF");
+        }
+        put(&mut changes, "content", old, next);
+        save(book, who, who as u64 * 10, changes)
+    };
+    let start = catalogue(&base, 2, None, &first);
+    accept(&mut base, &start);
+    let mut invalid = label.clone();
+    invalid["shapes"][0]["kind"] = json!("arrow");
+    invalid["shapes"][0]["props"] = json!({"weftArrowLinks":[{"toId":42}]});
+    let offline = concurrent(&base, 3, 30, &ink, None, &label, Some(&invalid));
+    let remap = catalogue(&base, 4, Some(&first), &other);
+    let mut branch = base.clone();
+    accept(&mut branch, &remap);
+    let restore = catalogue(&branch, 5, Some(&other), &first);
+    for updates in [[&restore, &remap], [&remap, &restore]] {
+        let dir = tempfile::tempdir()?;
+        let open = || crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
+        let mut j = open()?;
+        for p in [&seed, &start, &offline] {
+            j.receive(&p.save, &p.objects)?;
+        }
+        assert!(j.pending_keys().contains(INK));
+        let original = read(j.log(), "content");
+        for p in updates {
+            j.receive(&p.save, &p.objects)?;
+            let _ = j.pending_keys();
+        }
+        assert_eq!(read(j.log(), "content"), original);
+        assert_eq!(
+            j.log().separate_page(&offline.save.commitment, AUTHOR),
+            Ok(true)
+        );
+        assert_eq!(read(j.log(), OVERLAY), read(&base, OVERLAY));
+        j.check_page("", AUTHOR)?;
+        let warm = j.pending_keys();
+        drop(j);
+        assert!(open()?.pending_keys().is_empty());
+        assert!(warm.is_empty(), "{warm:?}");
+    }
+    Ok(())
+}

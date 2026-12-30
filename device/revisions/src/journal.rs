@@ -149,7 +149,7 @@ pub struct Journal {
     rows: IndexMap<String, Row>,
     keys: BTreeSet<String>,
     removed: BTreeSet<String>,
-    checked_pages: std::cell::RefCell<BTreeMap<String, bool>>,
+    checked_pages: std::cell::RefCell<BTreeMap<String, (Vec<Have>, bool)>>,
     checked_ink: std::cell::RefCell<std::collections::VecDeque<delivery::CheckedInk>>,
     uncertain: bool,
     disagreement: bool,
@@ -713,6 +713,15 @@ impl Journal {
                         pending.insert(marker.clone());
                     }
                 }
+                // A sparse overlay can be released by an unrelated predecessor.
+                // Keep its page held without caching a temporary read failure.
+                let held: Vec<_> = pending
+                    .iter()
+                    .filter_map(|key| key.strip_suffix("/overlay"))
+                    .filter(|page| crate::catalogue::uuid(page))
+                    .map(|page| format!("{page}/ink"))
+                    .collect();
+                pending.extend(held);
                 let active = self.log.keys("").unwrap_or_default();
                 let mut pages = self.checked_pages.borrow_mut();
                 for p in active
@@ -722,11 +731,26 @@ impl Journal {
                     .collect::<BTreeSet<_>>()
                 {
                     let ink = format!("{p}/ink");
-                    if !pending.contains(&ink)
-                        && !*pages
-                            .entry(p.to_owned())
-                            .or_insert_with(|| self.check_page("", p).is_ok())
-                    {
+                    if pending.contains(&ink) {
+                        pages.remove(p);
+                        continue;
+                    }
+                    // A change to the paper can hide or reveal an existing
+                    // annotation without writing the page itself.
+                    let excluded = self.log.excluded_from_page(p);
+                    let valid = match pages.get(p) {
+                        Some((prior, ok)) if excluded == Some(prior.as_slice()) => *ok,
+                        _ => {
+                            let ok = self.check_page("", p).is_ok();
+                            if let Some(hidden) = excluded {
+                                pages.insert(p.to_owned(), (hidden.to_vec(), ok));
+                            } else {
+                                pages.remove(p);
+                            }
+                            ok
+                        }
+                    };
+                    if !valid {
                         pending.insert(ink);
                     }
                 }
