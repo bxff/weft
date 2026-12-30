@@ -72,6 +72,41 @@ async function writers(db: Awaited<ReturnType<typeof testDatabase>>) {
     }
 }
 
+test('an unstaged object starts with ordinary exchange and survives a lost append response', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    await book.editorPage((await book.pages(tip))[0]!)
+    const bytes = crypto.getRandomValues(new Uint8Array(46_482))
+    const change = new EditSet()
+    change.put('z-asset', undefined, bytes)
+    const id = await book.saveEdit(tip, change)
+    const [save] = await book.main.cache.pending()
+    expect(save!.objects).toHaveLength(1)
+    expect(book.main.hasFresh(id)).toBe(false)
+    f.requests.length = 0
+    await f.library.publishEditor(f.active, id, AbortSignal.timeout(5000))
+    expect(f.requests).toEqual([])
+    f.reply(async (path, response) => {
+        if (!path.endsWith(library + '/append')) return
+        expect(response.status).toBe(200)
+        await response.body?.cancel()
+        throw Error('Lost object append response')
+    })
+    await expect(book.exchangeEditor()).rejects.toThrow()
+    expect(await book.pending()).toEqual([id])
+    f.reply()
+    await book.exchangeEditor()
+    expect(await book.pending()).toEqual([])
+    expect(f.requests.filter(path => path.includes(library + '/objects/'))).toHaveLength(1)
+    expect(f.requests.filter(path => path.endsWith(library + '/append'))).toHaveLength(1)
+    const other = await f.peer.open(f.first)
+    try {
+        expect(await other.book.read(other.tip, 'z-asset')).toEqual(bytes)
+        expect(other.book.trace().filter(row => row.revision === id && row.confirmed)).toHaveLength(1)
+    } finally { other.book.close() }
+})
+
 test('a large inline edit waits for normal sync and uploads once', async () => {
     await using db = await testDatabase()
     await using f = await writers(db)
@@ -83,6 +118,7 @@ test('a large inline edit waits for normal sync and uploads once', async () => {
     const [save] = await book.main.cache.pending()
     expect(save!.objects).toHaveLength(0)
     expect(save!.body.length).toBeGreaterThan(64 << 10)
+    expect(book.main.hasFresh(id)).toBe(false)
     f.requests.length = 0
     await f.library.publishEditor(f.active, id, AbortSignal.timeout(5000))
     expect(f.requests).toEqual([])
@@ -326,6 +362,7 @@ test('old relays and queued or unregistered edits use only the normal exchange',
     await book.exchangeEditor()
     expect(await book.pending()).toEqual([])
     const three = await book.saveText(two, page, 'Three')
+    expect(book.main.hasFresh(three)).toBe(false)
     f.requests.length = 0
     await f.library.publishEditor(f.active, three, signal)
     expect(f.requests).toEqual([])
@@ -764,11 +801,14 @@ test('a fresh edit checks just its outbox before sending, then verifies retained
     try {
         for (let i = 0; i < 4; i++) {
             const id = await book.saveText(book.editorTip(), page, 'Hello ' + (24 + i))
+            expect(book.main.hasFresh(id)).toBe(true)
+            expect(book.main.hasFresh(tip)).toBe(false)
             f.requests.length = 0
             visited.mockClear()
             await f.library.publishEditor(f.active, id, AbortSignal.timeout(5000))
             expect(f.requests).toEqual(['/api/encrypted/v3/' + library + '/append'])
             expect(visited.mock.calls.map(([prefix]) => prefix)).toEqual(['v3/send/' + library + '/'])
+            expect(book.main.hasFresh(id)).toBe(false)
             expect(await book.pending()).toEqual([id])
             visited.mockClear()
             await book.exchangeEditor()
@@ -841,6 +881,7 @@ test('a local hold still fences an edit whose own replay is current', async () =
     const page = (await book.pages(tip))[0]!
     await book.editorPage(page)
     const id = await book.saveText(tip, page, 'Held')
+    expect(book.main.hasFresh(id)).toBe(true)
     // Holds are checked alongside the cursor even when the epoch is unchanged.
     await book.main.cache.hold()
     f.requests.length = 0

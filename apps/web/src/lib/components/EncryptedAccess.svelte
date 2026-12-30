@@ -1140,15 +1140,17 @@
                         if (canvas === view) status = 'Saved in this browser. Reopen the notebook when your tablet is online.'
                     })
                 }
+                nextPageProbe = 0
                 // Start the conditional upload even if the previous directory
                 // read is slow. The regular pass below confirms it or retries
                 // from the durable outbox after checking the latest policy.
                 if (owner && owner === library && session?.book === book && watchedBook === book &&
                     !branch && !document.hidden && navigator.onLine && !access.localOnly && access.current()) {
+                    // With no conditional candidate, only the regular pass can send this save.
+                    if (!book.main.hasFresh(revision)) return schedule(0, true)
                     const signal = AbortSignal.any([access.signal, AbortSignal.timeout(20_000)])
                     void owner.publishEditor(session, revision, signal).catch(() => {})
                 }
-                nextPageProbe = 0
                 schedule(editWake, true)
             },
         }
