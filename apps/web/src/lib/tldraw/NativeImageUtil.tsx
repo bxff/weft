@@ -40,7 +40,14 @@ export class NativeImageUtil extends ImageShapeUtil {
 
     override component(shape: TLImageShape) {
         const mesh = shape.meta.weftImageMesh as ImageMesh | null
-        return mesh ? <NativePreview shape={shape} mesh={mesh} /> : super.component(shape)
+        if (mesh) return <NativePreview shape={shape} mesh={mesh} />
+        // Keep the placement, but mount the SDK image only when its bytes
+        // arrive. Resolving a placeholder first debounces the real photo.
+        if (shape.isLocked && shape.meta.rmBrush === 'rm-image' && shape.props.assetId) {
+            const asset = this.editor.getAsset(shape.props.assetId)
+            if (asset?.type === 'image' && !asset.props.src) return <></>
+        }
+        return super.component(shape)
     }
 
     override async toSvg(shape: TLImageShape, ctx: SvgExportContext) {

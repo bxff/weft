@@ -540,6 +540,15 @@ async function photoDraft(page, url, restart) {
     const { base, version, state } = await call('page', address)
     assert.equal(state, 'original')
     await call('save', { ...address, base, version, ink: scene.next, overlay: scene.overlay })
+    // Hold the file until the placement mounts. The SDK debounces changes
+    // to an existing image by 32 ticks, even if it was just a placeholder.
+    let placeholder
+    await page.route(origin + '/api/asset', async route => {
+        const frame = page.frameLocator('.mac-canvas iframe')
+        placeholder = await frame.locator('[data-shape-type="image"]').evaluate(shape =>
+            !!shape.querySelector('.tl-image-container'))
+        await route.continue()
+    }, { times: 1 })
     async function open() {
         await button(page, /Native photo/).click()
         await expect(label(page)).toHaveText('I')
@@ -555,6 +564,7 @@ async function photoDraft(page, url, restart) {
         }), 'SecurityError')
     }
     await open()
+    assert.equal(placeholder, false, 'The first SDK image should be the real photo')
     assert.equal(await download(page, 'Download draft'), scene.next)
     await editor(page).getByTestId('tools.draw').click()
     const [saved] = await Promise.all([page.waitForResponse('**/api/save'), stroke(page)])
