@@ -20,6 +20,24 @@ async function nativePage(page: Page) {
     return readFile(await (await download).path())
 }
 
+// A card can start the same signed /read before a human clicks. Keep
+// cover discovery pending until the open owns the transfer. A separate
+// case below deliberately clicks during a real cover download.
+async function coldOpen(page: Page, code: string, name: string) {
+    const sizes = '**/api/encrypted/v3/*/sizes'
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    await page.route(sizes, async route => { await gate; await route.continue() })
+    try {
+        await login(page)
+        await unlock(page, code)
+        await button(page, name).click()
+    } finally {
+        release()
+        await page.unroute(sizes)
+    }
+}
+
 test('a cold browser opens a single encrypted save that takes over 20 seconds to download',
     async ({ browser, browserName, baseURL }) => {
         test.skip(browserName !== 'chromium', 'Chromium supports clipboard read/write grants in Playwright')
@@ -51,8 +69,6 @@ test('a cold browser opens a single encrypted save that takes over 20 seconds to
             const original = await nativePage(page)
 
             await peer.bringToFront()
-            await login(peer)
-            await unlock(peer, code)
             // Shape the real TCP link only as the notebook request leaves
             // the browser, after login and the initial library download.
             const reads: Request[] = []
@@ -62,7 +78,7 @@ test('a cold browser opens a single encrypted save that takes over 20 seconds to
                 return route.continue()
             })
             peer.on('requestfinished', request => { if (request.url() === read) link.shape(0, Infinity) })
-            await button(peer, 'Slow ink').click()
+            await coldOpen(peer, code, 'Slow ink')
             const error = peer.getByRole('alert')
             await expect(canvas(peer).or(error).first()).toBeVisible({ timeout: 55_000 })
             expect(await error.allTextContents()).toEqual([])
@@ -132,11 +148,12 @@ async function visiblePhoto(page: Page) {
     })
 }
 
-for (const scenario of ['cold read', 'warm inline inventory', 'stalled read', 'cancelled read'])
+for (const scenario of ['cold read', 'warm inline inventory', 'stalled read', 'cancelled read', 'cover in flight'])
     test('a signed save delivered in 8 KiB chunks every 12 seconds — ' + scenario, async ({ page, browser, baseURL }) => {
         test.setTimeout(75_000)
         const warm = scenario === 'warm inline inventory', cancel = scenario === 'cancelled read'
-        const stall = cancel || scenario === 'stalled read'
+        const cover = scenario === 'cover in flight'
+        const stall = cancel || cover || scenario === 'stalled read'
         const code = await createLibrary(page)
         const creating = page.waitForRequest(commit)
         await createItem(page, 'Motion')
@@ -179,18 +196,24 @@ for (const scenario of ['cold read', 'warm inline inventory', 'stalled read', 'c
                 await sent
                 const original = await visiblePhoto(page)
                 await peer.bringToFront()
-                if (!warm) {
+                if (cover) {
                     await login(peer)
                     await unlock(peer, code)
-                    await button(peer, 'Motion').click()
-                }
+                } else if (!warm) await coldOpen(peer, code, 'Motion')
                 await expect.poll(() => link.saves.length).toBe(1)
                 const save = link.saves[0]!
                 expect(save.inline).toBe(warm)
                 expect(save.bytes).toBeGreaterThan(3 * chunk)
                 expect(save.bytes).toBeLessThan(4 * chunk)
                 await expect(peer.locator('.tl-shape[data-shape-type=image]')).toHaveCount(0)
-                if (stall) {
+                if (cover) {
+                    await expect.poll(() => save.chunks.length).toBe(1)
+                    expect(save.state).toBe('sending')
+                    await peer.unroute(endpoint.href)
+                    await button(peer, 'Motion').click()
+                    await expect.poll(() => save.state).toBe('aborted')
+                    expect(save.chunks).toHaveLength(1)
+                } else if (stall) {
                     if (cancel) {
                         await button(peer, 'Cancel').click()
                         await expect(button(peer, 'Retry opening')).toHaveCount(0)
@@ -208,6 +231,7 @@ for (const scenario of ['cold read', 'warm inline inventory', 'stalled read', 'c
                 }
                 expect((await visiblePhoto(peer)) === original).toBe(true)
                 await expect(synced(peer)).toBeVisible()
+                if (cover) expect(reads).toBe(2)
                 if (!stall) {
                     expect(link.saves).toHaveLength(1)
                     expect(reads).toBe(warm ? 0 : 1)
