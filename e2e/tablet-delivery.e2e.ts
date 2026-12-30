@@ -1384,14 +1384,27 @@ for (const mixed of [false, true]) test(mixed
             const browserInk = pens(await exported(page))
             expect(browserInk).toHaveLength(1)
             expect(pens(readFileSync(file))).toEqual(browserInk)
-            const edited = penDocument(RmDocument.parse(readFileSync(file)), mixed ? fixture(1).authorUuid : undefined)
+            // A lower author UUID moves the native pen into a new slot.
+            // Browser paint can precede the confirmed page and index rewrite.
+            const edited = penDocument(RmDocument.parse(readFileSync(file)), fixture(mixed ? 1 : 0).authorUuid)
+            const target = expectedInstall(edited, edited, false)
+            expect(!target.equals(edited)).toBe(!mixed)
+            const index = (bytes: Buffer) => Buffer.concat([Buffer.from(path + '\0\0 '), digest(bytes)])
+            const firstBoot = refreshes(spot.id).length + Number(!mixed)
             const all = pens(edited)
             expect(all).toHaveLength(2)
             writeFileSync(join(root, 'pen'), edited)
             renameSync(join(root, 'pen'), file)
-            writeFileSync(tree, Buffer.concat([Buffer.from(path + '\0\0 '), digest(edited)]))
+            writeFileSync(tree, index(edited))
             await expect(page.locator('.tl-shape[data-shape-type=draw]')).toHaveCount(2, { timeout })
-            expect(pens(await exported(page))).toEqual(all)
+            const exportedPen = await exported(page)
+            expect(pens(exportedPen)).toEqual(all)
+            expect(exportedPen).toEqual(target)
+            // Only Foreground can reload while the other books are held.
+            await expect.poll(() => refreshes(spot.id).length, { timeout }).toBe(firstBoot)
+            await delivered(health, reloadReceipts + firstBoot)
+            expect(readFileSync(file)).toEqual(target)
+            expect(readFileSync(tree).includes(index(target))).toBe(true)
             expect(await pending()).toBe(1)
             intact()
             expect(link.waiting.size).toBe(3)
@@ -1420,7 +1433,7 @@ for (const mixed of [false, true]) test(mixed
                 for (const incoming of imports) await expect(button(page, incoming.name)).toBeVisible({ timeout })
             }
             await drain(1)
-            const firstBoot = refreshes(spot.id).length
+            expect(refreshes(spot.id)).toHaveLength(firstBoot)
             await cleanRestart(await start())
             await drain(2)
             expect(refreshes(spot.id)).toHaveLength(firstBoot)
@@ -1428,6 +1441,8 @@ for (const mixed of [false, true]) test(mixed
             intact()
             expect(readFileSync(missing)).toEqual(png)
             expect(pens(readFileSync(file))).toEqual(all)
+            expect(readFileSync(file)).toEqual(target)
+            expect(readFileSync(tree).includes(index(target))).toBe(true)
             const other = await browser.newPage({ baseURL: baseURL!, serviceWorkers: 'block' })
             try {
                 await login(other)
