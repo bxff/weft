@@ -17,6 +17,7 @@ import { verifyInvitation } from './relay-access'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
 import type { TemplateSource } from './branch-log'
 import type { OpenOptions } from './convert'
+import { syncPass } from './transfer'
 import { sealSource, type Source, type Prepared } from './import-source'
 import { previousEdits, PreviousEdits } from './browser-import'
 import { recent, type Cursor, type RecentSaves } from './recent'
@@ -1079,8 +1080,33 @@ export class Library {
         return read(tip)
     }
 
-    async refresh(signal?: AbortSignal, editor?: ActiveEditor & { onRead(changed: boolean): Promise<void> }) {
-        return this.#refreshListing(signal, undefined, editor && this.foregroundRead(editor, signal))
+    async refresh(signal?: AbortSignal, editor?: ActiveEditor & { hinted?: boolean; onRead(changed: boolean): Promise<void> }) {
+        if (!editor) return this.#refreshListing(signal)
+        const onRace = this.foregroundRead(editor, signal)
+        if (!editor.hinted || !signal) return this.#refreshListing(signal, undefined, onRace)
+
+        // Start only a GET while the current directory is still selected.
+        // Any change of policy owns its own fresh read, including a window
+        // race that invokes the read-only callback before refresh returns.
+        const { eligible, session } = this.#foreground(editor, signal)
+        const tip = session.tip
+        const cancel = editor.book.main.prepareRead(signal, () => {
+            const entry = eligible()
+            return !!entry?.book && session.tip === tip && session.root.directoryHead(tip) === tip &&
+                editor.book.coversProof(session.proof) &&
+                editor.book.covers(entry.book.revision, entry.indexed ?? entry.book.revision)
+        })
+        try {
+            const changed = await this.#refreshListing(signal, undefined, async () => {
+                cancel?.()
+                await onRace()
+            })
+            if (changed && (session.tip !== tip || !eligible())) cancel?.()
+            return changed
+        } catch (error) {
+            cancel?.()
+            throw error
+        }
     }
 
     // Pin the original registration. Directory races and slow sibling
@@ -1127,15 +1153,17 @@ export class Library {
             if (!eligible()) return
             // Inventory, saves and objects each check current relay access and
             // tablet holds. No outbox or visit may run before policy succeeds.
-            try { await book.pull(true, signal) }
+            const read = syncPass(signal)?.fork()
+            const deadline = read?.signal ?? signal
+            try { await book.pull(true, deadline) }
             catch (error) {
-                signal?.throwIfAborted()
+                deadline?.throwIfAborted()
                 // This extra read is optional. Leave transient or local
                 // failures to normal exchange.
                 const code = (error as { status?: number })?.status
                 if (code === 401 || code === 403 || code === 426) throw error
                 return
-            }
+            } finally { read?.close() }
             const entry = eligible()
             if (entry?.book && book.coversProof(session.proof) &&
                 book.covers(entry.book.revision, entry.indexed ?? entry.book.revision)) {
@@ -2159,20 +2187,24 @@ export class Library {
                 waiting++
                 return
             }
-            const changeWindow = (work: () => Promise<void>) => policy(() => {
-                this.#guard(document)
-                if (!registered()) throw Object.assign(Error('Library changed'), { status: 412 })
-                return work()
-            })
             if (this.#current.trash.has(document) || this.#current.excluded.has(document)) {
                 if (queued) held.add(document)
                 return
             }
+            // Allocate an idle window only for a notebook with real work.
+            const pass = syncPass(signal)?.fork()
+            const deadline = pass?.signal ?? signal
+            const changeWindow = (work: () => Promise<void>) => policy(() => {
+                deadline.throwIfAborted()
+                this.#guard(document)
+                if (!registered()) throw Object.assign(Error('Library changed'), { status: 412 })
+                return work()
+            })
             try {
                 if (this.#unavailable[book.library]) {
                     if (queued) {
                         if (this.#unavailable[book.library] === 'tablet')
-                            await changeWindow(() => this.requestSync(document, signal))
+                            await changeWindow(() => this.requestSync(document, deadline))
                         waiting++
                     } else if (reading) {
                         // A visit from before a hold is neither a request nor
@@ -2190,33 +2222,36 @@ export class Library {
                 if (active?.document === document && foreground === book.library && !drafts?.size) {
                     // A refused upload stops before the usual pull. Verify the
                     // current head without replacing the page under the pen.
-                    if (needsSpace) await active.book.pull(true, signal)
+                    if (needsSpace) await active.book.pull(true, deadline)
                     if (reading && (needsSpace || !active.book.editorUpdate()))
-                        await changeWindow(() => this.#renew(book, active.book, signal))
+                        await changeWindow(() => this.#renew(book, active.book, deadline))
                     return
                 }
-                const opened = await this.open(document, 'online', signal)
+                // The open uses a composed lifetime for the initial pull.
+                // Attribute its body to this notebook as well.
+                const opened = await this.open(document, 'online', deadline,
+                    pass && { transferred: () => pass.progress() })
                 try {
                     // The relay checks the live head and registration, and never
                     // accepts a local draft as proof. A stale visit must not block a save.
                     if (needsSpace)
-                        await changeWindow(() => this.#renew(book, opened.book, signal)).catch(() => signal.throwIfAborted())
+                        await changeWindow(() => this.#renew(book, opened.book, deadline)).catch(() => deadline.throwIfAborted())
                     if (!registered()) {
                         waiting++
                         return
                     }
-                    if (writing && foreground !== book.library) await opened.book.exchangeEditor(undefined, signal)
+                    if (writing && foreground !== book.library) await opened.book.exchangeEditor(undefined, deadline)
                     if (drafts?.size) {
                         // Recheck the encrypted catalogue on a separate
                         // notebook. Never switch or merge the visible canvas.
                         const { Branches } = await import('./branches')
                         const manager = new Branches(await opened.book.branchLog())
-                        const pending = await manager.resumePending(drafts, signal)
+                        const pending = await manager.resumePending(drafts, deadline)
                         waiting += pending
                     }
                     // A closed tab has no canvas to refresh. Its visit can
                     // finish once the verified live version is on disk.
-                    if (reading) await changeWindow(() => this.#renew(book, opened.book, signal))
+                    if (reading) await changeWindow(() => this.#renew(book, opened.book, deadline))
                 } finally { opened.book.close() }
             } catch (cause) {
                 // Cancellation order is arbitrary. Rotate past the oldest
@@ -2227,12 +2262,13 @@ export class Library {
                     this.#resumeAfter = document
                 }
                 signal.throwIfAborted()
+                if (pass?.expired) { waiting++; return }
                 const code = (cause as { status?: number })?.status
                 if (code === 426) upgrade = cause
                 // A stale proof or temporary outage can outlive the last
                 // edit. Keep the original visit on the normal retry timer.
                 if (queued || reading && (code === 409 || cause instanceof RelayUnavailable)) waiting++
-            }
+            } finally { pass?.close() }
         }
         let cursor = 0
         const drain = async () => {

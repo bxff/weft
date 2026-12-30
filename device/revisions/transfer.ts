@@ -21,6 +21,10 @@ export class SyncPass {
         passes.set(this.signal, this)
     }
 
+    // Concurrent books share cancellation and the outer total cap. A
+    // moving child keeps the pass alive, never a stalled sibling.
+    fork() { return new SyncPass(this.signal, this.idleMs) }
+
     get expired() {
         return this.signal.aborted && !this.parent.aborted && this.signal.reason?.name === 'TimeoutError'
     }
@@ -37,7 +41,14 @@ export class SyncPass {
     }
 
     progress() {
-        if (!this.signal.aborted) this.renewedUntil = performance.now() + this.idleMs
+        if (this.signal.aborted) return
+        this.renewedUntil = performance.now() + this.idleMs
+        syncPass(this.parent)?.progress()
+    }
+
+    private reading(delta: number) {
+        this.readers += delta
+        syncPass(this.parent)?.reading(delta)
     }
 
     async read<T>(load: (progress: () => void) => Promise<T>) {
@@ -45,14 +56,14 @@ export class SyncPass {
         let started = false
         try {
             const result = await load(() => {
-                if (!started) this.readers++
+                if (!started) this.reading(1)
                 started = true
                 this.progress()
             })
             this.signal.throwIfAborted()
             return result
         } finally {
-            if (started) this.readers--
+            if (started) this.reading(-1)
         }
     }
 

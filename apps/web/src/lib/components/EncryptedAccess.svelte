@@ -330,7 +330,8 @@
 
     let pdf = new NotebookPdf()
     let background: { stop: AbortController; task: Promise<void>; pass: SyncPass | undefined } | undefined
-    let pendingPage = false, nextPageProbe = 0
+    let pendingPage: Session['book'] | true | undefined
+    let nextPageProbe = 0
     let readDuringDrain: (() => void) | undefined
     let drainFirst = false
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -360,8 +361,10 @@
         if (pendingHint) pendingHint = true
         else requestCheck(editWake, covered)
     }
-    function pageChanged() {
-        pendingPage = true
+    function pageChanged(live?: Session['book']) {
+        // A peer download already advanced IndexedDB. Reconcile it
+        // before choosing a prefix for the next network request.
+        if (pendingPage !== true) pendingPage = live ?? true
         nextPageProbe = 0
         readDuringDrain?.()
     }
@@ -380,7 +383,7 @@
         nextPageProbe = 0
         const close = watchChanges(watchedBook.events(access.scope.key), access.signal, covered => {
             hint(covered)
-            pageChanged()
+            pageChanged(watchedBook || undefined)
         }, live => {
             notebookLive = live
             if (!live) schedule()
@@ -431,6 +434,8 @@
         connected = navigator.onLine
         const signal = pass?.signal ?? stop
         const open = library
+        const hinted = pendingPage
+        if (!drainFirst) pendingPage = undefined
         const current = () => !signal.aborted && access.current() && open === library
         if (!connected) {
             if (!open || !watchedBook || archivedBranch || !access.signedIn()) return
@@ -456,6 +461,7 @@
             const foreground = watchedBook && !branch && session
             const reader = foreground ? {
                 document: foreground.document, book: foreground.book,
+                hinted: hinted === foreground.book && listen && !document.hidden,
                 onRead: async (changed: boolean) => {
                     if (!current() || session !== foreground || !watchedBook || branch) return
                     if (changed) await exchange(signal, 'pulled')
@@ -480,9 +486,9 @@
                 const parent = displayed
                 owner = session
                 try {
-                    // This exchange covers earlier hints, including the
-                    // initial live frame received during a reconnect.
-                    pendingPage = false
+                    // A new GET covers hints through this point. An
+                    // overlapping GET can predate a change, so keep those.
+                    if (!probe?.hinted) pendingPage = undefined
                     await exchange(signal)
                     if (current()) {
                         checked = true
@@ -509,17 +515,38 @@
             if (!current()) return
             needsUpdate = update
             if (!open) return
-            // Never abort an upload for a page hint. A burst can trigger
-            // one verified Main read alongside a slow drain. Keep the hint
-            // for a full policy-checked exchange when both tasks finish.
+            // Let the active page keep receiving edits while a sibling
+            // uploads. Coalesce hints during a read into one follow-up.
+            // Only the full exchange can clear the pending policy check.
             let delay: ReturnType<typeof setTimeout> | undefined
             let reading: Promise<void> | undefined, readFailure: unknown
+            let again = false
             const readHint = reader ? () => {
-                if (delay !== undefined || !current()) return
-                const read = open.foregroundRead(reader, signal)
+                if (delay !== undefined || readFailure || !current()) return
+                if (reading) {
+                    again = true
+                    return
+                }
+                let received = false
+                const read = open.foregroundRead({
+                    ...reader,
+                    async onRead(changed) {
+                        await reader.onRead(changed)
+                        received = true
+                    },
+                }, signal)
                 delay = setTimeout(() => {
+                    delay = undefined
                     if (!current() || session !== foreground || !watchedBook || branch || document.hidden) return
-                    reading = read().catch(cause => { readFailure = cause })
+                    again = false
+                    reading = read().catch(cause => { readFailure = cause }).finally(() => {
+                        reading = undefined
+                        if (readDuringDrain !== readHint) return
+                        // A failed or ineligible probe leaves the full check
+                        // pending. Do not retry it on every further stroke.
+                        if (!received) readDuringDrain = undefined
+                        else if (again) readHint?.()
+                    })
                 }, editWake)
             } : undefined
             readDuringDrain = readHint
@@ -611,7 +638,6 @@
             if (!access.current() || (offline ? document.hidden || !pendingHint : document.hidden && !outgoing)) return schedule(5000)
             const sending = outgoing
             pendingHint = false
-            if (!drainFirst) pendingPage = false
             outgoing = false
             const stop = new AbortController()
             const pass = offline ? undefined : new SyncPass(stop.signal, 20_000)
@@ -766,7 +792,7 @@
         // The relay can announce our own save while its inventory is in
         // flight. Only a successful, displayed exchange can consume it.
         if (caughtUp && !held.length && !branch && typeof pendingHint === 'function' && pendingHint()) {
-            pendingPage = false
+            pendingPage = undefined
             pendingHint = false
         }
         if (!pendingHint && caughtUp) verification = undefined
