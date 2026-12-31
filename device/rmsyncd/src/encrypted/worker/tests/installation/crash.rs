@@ -65,11 +65,8 @@ async fn interrupt(root: &Path, point: &str, paths: &[&str]) -> io::Result<()> {
         .env(STOP, point)
         .env_remove(ADDRESS)
         .kill_on_drop(true);
-    let bus = if point == "reload" {
-        private_bus().await
-    } else {
-        None
-    };
+    let reload = matches!(point, "reload" | "reload+pen");
+    let bus = if reload { private_bus().await } else { None };
     let mut signals = if let Some((_, addr)) = &bus {
         child.env(ADDRESS, addr);
         let conn = zbus::connection::Builder::address(addr.as_str())
@@ -87,7 +84,7 @@ async fn interrupt(root: &Path, point: &str, paths: &[&str]) -> io::Result<()> {
             .unwrap(),
         )
     } else {
-        assert_ne!(point, "reload");
+        assert!(!reload);
         None
     };
     let out = timeout(Duration::from_secs(15), child.output()).await??;
@@ -105,12 +102,26 @@ async fn interrupt(root: &Path, point: &str, paths: &[&str]) -> io::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restarts_a_multi_file_install() -> io::Result<()> {
     if let Ok(point) = env::var(STOP) {
-        crate::encrypted::delivery::INSTALL_EXIT.set(point).unwrap();
+        let at = point.strip_suffix("+pen").unwrap_or(&point).to_owned();
+        delivery::INSTALL_EXIT.set(at.clone()).unwrap();
         let bus = match env::var(ADDRESS) {
             Ok(addr) => Some(on_private_bus(&addr).await),
             Err(_) => None,
         };
-        advance(&env::current_dir()?, bus).await?;
+        let root = env::current_dir()?;
+        if point.ends_with("+pen") {
+            let dir = root.clone();
+            let hook = move |stage: &str| {
+                if stage == at {
+                    save_pen_before_exit(&dir).unwrap();
+                }
+            };
+            delivery::EDIT_DURING_INSTALL
+                .scope(Box::new(hook), advance(&root, bus))
+                .await?;
+        } else {
+            advance(&root, bus).await?;
+        }
         panic!("worker passed the requested stop");
     }
 
@@ -688,4 +699,373 @@ async fn interrupted_private_temp_before_intent_is_ignored_on_reopen() -> io::Re
     assert_eq!(log.head(WRITER).as_ref(), Some(&delivery.source));
     assert!(log.fully_confirmed());
     Ok(())
+}
+
+// drawing() checks every link and the raw pen samples, but deliberately
+// ignores author renumbering. Resolve this recording's final three IDs
+// independently, including the peer's one-clock erase of the middle pen.
+fn assert_recorded_ids(page: &[u8], erased: bool) {
+    let mut rest = page.strip_prefix(codec::HEADER).unwrap();
+    let mut slots = std::collections::BTreeMap::new();
+    let mut tail = Vec::new();
+    while !rest.is_empty() {
+        let frame = codec::read_frame(&mut rest).unwrap();
+        let mut data = frame.payload;
+        match frame.header[3] {
+            9 => {
+                let count = codec::read_var(&mut data).unwrap() as usize;
+                assert_eq!(data.len(), count * 24);
+                for author in data.chunks_exact(24) {
+                    assert_eq!(&author[..6], &[12, 19, 0, 0, 0, 16]);
+                    let slot = u16::from_le_bytes(author[22..].try_into().unwrap());
+                    assert!(slots.insert(slot, &author[6..22]).is_none());
+                }
+            }
+            5 | 8 => {
+                data = data.strip_prefix(&[0x1f, 0, 11, 0x2f]).unwrap();
+                let (slot, clock) = codec::read_id(&mut data).unwrap();
+                if clock >= 69 {
+                    data = data.strip_prefix(&[0x3f]).unwrap();
+                    codec::read_id(&mut data).unwrap();
+                    data = data.strip_prefix(&[0x4f, 0, 0, 0x54]).unwrap();
+                    let deleted = u32::from_le_bytes(data[..4].try_into().unwrap());
+                    tail.push((slot, clock, deleted));
+                }
+            }
+            _ => {}
+        }
+    }
+    // UUID f73f497f-57c1-9654-8ee4-6c07d9cb40fb in native byte order.
+    let owner = tail[0].0;
+    assert_eq!(
+        hex::encode(slots[&owner]),
+        "7f493ff7c15754968ee46c07d9cb40fb"
+    );
+    assert_eq!(
+        tail,
+        [
+            (owner, 69, 0),
+            (owner, 70, u32::from(erased)),
+            (owner, 71, 0)
+        ]
+    );
+}
+
+// Append the next recorded stroke to the installed author table, without
+// asking the production merge code to generate the expected result.
+fn with_next_pen(installed: &[u8]) -> Vec<u8> {
+    let cuts = recordings();
+    assert!(drawing(installed) == drawing(cuts[2]));
+    let mut frames = installed.strip_prefix(codec::HEADER).unwrap();
+    let mut row = None;
+    while !frames.is_empty() {
+        row = Some(codec::read_frame(&mut frames).unwrap());
+    }
+    let last = row.unwrap().payload;
+    assert_eq!((last[3], last[5]), (0x2f, 70));
+    let mut pen = cuts[3].strip_prefix(cuts[2]).unwrap().to_vec();
+    assert_eq!(&pen[11..17], &[0x2f, 1, 71, 0x3f, 1, 70]);
+    pen[12] = last[4];
+    pen[15] = last[4];
+    let next = [installed, &pen].concat();
+    assert!(drawing(&next) == drawing(cuts[3]));
+    assert_recorded_ids(&next, false);
+    next
+}
+
+// Simulate the successful 3.29 V6 save sequence, including inode replacement.
+// Every flush must succeed. Process exit here does not model sudden power loss.
+fn save_pen_before_exit(root: &Path) -> io::Result<()> {
+    let page = root.join(format!("native/{DOC}/{PAGE}.rm"));
+    let pen = with_next_pen(&fs::read(&page)?);
+    let temp = page.with_extension("rm.tmp");
+    let backup = page.with_extension("rm.backup");
+    fs::write(&temp, &pen)?;
+    fs::rename(&page, &backup)?;
+    finish_stock_save(&page)
+}
+
+fn finish_stock_save(page: &Path) -> io::Result<()> {
+    fs::rename(page.with_extension("rm.tmp"), page)?;
+    fs::File::open(page.parent().unwrap())?.sync_all()?;
+    fs::File::open(page)?.sync_all()?;
+    fs::remove_file(page.with_extension("rm.backup"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_shape_then_saved_pen_reopens_offline_exactly_once() -> io::Result<()> {
+    replay_owned_shape(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_pen_after_failed_directory_sync_keeps_the_prior_index() -> io::Result<()> {
+    replay_owned_shape(true).await
+}
+
+async fn replay_owned_shape(fail_sync: bool) -> io::Result<()> {
+    use weft_revisions::log::{Batch, WriteContext};
+
+    let cuts = recordings();
+    let base = ink::native_apply(None, &[ink::native_changes(None, cuts[0]).unwrap()]).unwrap();
+    let mut f = Fixture::with_install("notebook", base.page(), cuts[1], None)?;
+    let root = f._temp.path().canonicalize()?;
+    let path = f.page();
+    let index = f.state.store.xochitl_dir.join(".tree");
+    fs::write(&index, tree(base.page()))?;
+    f.step(&mut Worker::default()).await?;
+    assert!(fs::read(&path)? == f.projection);
+
+    // Sign an edit as a distinct browser writer. Slot 1 of the recording
+    // owns the new stroke at clock 70. This binding cannot be recovered
+    // from an .rm file alone even if all of the visible ink survives.
+    let key = format!("{PAGE}/ink");
+    let shapes = format!("{PAGE}/overlay");
+    let binding = br#"{"shapes":[{"shapeId":"shape:remote","kind":"draw-native",
+        "props":{},"state":"live","x":0,"y":0,"rotation":0,"renderRevision":"r",
+        "version":{"ts":1,"actor":"browser"},"rendered":[{"partKey":"whole",
+        "contentHash":"r","items":[{"authorUuid":"f73f497f-57c1-9654-8ee4-6c07d9cb40fb","clock":70}]}]}]}"#;
+    let (pending, saves, installed, owned) = {
+        let mut log = f.book.journal.lock().unwrap();
+        let mut batch = Batch::default();
+        batch
+            .put(
+                key.clone(),
+                Some(f.projection.clone()),
+                Some(cuts[2].to_vec()),
+            )
+            .unwrap();
+        batch
+            .put(shapes.clone(), None, Some(binding.to_vec()))
+            .unwrap();
+        let ctx = WriteContext::new(&[9; 32], 1, (0, 0), 10, log.inventory().generation);
+        let edit = log.log().prepare(ctx, "edit", batch).unwrap();
+        log.receive(&edit.save, &edit.objects)?;
+        let inventory = log.inventory();
+        log.confirm(&inventory)?;
+        let delivery = log.delivery(WRITER, false)?.unwrap();
+        let installed = log.read(&delivery.source, &key)?.unwrap();
+        let owned = log.read(&delivery.source, &shapes)?.unwrap();
+        let visible: serde_json::Value = serde_json::from_slice(&owned)?;
+        assert_eq!(visible["shapes"][0]["shapeId"], "shape:remote");
+        assert_eq!(visible["shapes"][0]["rendered"][0]["items"][0]["clock"], 70);
+        let saves = log.ids().cloned().collect::<Vec<_>>();
+        assert_eq!(saves.last(), Some(&edit.save.commitment));
+        (delivery, saves, installed, owned)
+    };
+    let home = tempfile::tempdir()?;
+    let peer = || Journal::open(home.path(), vault());
+    let saved = with_next_pen(&installed);
+    let mut probe = ReloadProbe::start().await;
+    if fail_sync {
+        // After Weft's checked rename, the directory flush fails. We
+        // cannot report success. Exercise the surviving-new-name outcome
+        // with a later independently saved pen while .tree still names O.
+        f.state.dbus = probe.as_ref().map(ReloadProbe::bus);
+        let dir = path.parent().unwrap().to_owned();
+        let hook = move |at: &str| {
+            if at == "stage" {
+                crate::store::fail_directory_sync_once(&dir);
+            }
+        };
+        let error = delivery::EDIT_DURING_INSTALL
+            .scope(Box::new(hook), f.step(&mut Worker::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected asset directory sync failure");
+        drop(f.book);
+        assert!(fs::read(&path)? == installed);
+        let tmp = path.with_extension("rm.tmp");
+        let backup = path.with_extension("rm.backup");
+        fs::write(&tmp, &saved)?;
+        fs::rename(&path, &backup)?;
+        // The stock replacement uses two renames. Never interpret a gap
+        // between them as permission to redo R over the pending native save.
+        assert!(advance(&root, probe.as_ref().map(ReloadProbe::bus))
+            .await
+            .is_err());
+        assert!(!path.try_exists()?);
+        assert!(fs::read(&tmp)? == saved && fs::read(&backup)? == installed);
+        assert!(open(&root)?.delivery(WRITER, true)?.as_ref() == Some(&pending));
+        if let Some(bus) = &mut probe {
+            bus.silent().await;
+        }
+        finish_stock_save(&path)?;
+        assert_eq!(fs::read(&index)?, tree(&f.projection));
+    } else {
+        drop(f.book);
+        let point = if probe.is_some() {
+            "reload+pen"
+        } else {
+            "after-index+pen"
+        };
+        interrupt(&root, point, &[&format!("{DOC}/{PAGE}.rm")]).await?;
+        assert_eq!(fs::read(&index)?, tree(&installed));
+    }
+    assert!(fs::read(&path)? == saved);
+    {
+        let log = open(&root)?;
+        assert!(log.delivery(WRITER, true)?.as_ref() == Some(&pending));
+        assert!(log.ids().eq(&saves));
+        assert_eq!(log.read(&pending.source, &shapes)?, Some(owned.clone()));
+        let mut remote = peer()?;
+        resend(&log, &mut remote)?;
+        remote.confirm(&log.inventory())?;
+        assert_eq!(remote.read("", &key)?.as_ref(), Some(&installed));
+        assert_eq!(remote.read("", &shapes)?.as_ref(), Some(&owned));
+    }
+
+    // No relay, no confirmation and no prior process memory, twice.
+    let binding: serde_json::Value = serde_json::from_slice(&owned)?;
+    assert_eq!(
+        binding["shapes"][0]["rendered"][0]["items"],
+        serde_json::json!([{"authorUuid":"f73f497f-57c1-9654-8ee4-6c07d9cb40fb","clock":70}])
+    );
+    let mut saved_pen = None;
+    for _ in 0..2 {
+        advance(&root, probe.as_ref().map(ReloadProbe::bus)).await?;
+        if let Some(bus) = &mut probe {
+            bus.silent().await;
+        }
+        let log = open(&root)?;
+        assert!(log.delivery(WRITER, true)?.is_none());
+        assert!(!log.fully_confirmed());
+        assert!(log.ids().take(saves.len()).eq(&saves));
+        assert_eq!(log.ids().len(), saves.len() + 1);
+        let pen = log.ids().last().unwrap();
+        assert_eq!(&*saved_pen.get_or_insert_with(|| pen.clone()), pen);
+        assert_eq!(log.log().kind(pen), Some("tablet"));
+        for version in [pen.as_str(), ""] {
+            let page = log.read(version, &key)?.unwrap();
+            assert!(drawing(&page) == drawing(cuts[3]));
+            assert_recorded_ids(&page, false);
+            assert_eq!(log.read(version, &shapes)?.as_ref(), Some(&owned));
+        }
+        assert!(fs::read(&path)? == saved);
+        assert_eq!(fs::read(&index)?, tree(&saved));
+    }
+
+    // Withhold only the browser edit. A joined page can look correct
+    // even if the tablet re-signed clock 70 as well as its own clock 71.
+    {
+        let tablet = open(&root)?;
+        let home = tempfile::tempdir()?;
+        let mut lagging = Journal::open(home.path(), vault())?;
+        let (browser, prior) = saves.split_last().unwrap();
+        for id in prior {
+            let (row, objects) = tablet.package(id)?;
+            lagging.receive(&row, &objects)?;
+        }
+        let sample = drawing(&installed).pens.last().unwrap().0;
+        let has_remote = |page: &[u8]| page.windows(sample.len()).any(|v| v == sample);
+        assert!(has_remote(&saved) && !has_remote(&lagging.read("", &key)?.unwrap()));
+        let (pen, objects) = tablet.package(saved_pen.as_ref().unwrap())?;
+        lagging.receive(&pen, &objects)?;
+        assert!(!lagging.contains(browser));
+        match lagging.read("", &key) {
+            Ok(Some(page)) => assert!(!has_remote(&page), "pen re-published the browser stroke"),
+            // An unresolved left link to the missing stroke is legitimate.
+            _ => assert!(lagging.pending_keys().contains(&key)),
+        }
+        let (row, objects) = tablet.package(browser)?;
+        lagging.receive(&row, &objects)?;
+        let page = lagging.read("", &key)?.unwrap();
+        assert!(drawing(&page) == drawing(cuts[3]));
+        assert_recorded_ids(&page, false);
+        assert_eq!(lagging.read("", &shapes)?.as_ref(), Some(&owned));
+    }
+
+    // Deliberately replay every signed row in both directions, including
+    // rows already received. First deliver the offline pen, then have the
+    // peer erase only the browser stroke to which the pen is linked.
+    let mut visible = drawing(cuts[3]);
+    for erase in [false, true] {
+        if erase {
+            let mut remote = peer()?;
+            let editor = "03".repeat(16);
+            remote.attach(&editor, Provenance::Editor, Some(&remote.inventory().tag))?;
+            let page = remote.read("", &key)?.unwrap();
+            let erased = erase_remote_line(&page);
+            visible.pens.remove(visible.pens.len() - 2);
+            assert!(drawing(&erased) == visible);
+            remote.capture(&editor, [Ok((key.clone(), erased))], || Ok(()))?;
+        }
+        for retry in [false, true] {
+            {
+                let mut tablet = open(&root)?;
+                let mut remote = peer()?;
+                let before = (tablet.progress(), remote.progress());
+                resend(&tablet, &mut remote)?;
+                resend(&remote, &mut tablet)?;
+                tablet.confirm(&remote.inventory())?;
+                remote.confirm(&tablet.inventory())?;
+                if retry {
+                    assert_eq!((tablet.progress(), remote.progress()), before);
+                }
+            }
+            advance(&root, probe.as_ref().map(ReloadProbe::bus)).await?;
+            if let Some(bus) = &mut probe {
+                if erase && !retry {
+                    bus.expect(DOC, &[&format!("{DOC}/{PAGE}.rm")]).await;
+                } else {
+                    bus.silent().await;
+                }
+            }
+            let tablet = open(&root)?;
+            let remote = peer()?;
+            assert!(tablet.ids().eq(remote.ids()));
+            assert_eq!(tablet.ids().len(), saves.len() + 1 + usize::from(erase));
+            assert_eq!(tablet.ids().nth(saves.len()), saved_pen.as_ref());
+            assert!(!tablet.needs_install(WRITER));
+            let page = fs::read(&path)?;
+            assert!(drawing(&page) == visible);
+            assert_recorded_ids(&page, erase);
+            assert_eq!(fs::read(&index)?, tree(&page));
+            for journal in [&tablet, &remote] {
+                assert!(journal.fully_confirmed() && journal.pending_keys().is_empty());
+                assert_eq!(journal.read("", &key)?.as_ref(), Some(&page));
+                let current = journal.read("", &shapes)?.unwrap();
+                if erase {
+                    let overlay: serde_json::Value = serde_json::from_slice(&current)?;
+                    assert_eq!(overlay["shapes"], serde_json::json!([]));
+                    assert_eq!(
+                        overlay["tombstones"]["shape:remote"],
+                        serde_json::json!({"ts":1,"actor":"browser"})
+                    );
+                } else {
+                    assert_eq!(current, owned);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resend(from: &Journal, to: &mut Journal) -> io::Result<()> {
+    for id in from.ids() {
+        let (save, objects) = from.package(id)?;
+        to.receive(&save, &objects)?;
+    }
+    Ok(())
+}
+
+// The pen at clock 71 still links to 70. Replace only 70's live payload
+// by a one-clock tombstone, preserving the original three links and layer.
+fn erase_remote_line(page: &[u8]) -> Vec<u8> {
+    let mut frames = page.strip_prefix(codec::HEADER).unwrap();
+    let mut out = codec::HEADER.to_vec();
+    while !frames.is_empty() {
+        let before = frames;
+        let frame = codec::read_frame(&mut frames).unwrap();
+        let row = frame.payload;
+        if frame.header[3] == 5 && row[5] == 70 {
+            assert_eq!((row[3], row[12], row[17]), (0x2f, 0x54, 0x6c));
+            out.extend(17u32.to_le_bytes());
+            out.extend(frame.header);
+            out.extend(&row[..13]);
+            out.extend(1u32.to_le_bytes());
+        } else {
+            out.extend(&before[..before.len() - frames.len()]);
+        }
+    }
+    out
 }
