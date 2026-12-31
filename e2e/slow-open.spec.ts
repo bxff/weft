@@ -7,7 +7,6 @@ import { buffer } from 'node:stream/consumers'
 import { setTimeout as wait } from 'node:timers/promises'
 import { expect, type Page, type Request } from '@playwright/test'
 import { button, canvas, createItem, createLibrary, expectPagePhoto, login, openNotebook, test, unlock } from './notebook'
-import { relayLink } from './relay-link'
 import { commit, directoryId, notebookAppend } from './v3'
 
 test.use({ trace: 'off', video: 'off', screenshot: 'off' })
@@ -42,10 +41,10 @@ test('a cold browser opens a single encrypted save that takes over 20 seconds to
     async ({ browser, browserName, baseURL }) => {
         test.skip(browserName !== 'chromium', 'Chromium supports clipboard read/write grants in Playwright')
         test.setTimeout(90_000)
-        const link = await relayLink(baseURL!)
-        const options = { baseURL: link.origin, serviceWorkers: 'block' } as const
+        const options = { baseURL, serviceWorkers: 'block' } as const
         const page = await browser.newPage(options)
         const peer = await browser.newPage(options)
+        let link: Awaited<ReturnType<typeof paceSave>> | undefined
         try {
             const code = await createLibrary(page)
             await createItem(page, 'Slow ink')
@@ -63,21 +62,26 @@ test('a cold browser opens a single encrypted save that takes over 20 seconds to
             const surface = (await canvas(page).boundingBox())!
             await page.mouse.move(surface.x + surface.width / 2, surface.y + surface.height / 2)
             const saved = page.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok())
+            const uploads: Request[] = []
+            page.on('request', request => { if (request.method() === 'PUT') uploads.push(request) })
             await page.keyboard.press('ControlOrMeta+v')
             const read = (await saved).url().replace(/append$/, 'read')
+            const objects = uploads.filter(r => r.url().startsWith(new URL('objects/', read).href))
+            expect(objects.length).toBeLessThanOrEqual(1)
+            const drawing = objects[0]
             await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
             const original = await nativePage(page)
 
             await peer.bringToFront()
-            // Shape the real TCP link only as the notebook request leaves
-            // the browser, after login and the initial library download.
+            // The original writer sent the drawing inline. A compact save
+            // references a sealed object instead. Pace the actual payload.
             const reads: Request[] = []
-            await peer.route(read, route => {
-                reads.push(route.request())
-                link.shape(80, 200)
-                return route.continue()
+            peer.on('request', request => {
+                if (request.url() === read) reads.push(request)
             })
-            peer.on('requestfinished', request => { if (request.url() === read) link.shape(0, Infinity) })
+            const payloadUrl = drawing?.url() ?? read
+            const download = peer.waitForRequest(request => request.url() === payloadUrl)
+            link = await paceSave(peer, new URL(payloadUrl), false, 'drawing')
             await coldOpen(peer, code, 'Slow ink')
             const error = peer.getByRole('alert')
             await expect(canvas(peer).or(error).first()).toBeVisible({ timeout: 55_000 })
@@ -88,19 +92,24 @@ test('a cold browser opens a single encrypted save that takes over 20 seconds to
             await expect(ink.first()).toBeVisible()
             expect((await nativePage(peer)).equals(original)).toBe(true)
             expect(reads.length).toBe(1)
-            const { responseStart, responseEnd } = reads[0]!.timing()
+            expect(link.saves).toHaveLength(1)
+            const payload = link.saves[0]!
+            expect(payload.state).toBe('finished')
+            if (drawing) expect(payload.bytes).toBe(drawing.postDataBuffer()!.length)
+            expect(payload.chunks.at(-1)!).toBeGreaterThan(20_000)
+            const { responseStart, responseEnd } = (await download).timing()
             expect(responseStart).toBeGreaterThanOrEqual(0)
             expect(responseEnd - responseStart).toBeGreaterThan(20_000)
         } finally {
             await Promise.all([page.close(), peer.close()])
-            await link.close()
+            link?.close()
         }
     })
 
 // Playwright's route.fulfill buffers the entire body. Forward the actual
 // signed relay response over HTTP so fetch observes each arrival separately.
 const chunk = 8 << 10
-async function paceSave(page: Page, url: URL, stall: boolean) {
+async function paceSave(page: Page, url: URL, stall: boolean, kind: 'save' | 'drawing' = 'save') {
     const saves: { inline: boolean; bytes: number; chunks: number[]; state: string }[] = []
     const server = createServer((incoming, outgoing) => {
         const stop = new AbortController()
@@ -109,14 +118,15 @@ async function paceSave(page: Page, url: URL, stall: boolean) {
             const forward = async () => {
                 const raw = await buffer(response)
                 if (response.statusCode !== 200 || raw.length <= chunk) return outgoing.end(raw)
-                const body = JSON.parse(raw.toString())
-                const save = { inline: !!body.page?.saves?.length, bytes: raw.length, chunks: [] as number[], state: 'sending' }
+                const inline = kind === 'save' && !!JSON.parse(raw.toString()).page?.saves?.length
+                const save = { inline, bytes: raw.length, chunks: [] as number[], state: 'sending' }
                 saves.push(save)
                 const start = performance.now()
                 outgoing.once('close', () => { if (!outgoing.writableEnded) save.state = 'aborted' })
-                for (let offset = 0; offset < raw.length; offset += chunk) {
-                    if (offset) await wait(12_000, undefined, { signal: stop.signal })
-                    outgoing.write(raw.subarray(offset, offset + chunk))
+                const stride = kind === 'drawing' ? Math.ceil(raw.length / 4) : chunk
+                for (let offset = 0; offset < raw.length; offset += stride) {
+                    if (offset) await wait(kind === 'drawing' ? 8_000 : 12_000, undefined, { signal: stop.signal })
+                    outgoing.write(raw.subarray(offset, offset + stride))
                     save.chunks.push(performance.now() - start)
                     if (stall) return
                 }
