@@ -7,6 +7,91 @@ const PAGE: &str = "00000000-1111-2222-3333-444444444445";
 const INSTALLED: &[u8] = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
 const DIVERGED: &[u8] = include_bytes!("../../../../../fixtures/ferrari-text-sizes-numbered.rm");
 
+tokio::task_local! {
+    pub(super) static BEFORE_JOURNAL: Arc<tokio::sync::Notify>;
+    pub(super) static BEFORE_INDEX: Arc<tokio::sync::Notify>;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_journals_dont_consume_the_reader_budget() -> io::Result<()> {
+    use std::{process::Command, sync::mpsc};
+    const CHILD: &str = "WEFT_PRIVATE_INPUT_TEST";
+    // Isolate the process-wide semaphore from all other parallel tests.
+    let Some(done) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir()?;
+        let done = dir.path().join("done");
+        let status = Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg("encrypted::worker::tests::blocked_journals_dont_consume_the_reader_budget")
+            .arg("--nocapture")
+            .env(CHILD, &done)
+            .status()?;
+        assert!(status.success());
+        assert_eq!(fs::read(done)?, b"done");
+        return Ok(());
+    };
+    let a = Fixture::new()?;
+    let mut b = Fixture::new()?;
+    let mut active = Fixture::new()?;
+    let history = a.book.journal.clone();
+    let index = Arc::new(Mutex::new(None));
+    b.book.indexed = Some(index.clone());
+    let (held_tx, held) = mpsc::channel();
+    let (release, end) = mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _history = history.lock().unwrap();
+        let _index = index.lock().unwrap();
+        held_tx.send(()).unwrap();
+        let _ = end.recv_timeout(Duration::from_secs(30));
+    });
+    held.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut blocked = Vec::new();
+    for (mut f, gate) in [(a, &BEFORE_JOURNAL), (b, &BEFORE_INDEX)] {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        blocked.push(tokio::spawn(gate.scope(entered.clone(), async move {
+            let mut worker = Worker::default();
+            f.step(&mut worker).await?;
+            assert_eq!(fs::read(f.page())?, f.projection);
+            Ok::<_, io::Error>(())
+        })));
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+    }
+    let slots = relay::SCANS.available_permits();
+    let mut worker = Worker::default();
+    // Poll the third real worker even on the old implementation. A
+    // parked input with no available slot cannot run until release.
+    let passed = tokio::select! {
+        biased;
+        result = active.step(&mut worker) => result.is_ok(),
+        _ = std::future::ready(()), if slots == 0 => false,
+        _ = tokio::time::sleep(Duration::from_secs(10)) => false,
+    };
+    let complete = fs::read(active.page())? == active.projection;
+    let remaining = relay::SCANS.available_permits();
+    let waiting = blocked.iter().all(|job| !job.is_finished());
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    for task in blocked {
+        task.await.unwrap()?;
+    }
+    assert_eq!(
+        slots, 2,
+        "both workers were still waiting for private state"
+    );
+    assert_eq!(remaining, 2, "both private locks are still held");
+    assert!(passed && complete && waiting);
+    assert!(active
+        .book
+        .journal
+        .lock()
+        .unwrap()
+        .delivery(&active.writer, true)?
+        .is_none());
+    fs::write(PathBuf::from(done), b"done")
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     book: Notebook,
