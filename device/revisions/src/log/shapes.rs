@@ -178,8 +178,8 @@ pub(super) struct Projection {
     pub bytes: Vec<u8>,
     pub claims: BTreeMap<Portable, usize>,
     // Offsets originate only from this projection's own canonical serializer.
-    // A first pure addition checks the exact prior sheet once; subsequent
-    // additions preserve certified rows and check their new serialized slices.
+    // Each update keeps the certified slices for unchanged bindings. Only
+    // changed rows need decoding once the original sheet has been checked.
     // This proves only overlay structure, not native validity.
     #[cfg(unix)]
     rows: Option<Vec<std::ops::Range<usize>>>,
@@ -510,16 +510,14 @@ struct Binding {
     alternatives: Vec<Shape>,
 }
 
-// The fast path is restricted to uncomplicated live rows. The ordinary
+// The fast path is restricted to rows without native placements. The ordinary
 // serializer, binding recovery and historical selection handle all other cases.
 #[cfg(unix)]
 impl Binding {
     fn simple(&self) -> bool {
         let data = &self.current.data;
         self.alternatives.is_empty()
-            && data["state"] == "live"
-            && data["kind"] != "arrow"
-            && data["kind"] != "group"
+            && !self.current.has_native_placements()
             && data.get("shapeId").is_none()
             && data.get("props").is_none()
             && plain(data, 8)
@@ -554,6 +552,7 @@ enum Row<'a> {
 #[cfg(unix)]
 fn sheet<'a>(
     rows: impl ExactSizeIterator<Item = Row<'a>>,
+    tombstones: &BTreeMap<String, Value>,
     capacity: usize,
 ) -> Option<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
     use std::io::{self, Write};
@@ -606,7 +605,17 @@ fn sheet<'a>(
         }
         spans.push(start..bytes.0.len());
     }
-    bytes.write_all(b"]}").ok()?;
+    bytes.write_all(b"]").ok()?;
+    if !tombstones.is_empty() {
+        // Record::deletion checked each stamp in isolation. Only reuse
+        // shallow, ordinary JSON that also fits at its final nesting depth.
+        if !tombstones.values().all(|v| version(v) && plain(v, 8)) {
+            return None;
+        }
+        bytes.write_all(br#","tombstones":"#).ok()?;
+        serde_json::to_writer(&mut bytes, tombstones).ok()?;
+    }
+    bytes.write_all(b"}").ok()?;
     Some((bytes.0, spans))
 }
 
@@ -616,58 +625,34 @@ impl Projection {
         self.checked_rows && self.rows.is_some()
     }
 
-    // A directly selected, pure addition cannot change any old row. The
-    // caller still validates the newly assembled projection against the
-    // actual native page before setting the current overlay proof.
-    fn inserted(mut old: Self, drawing: &Drawing, update: &Update) -> Option<Self> {
+    // The selected prior drawing and its spans have identical BTreeMap
+    // order. Mark touched rows before edit can remove or reorder them.
+    fn invalidate(&mut self, drawing: &Drawing, update: &Update) {
+        if let Some(rows) = &mut self.rows {
+            debug_assert_eq!(rows.len(), drawing.bindings.len());
+            for (id, span) in drawing.bindings.keys().zip(rows) {
+                if update.edits.contains_key(id) {
+                    *span = 0..0;
+                }
+            }
+        }
+    }
+
+    // Unchanged bindings retain their exact bytes and layer. A changed
+    // binding must come from the resolved drawing, not the wire record
+    // (a stale edit may be ignored, merged or superseded). The caller
+    // still proves native ownership against the selected page.
+    fn updated(mut old: Self, drawing: &Drawing, update: &Update) -> Option<Self> {
         let n = drawing.bindings.len();
-        if update.force
-            || update.edits.is_empty()
-            || update.edits.values().any(|(prior, next)| {
-                prior.shape.is_some()
-                    || prior.deleted.is_some()
-                    || next.shape.is_none()
-                    || next.deleted.is_some()
-            })
-            || !drawing.tombstones.is_empty()
-            || !drawing.obsolete.0.is_empty()
-            || !old.obsolete.0.is_empty()
-            || n != old.layers.len().checked_add(update.edits.len())?
-            || n > MAX_ROWS
-        {
+        if update.force || update.edits.is_empty() || n > MAX_ROWS {
             return None;
         }
         let ranges = old.rows.take()?;
         if ranges.len() != old.layers.len() {
             return None;
         }
-        let mut positions = Vec::with_capacity(old.layers.len());
-        let mut prior = ranges.into_iter().zip(std::mem::take(&mut old.layers));
-        let mut rows = Vec::with_capacity(n);
-        old.layers.reserve(n);
-        for (at, (id, b)) in drawing.bindings.iter().enumerate() {
-            if update.edits.contains_key(id) {
-                if !b.simple() {
-                    return None;
-                }
-                rows.push(Row::Added(&b.current));
-                old.layers.push(b.current.layer());
-            } else {
-                let (raw, layer) = prior.next()?;
-                rows.push(Row::Existing(old.bytes.get(raw)?));
-                old.layers.push(layer);
-                positions.push(at);
-            }
-        }
-        if prior.next().is_some() {
-            return None;
-        }
-        for owner in old.claims.values_mut() {
-            *owner = *positions.get(*owner)?;
-        }
-        let previous_claims = old.claims.len();
         // No certification work on ordinary cold, historical or native-only
-        // materialization. Pay for the old sheet only when extending it.
+        // materialization. Pay for the old sheet only when updating it.
         if !old.checked_rows {
             #[cfg(test)]
             tests::SHEET_CHECKS.set(tests::SHEET_CHECKS.get() + 1);
@@ -675,11 +660,47 @@ impl Projection {
             if !crate::overlay::checked_bound_overlay(&old.bytes, |p| {
                 checked += 1;
                 old.claims.contains_key(&p)
-            }) || checked != previous_claims
+            }) || checked != old.claims.len()
             {
                 return None;
             }
         }
+        let mut positions = vec![None; ranges.len()];
+        let mut prior = ranges
+            .into_iter()
+            .zip(std::mem::take(&mut old.layers))
+            .enumerate()
+            .filter(|(_, (span, _))| !span.is_empty());
+        let mut rows = Vec::with_capacity(n);
+        old.layers.reserve(n);
+        for (at, (id, b)) in drawing.bindings.iter().enumerate() {
+            if update.edits.contains_key(id) {
+                if !b.simple() || b.current.id != *id {
+                    return None;
+                }
+                rows.push(Row::Added(&b.current));
+                old.layers.push(b.current.layer());
+            } else {
+                let (before, (raw, layer)) = prior.next()?;
+                rows.push(Row::Existing(old.bytes.get(raw)?));
+                old.layers.push(layer);
+                positions[before] = Some(at);
+            }
+        }
+        if prior.next().is_some() {
+            return None;
+        }
+        // Release all affected owners together, including deletions.
+        // Otherwise a valid multi-row swap could appear to double-claim.
+        old.claims.retain(|_, owner| {
+            if let Some(at) = positions[*owner] {
+                *owner = at;
+                true
+            } else {
+                false
+            }
+        });
+        let previous_claims = old.claims.len();
         for (at, row) in rows.iter().enumerate() {
             if let Row::Added(s) = row {
                 s.projections(|p| old.claims.insert(p, at).is_none())?;
@@ -688,7 +709,7 @@ impl Projection {
         if old.claims.len() > 32768 {
             return None;
         }
-        let (bytes, ranges) = sheet(rows.into_iter(), old.bytes.len())?;
+        let (bytes, ranges) = sheet(rows.into_iter(), &drawing.tombstones, old.bytes.len())?;
         let mut checked = 0;
         for (at, id) in drawing.bindings.keys().enumerate() {
             if update.edits.contains_key(id)
@@ -704,6 +725,12 @@ impl Projection {
         // is bound to that exact row. Count equality rules out missing ones.
         if checked != old.claims.len() - previous_claims {
             return None;
+        }
+        old.obsolete = drawing.obsolete.clone();
+        if !old.obsolete.0.is_empty() {
+            for id in old.claims.keys() {
+                old.obsolete.remove(id);
+            }
         }
         old.bytes = bytes;
         old.rows = Some(ranges);
@@ -870,15 +897,10 @@ impl Cache {
                 Change::Remove => replay.drawing = Drawing::default(),
                 Change::Shapes(update) => {
                     #[cfg(unix)]
-                    let additions = !update.force
-                        && !update.edits.is_empty()
-                        && update.edits.iter().all(|(id, (prior, next))| {
-                            !replay.drawing.bindings.contains_key(id)
-                                && prior.shape.is_none()
-                                && prior.deleted.is_none()
-                                && next.shape.is_some()
-                                && next.deleted.is_none()
-                        });
+                    let prior = _prior.filter(|_| suffix.peek().is_none()).map(|mut flat| {
+                        flat.invalidate(&replay.drawing, update);
+                        flat
+                    });
                     for (id, (prior, next)) in &update.edits {
                         replay.drawing.edit(
                             id,
@@ -892,9 +914,8 @@ impl Cache {
                     // Only one new visible suffix is eligible. Never materialize
                     // every intermediate save in a backlog.
                     #[cfg(unix)]
-                    if additions && suffix.peek().is_none() {
-                        replay.flat =
-                            _prior.and_then(|p| Projection::inserted(p, &replay.drawing, update));
+                    if let Some(p) = prior {
+                        replay.flat = Projection::updated(p, &replay.drawing, update);
                     }
                 }
                 _ => return Err(INVALID),
@@ -1077,7 +1098,7 @@ impl Drawing {
         let mut layers = vec![];
         let mut origins = None;
         #[cfg(unix)]
-        let mut simple = self.tombstones.is_empty() && self.obsolete.0.is_empty();
+        let mut simple = true;
         for (id, binding) in &self.bindings {
             let mut shape = Cow::Borrowed(&binding.current);
             #[cfg(unix)]
@@ -1139,7 +1160,7 @@ impl Drawing {
         };
         #[cfg(unix)]
         let (bytes, ranges) = if simple && !owners.is_empty() {
-            match sheet(rows.iter().map(|s| Row::Added(s)), 0) {
+            match sheet(rows.iter().map(|s| Row::Added(s)), &tombstones, 0) {
                 Some((bytes, ranges)) => (bytes, Some(ranges)),
                 None => (encode()?, None),
             }

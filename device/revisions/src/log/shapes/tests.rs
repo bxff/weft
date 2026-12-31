@@ -171,6 +171,52 @@ fn resolved_overlay_proof_reuses_the_exact_warm_native_projection() -> std::io::
 
 #[cfg(unix)]
 #[test]
+fn a_live_native_placement_skips_the_prior_sheet_certificate() -> std::io::Result<()> {
+    for kind in ["arrow", "group"] {
+        let (mut writer, seed, ink, label) = setup("a");
+        let current = page(&ink, &[], &[(17, None)]);
+        let prior = suffix_claim(&label, "shape:second", 15);
+        let first = concurrent(&writer, 2, 20, &ink, Some(&current), &label, Some(&prior));
+        accept(&mut writer, &first);
+        let mut next = prior.clone();
+        let mut link = drawing("", &[], 30)["shapes"][0].take();
+        link["shapeId"] = "shape:link".into();
+        link["kind"] = kind.into();
+        let pen = json!({"authorUuid":AUTHOR,"clock":16});
+        if kind == "arrow" {
+            link["inkTargets"] = json!([{"shapeId":"shape:ink","item":pen}]);
+        } else {
+            link["inkChildren"] = json!([{"shapeId":"shape:ink","index":"a1","item":pen}]);
+        }
+        next["shapes"].as_array_mut().unwrap().push(link);
+        let second = concurrent(&writer, 3, 30, &current, None, &prior, Some(&next));
+        accept(&mut writer, &second);
+        let mut style = next.clone();
+        style["shapes"][0]["opacity"] = json!(0.25);
+        style["shapes"][0]["opacityVersion"] = json!({"actor":"web","ts":40});
+        let third = concurrent(&writer, 4, 40, &current, None, &next, Some(&style));
+        let dir = tempfile::tempdir()?;
+        let mut j = crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap())?;
+        for p in [&seed, &first, &second] {
+            j.receive(&p.save, &p.objects)?;
+            assert!(j.pending_keys().is_empty());
+        }
+        // The retained page has a placement, so trying the exact same old
+        // bytes again as a placement-free sheet can never prove anything.
+        SHEET_CHECKS.set(0);
+        j.receive(&third.save, &third.objects)?;
+        assert!(j.pending_keys().is_empty());
+        assert_eq!(SHEET_CHECKS.get(), 0, "{kind}");
+        j.check_page("", AUTHOR)?;
+        let shown: Value = serde_json::from_slice(&read(j.log(), OVERLAY)).unwrap();
+        assert_eq!(shown["shapes"][0]["opacity"], 0.25);
+        assert_eq!(shown["shapes"][1], next["shapes"][2]);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn paper_replacement_discards_the_current_overlay_proof() -> std::io::Result<()> {
     let (mut base, seed, ink, overlay) = setup("abc");
     let more = page(&ink, &[], &[(17, None)]);
@@ -214,7 +260,20 @@ fn live_claims_do_not_release_an_invalid_arrow_or_missing_placement() -> std::io
     let ink = more;
     // Keep the label bound to its real line throughout. Change only a link
     // that isn't a rendered line claim, then compare the warm and cold page.
-    for case in ["valid", "bad-link", "missing-target"] {
+    for (case, valid, placement) in [
+        ("valid", true, false),
+        ("two-links", true, false),
+        ("dangling", true, false),
+        ("non-array", true, false),
+        ("empty", true, false),
+        ("bad-link", false, false),
+        ("bad-second", false, false),
+        ("no-to-id", false, false),
+        ("missing-target", false, true),
+        ("live-target", true, true),
+        ("missing-child", false, true),
+        ("live-child", true, true),
+    ] {
         let mut edited = overlay.clone();
         let mut arrow = json!({
             "shapeId": "shape:arrow", "kind": "arrow", "state": "live",
@@ -222,13 +281,27 @@ fn live_claims_do_not_release_an_invalid_arrow_or_missing_placement() -> std::io
             "version": {"ts": 11, "actor": "web"},
             "props": {"weftArrowLinks": [{"toId": "shape:label"}]}
         });
-        if case == "bad-link" {
-            arrow["props"]["weftArrowLinks"][0]["toId"] = json!(42);
+        let links = &mut arrow["props"]["weftArrowLinks"];
+        match case {
+            "two-links" => *links = json!([{"toId":"shape:label"},{"toId":"shape:other"}]),
+            "dangling" => *links = json!([{"toId":"shape:elsewhere"}]),
+            "non-array" => *links = json!({"toId":1}),
+            "empty" => *links = json!([]),
+            "bad-link" => links[0]["toId"] = json!(42),
+            "bad-second" => *links = json!([{"toId":"shape:label"},{"toId":[]}]),
+            "no-to-id" => *links = json!([{}]),
+            _ => {}
         }
-        if case == "missing-target" {
-            arrow["inkTargets"] = json!([{
-                "shapeId": "shape:lost", "item": {"authorUuid": AUTHOR, "clock": 88}
-            }]);
+        if placement {
+            let clock = if valid { 16 } else { 88 };
+            let item = json!({"authorUuid":AUTHOR,"clock":clock});
+            if case.ends_with("child") {
+                arrow["kind"] = "group".into();
+                arrow["props"] = json!({});
+                arrow["inkChildren"] = json!([{"shapeId":"shape:loose","index":"a2","item":item}]);
+            } else {
+                arrow["inkTargets"] = json!([{"shapeId":"shape:loose","item":item}]);
+            }
         }
         edited["shapes"].as_array_mut().unwrap().push(arrow);
         let change = concurrent(&base, 2, 20, &ink, None, &overlay, Some(&edited));
@@ -242,14 +315,27 @@ fn live_claims_do_not_release_an_invalid_arrow_or_missing_placement() -> std::io
         j.receive(&change.save, &change.objects)?;
         let check = |j: &crate::Journal| {
             assert!(j.log().pending().is_empty(), "{case}");
-            assert!(!j.log().checked_current_overlay(OVERLAY), "{case}");
-            assert_eq!(j.pending_keys().contains(INK), case != "valid", "{case}");
+            let native = read(j.log(), INK);
+            let sheet = read(j.log(), OVERLAY);
+            let ordinary = crate::overlay::reconcile_overlay(&native, &native, &sheet);
+            assert_eq!(
+                ordinary.as_deref() == Some(sheet.as_slice()),
+                valid,
+                "{case}"
+            );
+            assert_eq!(
+                j.log().checked_current_overlay(OVERLAY),
+                valid && !placement,
+                "{case}"
+            );
+            assert_eq!(j.pending_keys().contains(INK), !valid, "{case}");
             ink::LINE_PROJECTIONS.set(0);
-            assert_eq!(j.check_page("", AUTHOR).is_ok(), case == "valid", "{case}");
-            if case == "valid" {
-                assert_eq!(ink::LINE_PROJECTIONS.get(), 1);
+            assert_eq!(j.check_page("", AUTHOR).is_ok(), valid, "{case}");
+            if valid && !placement {
+                assert_eq!(ink::LINE_PROJECTIONS.get(), 0, "{case}");
             }
-            assert_eq!(read(j.log(), INK), read(&base, INK));
+            assert_eq!(native, read(&base, INK));
+            assert_eq!(read(j.log(), OVERLAY), sheet);
         };
         check(&j);
         drop(j);
@@ -434,8 +520,12 @@ fn only_one_warm_redraw_is_projected_between_reads() {
     accept(&mut book, &one);
     accept(&mut book, &two);
     assert_eq!(FINISHES.get(), 1);
+    #[cfg(unix)]
+    ROW_WRITES.set(0);
     let visible = read(&book, OVERLAY);
-    assert_eq!(FINISHES.get(), 2);
+    assert_eq!(FINISHES.get(), if cfg!(unix) { 1 } else { 2 });
+    #[cfg(unix)]
+    assert_eq!(ROW_WRITES.get(), 1, "only the last changed row");
     assert_eq!(visible, read(&cold, OVERLAY));
 }
 
@@ -520,8 +610,10 @@ fn later_rank_without_the_displayed_edit_waits_for_normal_replay() {
     FINISHES.set(0);
     accept(&mut book, &two);
     assert_eq!(FINISHES.get(), 0);
+    EDITS.set(0);
     let actual: Value = serde_json::from_slice(&read(&book, OVERLAY)).unwrap();
-    assert_eq!(FINISHES.get(), 1);
+    assert_eq!(EDITS.get(), 1, "the concurrent edit must still be resolved");
+    assert_eq!(FINISHES.get(), usize::from(!cfg!(unix)));
     assert_eq!(actual["shapes"][0]["opacity"], json!(0.125));
     assert_eq!(actual["shapes"][0]["browserIndex"], json!("b1"));
 }
@@ -1064,6 +1156,73 @@ fn raw_browser_props_require_valid_unicode() {
     assert!(valid(r#""\uD800\uDC00""#));
 }
 
+#[cfg(unix)]
+#[test]
+fn individual_signed_rows_can_exceed_the_sheet_depth_once_assembled() -> std::io::Result<()> {
+    let (mut writer, seed, ink, initial) = setup("a");
+    let next = page(&ink, &[], &[(17, None)]);
+    let advance = concurrent(&writer, 2, 20, &ink, Some(&next), &initial, None);
+    accept(&mut writer, &advance);
+
+    for tombstone in [true, false] {
+        for depth in [3, 126] {
+            let valid = depth == 3;
+            let nested = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+            let key = "shape:added";
+            let mut row = Record::default();
+            if tombstone {
+                row.deleted = Some(format!(r#"{{"ts":30,"actor":"web","extra":{nested}}}"#));
+            } else {
+                let mut shape = drawing("x", &[15], 30)["shapes"][0].take();
+                shape["shapeId"] = key.into();
+                let raw = shape.to_string();
+                row.shape = Some(format!(r#"{{"extra":{nested},{}"#, &raw[1..]));
+            }
+            // An older writer can supply the field directly. Its signed
+            // record is readable alone, two levels shallower than the sheet.
+            let update = Update {
+                force: false,
+                edits: BTreeMap::from([(key.into(), (Record::default(), row))]),
+            };
+            update.validate().unwrap();
+            let mut batch = Batch::default();
+            batch
+                .captured_ink
+                .insert(OVERLAY.into(), Change::Shapes(update));
+            let edit = save(&writer, 3, 30, batch);
+            let dir = tempfile::tempdir()?;
+            let open = || crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
+            let mut j = open()?;
+            for p in [&seed, &advance] {
+                j.receive(&p.save, &p.objects)?;
+            }
+            assert!(j.pending_keys().is_empty());
+            assert!(j.log().checked_current_overlay(OVERLAY));
+            j.receive(&edit.save, &edit.objects)?;
+            let check = |j: &crate::Journal| {
+                assert_eq!(j.pending_keys().contains(INK), !valid);
+                assert_eq!(j.check_page("", AUTHOR).is_ok(), valid);
+                assert_eq!(read(j.log(), INK), read(&writer, INK));
+                if !valid {
+                    assert!(!j.log().checked_current_overlay(OVERLAY));
+                }
+                let sheet = read(j.log(), OVERLAY);
+                let page = Overlay::read(Some(&sheet));
+                assert_eq!(page.is_some(), valid);
+                if valid {
+                    let page = page.unwrap();
+                    assert_eq!(page.tombstones.contains_key(key), tombstone);
+                    assert_eq!(page.shapes.iter().any(|s| s.id == key), !tombstone);
+                }
+            };
+            check(&j);
+            drop(j);
+            check(&open()?);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn archived_label_cannot_claim_a_main_stroke() {
     let derive = |archived: bool, erase: u8| {
@@ -1436,6 +1595,136 @@ fn suffix_claim(before: &Value, id: &str, clock: u8) -> Value {
 
 #[cfg(unix)]
 #[test]
+fn arrow_target_move_release_and_late_redraw_preserve_the_exact_native_page() -> std::io::Result<()>
+{
+    let (mut writer, seed, ink, label) = setup("a");
+    let mut linked = suffix_claim(&label, "shape:arrow", 15);
+    let arrow = &mut linked["shapes"][1];
+    arrow["kind"] = "arrow".into();
+    arrow["props"] = json!({"weftArrowLinks":[{"toId":"shape:label"}]});
+    let added = page(&ink, &[], &[(17, None)]);
+    let link = concurrent(&writer, 2, 20, &ink, Some(&added), &label, Some(&linked));
+    accept(&mut writer, &link);
+    let before = read(&writer, INK);
+    let sheet = read(&writer, OVERLAY);
+    let linked: Value = serde_json::from_slice(&sheet).unwrap();
+    let after = translated(&before, 14, 41, 256.);
+    let expected = crate::overlay::reconcile_overlay(&before, &after, &sheet).unwrap();
+    let moved = concurrent(&writer, 3, 30, &before, Some(&after), &linked, None);
+    accept(&mut writer, &moved);
+    let native = read(&writer, INK);
+    let prior: Value = serde_json::from_slice(&read(&writer, OVERLAY)).unwrap();
+    let expected: Value = serde_json::from_slice(&expected).unwrap();
+    assert_eq!(prior["shapes"], expected["shapes"]);
+    assert_eq!(prior["shapes"][1]["state"], "detached");
+    assert_eq!(prior["shapes"][1]["x"], 0);
+    assert_eq!(prior["shapes"][1]["rendered"][0]["items"][0]["clock"], 41);
+    let mut kept = prior.clone();
+    kept["shapes"].as_array_mut().unwrap().remove(1);
+    kept["tombstones"] = json!({"shape:label":{"ts":40,"actor":"web"}});
+    let release = concurrent(&writer, 4, 40, &native, None, &prior, Some(&kept));
+    // A different writer redrew the prior lifetime. Retire only 42, leaving
+    // the released target at 41 as native ink and the arrow itself at 15.
+    let mut stale = prior.clone();
+    stale["shapes"][1] = drawing("x", &[42], 50)["shapes"][0].take();
+    let late = concurrent(
+        &writer,
+        5,
+        50,
+        &native,
+        Some(&page(&native, &[], &[(42, None)])),
+        &prior,
+        Some(&stale),
+    );
+    accept(&mut writer, &release);
+    accept(&mut writer, &late);
+    let native = read(&writer, INK);
+    let mut recreated = kept.clone();
+    recreated["shapes"]
+        .as_array_mut()
+        .unwrap()
+        .push(drawing("b", &[43], 60)["shapes"][0].take());
+    let create = concurrent(
+        &writer,
+        6,
+        60,
+        &native,
+        Some(&page(&native, &[], &[(43, None)])),
+        &kept,
+        Some(&recreated),
+    );
+    let check = |j: &crate::Journal, expected: &Value, ids: &[u64]| -> std::io::Result<()> {
+        assert!(j.pending_keys().is_empty());
+        let native = read(j.log(), INK);
+        let sheet = read(j.log(), OVERLAY);
+        assert_eq!(serde_json::from_slice::<Value>(&sheet).unwrap(), *expected);
+        assert_eq!(
+            crate::overlay::reconcile_overlay(&native, &native, &sheet).unwrap(),
+            sheet
+        );
+        let mut live = ink::live_lines(&native)
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>();
+        live.sort();
+        assert_eq!(
+            live,
+            ids.iter().map(|&id| ([0x11; 16], id)).collect::<Vec<_>>()
+        );
+        ink::LINE_PROJECTIONS.set(0);
+        j.check_page("", AUTHOR)?;
+        assert_eq!(ink::LINE_PROJECTIONS.get(), 0);
+        Ok(())
+    };
+    let dir = tempfile::tempdir()?;
+    let open = || crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
+    let mut j = open()?;
+    j.receive(&seed.save, &seed.objects)?;
+    assert!(j.pending_keys().is_empty());
+    for (p, expected, ids) in [
+        (&link, &linked, &[14, 15, 16, 17][..]),
+        (&moved, &prior, &[15, 16, 17, 41]),
+        (&release, &kept, &[15, 16, 17, 41]),
+        (&late, &kept, &[15, 16, 17, 41]),
+        (&create, &recreated, &[15, 16, 17, 41, 43]),
+    ] {
+        j.receive(&p.save, &p.objects)?;
+        check(&j, expected, ids)?;
+    }
+    let end = (
+        read(j.log(), INK),
+        read(j.log(), OVERLAY),
+        j.log().state_hash().unwrap(),
+    );
+    drop(j);
+    let reopened = open()?;
+    check(&reopened, &recreated, &[15, 16, 17, 41, 43])?;
+    assert_eq!(
+        (
+            read(reopened.log(), INK),
+            read(reopened.log(), OVERLAY),
+            reopened.log().state_hash().unwrap()
+        ),
+        end
+    );
+    // Independent replay where the stale redraw arrives before the release.
+    let mut cold = log();
+    for p in [&seed, &link, &moved, &late, &release, &create] {
+        accept(&mut cold, p);
+    }
+    assert_eq!(
+        (
+            read(&cold, INK),
+            read(&cold, OVERLAY),
+            cold.state_hash().unwrap()
+        ),
+        end
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn suffix_reuse_rechecks_actual_native_claims_and_order() {
     for id in ["shape:a", "shape:middle", "shape:zz"] {
         let (mut book, seed, ink, initial) = setup("a");
@@ -1473,6 +1762,78 @@ fn suffix_reuse_rechecks_actual_native_claims_and_order() {
         assert_eq!(past.bytes, old_view);
         assert_eq!(read(&book, OVERLAY), actual);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_certified_arrow_row_matches_reconciliation_even_for_opaque_props() {
+    let (_, _, ink, label) = setup("a");
+    let mut page = suffix_claim(&label, "shape:arrow", 15);
+    let arrow = &mut page["shapes"][1];
+    arrow["kind"] = "arrow".into();
+    arrow["props"] = json!({"weftArrowLinks":[{"toId":"shape:label"}]});
+    // RawValue can retain valid syntax that the ordinary arrow parser
+    // cannot represent as a Value. Never treat that as an unlinked arrow.
+    let row = arrow.to_string();
+    let check = |input: &str, valid| {
+        let sheet = format!(r#"{{"shapes":[{},{}]}}"#, label["shapes"][0], input);
+        let bound = |p: crate::ink::Portable| p.0 == [0x11; 16] && [14, 15].contains(&p.1);
+        assert_eq!(
+            crate::overlay::checked_bound_row(input.as_bytes(), "shape:arrow", bound),
+            valid,
+            "{input}"
+        );
+        assert_eq!(
+            crate::overlay::checked_bound_overlay(sheet.as_bytes(), bound),
+            valid,
+            "{input}"
+        );
+        assert_eq!(
+            crate::overlay::reconcile_overlay(&ink, &ink, sheet.as_bytes()).as_deref()
+                == Some(sheet.as_bytes()),
+            valid,
+            "{input}"
+        );
+    };
+    check(&row, true);
+    assert!(!crate::overlay::checked_bound_row(
+        row.as_bytes(),
+        "shape:other",
+        |_| true
+    ));
+    for malformed in [
+        row.replace(r#""toId":"shape:label""#, r#""toId":false"#),
+        row.replace(r#""toId":"shape:label""#, r#""toId":"x","toId":7"#),
+        row.replace(
+            r#""weftArrowLinks":"#,
+            r#""weight":1e400,"weftArrowLinks":"#,
+        ),
+        row.replace(
+            r#""weftArrowLinks":"#,
+            &format!(
+                r#""nested":{}1{},"weftArrowLinks":"#,
+                "[".repeat(160),
+                "]".repeat(160)
+            ),
+        ),
+        row.replace(r#""toId":"shape:label""#, r#""toId":"\uD800""#),
+        row.replace(r#""clock":15"#, r#""clock":99"#),
+        row.replace(r#""clock":15"#, r#""clock":0"#),
+        row.replace(
+            r#""renderRevision":"#,
+            r#""shapeId":"shape:other","renderRevision":"#,
+        ),
+    ] {
+        assert_ne!(malformed, row);
+        check(&malformed, false);
+    }
+    let duplicate = row.replace(r#""clock":15"#, r#""clock":14"#);
+    let unowned = format!(r#"{{"shapes":[{},{}]}}"#, label["shapes"][0], duplicate);
+    assert!(!crate::overlay::checked_bound_overlay(
+        unowned.as_bytes(),
+        |_| true
+    ));
+    assert!(crate::overlay::reconcile_overlay(&ink, &ink, unowned.as_bytes()).is_none());
 }
 
 #[cfg(unix)]
@@ -1521,6 +1882,92 @@ fn suffix_reuse_rejects_missing_duplicate_and_wrong_layer_claims() {
         }
         assert_eq!(cold.pending(), book.pending());
         assert_eq!(cold.read("", OVERLAY, |_| Err("missing")), Err(UNREADABLE));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_equal_size_links_invalidates_the_proof_for_that_selection() -> std::io::Result<()> {
+    let (mut writer, seed, ink, initial) = setup("a");
+    let extended = page(&ink, &[], &[(17, None)]);
+    let edit = |target: Value, ts: u64| {
+        let mut next = suffix_claim(&initial, "shape:arrow", 15);
+        let arrow = &mut next["shapes"][1];
+        arrow["kind"] = "arrow".into();
+        arrow["version"]["ts"] = json!(ts);
+        arrow["props"] = json!({"weftArrowLinks":[{"toId":target}]});
+        next
+    };
+    let ordinary = edit(json!("shape:label"), 20);
+    let bad = edit(json!(1234567890123u64), 30);
+    let fixed = edit(json!("shape:other"), 40);
+    assert_eq!(ordinary.to_string().len(), bad.to_string().len());
+    assert_eq!(bad.to_string().len(), fixed.to_string().len());
+    let first = concurrent(
+        &writer,
+        2,
+        20,
+        &ink,
+        Some(&extended),
+        &initial,
+        Some(&ordinary),
+    );
+    accept(&mut writer, &first);
+    let second = concurrent(&writer, 3, 30, &extended, None, &ordinary, Some(&bad));
+    accept(&mut writer, &second);
+    let third = concurrent(&writer, 4, 40, &extended, None, &bad, Some(&fixed));
+    let dir = tempfile::tempdir()?;
+    let open = || crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
+    let mut j = open()?;
+    j.receive(&seed.save, &seed.objects)?;
+    for (p, valid) in [(&first, true), (&second, false), (&third, true)] {
+        j.receive(&p.save, &p.objects)?;
+        assert_eq!(j.pending_keys().contains(INK), !valid);
+        assert_eq!(j.log().checked_current_overlay(OVERLAY), valid);
+        assert_eq!(j.check_page("", AUTHOR).is_ok(), valid);
+    }
+    let check = |j: &crate::Journal| -> std::io::Result<()> {
+        assert!(j.pending_keys().is_empty());
+        j.check_page(&first.save.commitment, AUTHOR)?;
+        assert!(j.check_page(&second.save.commitment, AUTHOR).is_err());
+        j.check_page("", AUTHOR)?;
+        assert_eq!(read(j.log(), INK), read(&writer, INK));
+        Ok(())
+    };
+    check(&j)?;
+    drop(j);
+    check(&open()?)
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_arrow_moves_detach_and_archived_target_erases_stay_held() {
+    let (_, _, ink, label) = setup("a");
+    let moved = translated(&ink, 14, 41, 256.);
+    let erased = page(&ink, &[15], &[]);
+    for linked in [false, true] {
+        let mut sheet = suffix_claim(&label, "shape:other", 15);
+        let arrow = &mut sheet["shapes"][0];
+        arrow["kind"] = "arrow".into();
+        arrow["props"] = if linked {
+            json!({"weftArrowLinks":[{"toId":"shape:other"}]})
+        } else {
+            json!({})
+        };
+        let raw = sheet.to_string();
+        let shifted = crate::overlay::reconcile_overlay(&ink, &moved, raw.as_bytes()).unwrap();
+        let result: Value = serde_json::from_slice(&shifted).unwrap();
+        let row = &result["shapes"][0];
+        assert_eq!(row["rendered"][0]["items"][0]["clock"], 41);
+        assert_eq!(row["state"] == "detached", linked);
+        assert_eq!(row["x"] == 0, linked);
+        let source = Overlay::read(Some(raw.as_bytes())).unwrap();
+        assert_eq!(
+            source
+                .apply_archived_erases(&erased, HashSet::from([([0x11; 16], 15)]))
+                .is_none(),
+            linked
+        );
     }
 }
 
@@ -1581,7 +2028,7 @@ fn suffix_reuse_serializes_one_row_instead_of_749_and_matches_full_serializer() 
     let u = suffix_update(id, &shape);
     suffix_add(&mut d, id, shape, &u);
     ROW_WRITES.set(0);
-    let updated = Projection::inserted(prior, &d, &u).unwrap();
+    let updated = Projection::updated(prior, &d, &u).unwrap();
     assert_eq!(ROW_WRITES.get(), 1);
     ROW_WRITES.set(0);
     let cold = d.finish(None).unwrap();
@@ -1617,13 +2064,90 @@ fn suffix_reuse_serializes_one_row_instead_of_749_and_matches_full_serializer() 
     let shape = suffix_row(id, 901, "text");
     let u = suffix_update(id, &shape);
     suffix_add(&mut d, id, shape, &u);
-    let extended = Projection::inserted(updated, &d, &u).unwrap();
+    let extended = Projection::updated(updated, &d, &u).unwrap();
     assert!(extended.checked_simple_sheet());
     assert_eq!(SHEET_CHECKS.get(), 1, "old sheet was checked only once");
     assert_eq!(extended.bytes, d.finish(None).unwrap().bytes);
     assert!(crate::overlay::checked_bound_overlay(&extended.bytes, |id| {
         extended.claims.contains_key(&id)
     }));
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_rows_reindexes_untouched_owners_and_allows_simultaneous_swaps() {
+    let make = |rows: &[(&str, u8)]| {
+        let shapes = rows
+            .iter()
+            .map(|(id, clock)| {
+                let mut row = drawing("x", &[*clock], 10)["shapes"][0].take();
+                row["shapeId"] = json!(id);
+                if *id == "c" {
+                    row["layer"] = json!({"authorUuid":null,"clock":11});
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        json!({"shapes":shapes,"tombstones":{"past":{"ts":9,"actor":"web"}}})
+    };
+    let before = make(&[("a", 14), ("b", 15), ("c", 16), ("d", 17), ("e", 18)]).to_string();
+    let mut next = make(&[("a", 17), ("c", 16), ("d", 14), ("e", 18), ("f", 19)]);
+    next["tombstones"]["b"] = json!({"ts":20,"actor":"web"});
+    let seed = Update::capture(None, before.as_bytes(), false).unwrap();
+    let apply = |d: &mut Drawing, u: &Update| {
+        for (id, (prior, next)) in &u.edits {
+            d.edit(
+                id,
+                prior,
+                next,
+                u.force,
+                prior.read(id).unwrap(),
+                next.read(id).unwrap(),
+            )
+            .unwrap();
+        }
+    };
+    let native = page(
+        &ink::empty_page(AUTHOR).unwrap(),
+        &[],
+        &(14..=19).map(|i| (i, None)).collect::<Vec<_>>(),
+    );
+    for case in ["swap", "missing", "layer", "duplicate"] {
+        let mut d = Drawing::default();
+        apply(&mut d, &seed);
+        let mut prior = d.finish(None).unwrap();
+        let mut u =
+            Update::capture(Some(before.as_bytes()), next.to_string().as_bytes(), false).unwrap();
+        // A separately valid edit may conflict with an untouched row.
+        let record = &mut u.edits.get_mut("d").unwrap().1;
+        let mut row: Value = serde_json::from_str(record.shape.as_ref().unwrap()).unwrap();
+        match case {
+            "duplicate" => row["rendered"][0]["items"][0]["clock"] = json!(16),
+            "missing" => row["rendered"][0]["items"][0]["clock"] = json!(88),
+            "layer" => row["layer"] = json!({"authorUuid":null,"clock":29}),
+            _ => {}
+        }
+        record.shape = Some(row.to_string());
+        u.validate().unwrap();
+        prior.invalidate(&d, &u);
+        apply(&mut d, &u);
+        let warm = Projection::updated(prior, &d, &u);
+        let cold = d.finish(None);
+        if case == "duplicate" {
+            assert!(warm.is_none() && cold.is_err());
+            continue;
+        }
+        let warm = warm.unwrap();
+        let cold = cold.unwrap();
+        assert_eq!(warm.bytes, cold.bytes);
+        assert_eq!(warm.layers, cold.layers);
+        assert_eq!(warm.claims, cold.claims);
+        assert_eq!(warm.obsolete.0, cold.obsolete.0);
+        assert_eq!(warm.claims[&([0x11; 16], 16)], 1);
+        assert_eq!(warm.layers[1], Some(([0; 16], 11)));
+        assert!(!warm.obsolete.contains(&([0x11; 16], 15)));
+        assert_eq!(warm.check(&native, false).is_ok(), case == "swap");
+    }
 }
 
 #[cfg(unix)]
@@ -1650,7 +2174,7 @@ fn certified_suffix_checks_exact_new_serialization_and_every_owner() {
         }
         let u = suffix_update(id, &row);
         suffix_add(&mut d, id, row, &u);
-        let fast = Projection::inserted(prior, &d, &u);
+        let fast = Projection::updated(prior, &d, &u);
         assert_eq!(fast.is_some(), case == "valid", "{case}");
         if let Some(fast) = fast {
             assert!(fast.checked_simple_sheet());
@@ -1669,8 +2193,8 @@ fn certified_suffix_checks_exact_new_serialization_and_every_owner() {
 
 #[cfg(unix)]
 #[test]
-fn suffix_reuse_falls_back_for_force_tombstones_arrows_groups_and_eviction() {
-    for disallowed in [
+fn suffix_reuse_matches_cold_for_simple_arrows_tombstones_and_retired_claims() {
+    for case in [
         "force",
         "tombstone",
         "arrow",
@@ -1688,15 +2212,15 @@ fn suffix_reuse_falls_back_for_force_tombstones_arrows_groups_and_eviction() {
         let shape = suffix_row(
             name,
             15,
-            if disallowed == "arrow" || disallowed == "group" {
-                disallowed
+            if case == "arrow" || case == "group" {
+                case
             } else {
                 "text"
             },
         );
         let mut u = suffix_update(name, &shape);
         suffix_add(&mut d, name, shape, &u);
-        match disallowed {
+        match case {
             "force" => u.force = true,
             "tombstone" => {
                 d.tombstones
@@ -1706,10 +2230,18 @@ fn suffix_reuse_falls_back_for_force_tombstones_arrows_groups_and_eviction() {
             "evicted" => prior.rows = None,
             _ => {}
         }
-        assert!(
-            Projection::inserted(prior, &d, &u).is_none(),
-            "{disallowed}"
-        );
+        let warm = Projection::updated(prior, &d, &u);
+        if matches!(case, "force" | "evicted") {
+            assert!(warm.is_none(), "{case}");
+        } else {
+            let warm = warm.unwrap();
+            let cold = d.finish(None).unwrap();
+            assert_eq!(warm.bytes, cold.bytes, "{case}");
+            assert_eq!(warm.layers, cold.layers, "{case}");
+            assert_eq!(warm.claims, cold.claims, "{case}");
+            assert_eq!(warm.obsolete.0, cold.obsolete.0, "{case}");
+            assert!(warm.checked_simple_sheet());
+        }
     }
 }
 
@@ -1735,7 +2267,7 @@ fn suffix_reuse_does_not_reserve_padded_wire_bytes_or_retain_oversized_sheets() 
         .insert_str(1, &" ".repeat(3 << 20));
     let normalized = u.edits[id].1.read(id).unwrap().unwrap();
     suffix_add(&mut d, id, normalized, &u);
-    let compact = Projection::inserted(prior, &d, &u).unwrap();
+    let compact = Projection::updated(prior, &d, &u).unwrap();
     assert!(compact.bytes.len() < 4096);
     assert!(compact.bytes.capacity() <= MAX_SHEET);
     let id = "shape:large";
@@ -1745,7 +2277,7 @@ fn suffix_reuse_does_not_reserve_padded_wire_bytes_or_retain_oversized_sheets() 
     let large: Shape = serde_json::from_str(&json.to_string()).unwrap();
     let u = suffix_update(id, &large);
     suffix_add(&mut d, id, large, &u);
-    assert!(Projection::inserted(compact, &d, &u).is_none());
+    assert!(Projection::updated(compact, &d, &u).is_none());
     let full = d.finish(None).unwrap();
     assert!(full.bytes.len() > MAX_SHEET && full.rows.is_none());
     let cache = Cache::default();
@@ -1755,6 +2287,132 @@ fn suffix_reuse_does_not_reserve_padded_wire_bytes_or_retain_oversized_sheets() 
         ..Default::default()
     });
     assert!(cache.0.lock().unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn adding_styling_releasing_and_recreating_an_arrow_only_decode_changed_rows() {
+    use crate::overlay::REFERENCE_PARSES;
+    let work = |last: u8| {
+        let (mut writer, seed, ink, initial) = setup("a");
+        let extend = |end| {
+            page(
+                &ink,
+                &[],
+                &(17..=end).map(|id| (id, None)).collect::<Vec<_>>(),
+            )
+        };
+        let mut labels = initial.clone();
+        for clock in 17..=last {
+            let mut row = drawing("x", &[clock], 20)["shapes"][0].take();
+            row["shapeId"] = json!(format!("shape:z{clock:03}"));
+            labels["shapes"].as_array_mut().unwrap().push(row);
+        }
+        // A prior detached drawing and an all-browser group should not
+        // force this page to reparse every other label on its next edit.
+        let mut detached = drawing("x", &[15], 20)["shapes"][0].take();
+        detached["shapeId"] = "shape:y".into();
+        detached["state"] = "detached".into();
+        detached["renderRevision"] = "".into();
+        detached["rendered"][0]["contentHash"] = "".into();
+        let mut group = drawing("", &[], 20)["shapes"][0].take();
+        group["shapeId"] = "shape:x".into();
+        group["kind"] = "group".into();
+        group["inkChildren"] = json!([]);
+        labels["shapes"][1]["parentId"] = "shape:x".into();
+        labels["shapes"][2]["parentId"] = "shape:x".into();
+        labels["shapes"]
+            .as_array_mut()
+            .unwrap()
+            .extend([group, detached]);
+        let start = concurrent(
+            &writer,
+            2,
+            20,
+            &ink,
+            Some(&extend(last)),
+            &initial,
+            Some(&labels),
+        );
+        accept(&mut writer, &start);
+        let mut sheet: Value = serde_json::from_slice(&read(&writer, OVERLAY)).unwrap();
+        let mut packets = vec![];
+        for (who, step) in [(3, "add"), (4, "style"), (5, "release"), (6, "recreate")] {
+            let mut next = sheet.clone();
+            let mut end = None;
+            match step {
+                "style" => {
+                    next["shapes"][0]["opacity"] = json!(0.5);
+                    next["shapes"][0]["opacityVersion"] = json!({"ts":40,"actor":"web"});
+                }
+                "release" => {
+                    assert_eq!(
+                        next["shapes"].as_array_mut().unwrap().remove(0)["shapeId"],
+                        "shape:arrow"
+                    );
+                    next["tombstones"] = json!({"shape:arrow":{"ts":50,"actor":"web"}});
+                }
+                _ => {
+                    let clock = last + if step == "add" { 1 } else { 2 };
+                    end = Some(extend(clock));
+                    let mut arrow = drawing("x", &[clock], who * 10)["shapes"][0].take();
+                    arrow["shapeId"] = "shape:arrow".into();
+                    arrow["kind"] = "arrow".into();
+                    arrow["props"] = json!({"weftArrowLinks":[{"toId":"shape:label"}]});
+                    next["shapes"].as_array_mut().unwrap().insert(0, arrow);
+                }
+            }
+            let p = concurrent(
+                &writer,
+                who,
+                u64::from(who) * 10,
+                &read(&writer, INK),
+                end.as_deref(),
+                &sheet,
+                Some(&next),
+            );
+            accept(&mut writer, &p);
+            packets.push((step, p, next.clone()));
+            sheet = next;
+        }
+        // Warm only the receiver, then count just its work on each signed
+        // edit. A whole-sheet fallback can bypass BOTH serializer counters.
+        let mut dst = log();
+        for p in [&seed, &start] {
+            accept(&mut dst, p);
+        }
+        assert!(dst.pending().is_empty());
+        assert!(dst.checked_current_overlay(OVERLAY));
+        let mut profile = vec![];
+        for (step, p, expected) in packets {
+            ROW_WRITES.set(0);
+            SHEET_CHECKS.set(0);
+            REFERENCE_PARSES.set(0);
+            accept(&mut dst, &p);
+            assert!(dst.pending().is_empty(), "{step}");
+            assert!(dst.checked_current_overlay(OVERLAY), "{step}");
+            assert_eq!(SHEET_CHECKS.get(), 0, "{step}");
+            assert_eq!(ROW_WRITES.get(), usize::from(step != "release"), "{step}");
+            profile.push(REFERENCE_PARSES.get());
+            let sheet = read(&dst, OVERLAY);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&sheet).unwrap(),
+                expected,
+                "{step}"
+            );
+            let native = read(&dst, INK);
+            assert_eq!(
+                crate::overlay::reconcile_overlay(&native, &native, &sheet).unwrap(),
+                sheet
+            );
+        }
+        profile
+    };
+    assert_eq!(
+        work(24),
+        work(112),
+        "reference parsing grew with unrelated labels"
+    );
 }
 
 #[cfg(unix)]
