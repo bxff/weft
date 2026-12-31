@@ -25,16 +25,28 @@ impl Inputs {
     }
 
     pub(super) fn read(book: &Notebook, local: Local<'_>, joining: bool) -> Self {
+        Self::before_scan(book, local, joining).scan(book, local)
+    }
+
+    fn scan(mut self, book: &Notebook, local: Local<'_>) -> Self {
+        self.files = inventory(&local.state.store, &book.document).ok();
+        self
+    }
+
+    fn before_scan(book: &Notebook, local: Local<'_>, joining: bool) -> Self {
         // Snapshot before the attempt. A pen save or receipt arriving during
         // a failed replay must not be mistaken for the input that failed.
+        #[cfg(test)]
+        let _ = tests::BEFORE_JOURNAL.try_with(|entered| entered.notify_one());
         let progress = book.journal.lock().unwrap().progress();
+        #[cfg(test)]
+        let _ = tests::BEFORE_INDEX.try_with(|entered| entered.notify_one());
         let indexed = book
             .indexed
             .as_ref()
             .and_then(|v| v.lock().unwrap().clone());
-        let files = inventory(&local.state.store, &book.document).ok();
         Self {
-            files,
+            files: None,
             progress,
             indexed,
             joining,
@@ -171,8 +183,12 @@ impl Worker {
             return Ok(false);
         }
         let input = {
+            // A slow journal or registration belongs to this book. Leave
+            // both shared scan slots available until we can list files.
+            let input =
+                tokio::task::block_in_place(|| Inputs::before_scan(book, copy, self.pin.is_some()));
             let _permit = relay::SCANS.acquire().await.unwrap();
-            tokio::task::block_in_place(|| Inputs::read(book, copy, self.pin.is_some()))
+            tokio::task::block_in_place(|| input.scan(book, copy))
         };
         if self.failure.as_ref().is_some_and(|f| f.unchanged(&input)) {
             return Ok(false);
