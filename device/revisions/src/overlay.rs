@@ -131,16 +131,7 @@ impl Overlay {
             {
                 return None;
             }
-            if shape.data["kind"] == "arrow" {
-                let props: Value = serde_json::from_str(shape.props.get()).ok()?;
-                if let Some(links) = props["weftArrowLinks"].as_array() {
-                    for link in links {
-                        if retired.contains(link["toId"].as_str()?) {
-                            return None;
-                        }
-                    }
-                }
-            }
+            shape.arrow_links(|target| (!retired.contains(target)).then_some(()))?;
         }
         serde_json::to_vec(&self).ok()
     }
@@ -746,6 +737,28 @@ impl Shape {
         Some(())
     }
 
+    pub(crate) fn has_native_placements(&self) -> bool {
+        ["inkChildren", "inkTargets"].iter().any(|field| {
+            self.data[*field]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+    }
+
+    // Arrow links are browser bindings. Their targets need not be on this
+    // page. Native placements in inkTargets are checked separately.
+    fn arrow_links(&self, mut visit: impl FnMut(&str) -> Option<()>) -> Option<()> {
+        if self.data["kind"] == "arrow" {
+            let props: Value = serde_json::from_str(self.props.get()).ok()?;
+            if let Some(links) = props["weftArrowLinks"].as_array() {
+                for link in links {
+                    visit(link["toId"].as_str()?)?;
+                }
+            }
+        }
+        Some(())
+    }
+
     pub(crate) fn projections(&self, mut check: impl FnMut(([u8; 16], u64)) -> bool) -> Option<()> {
         // A label usually repeats one author for every pen, across glyphs.
         let mut author = None;
@@ -960,21 +973,14 @@ pub(crate) fn restore_refs(overlay: &[u8], ids: &BTreeMap<Portable, Portable>) -
 /// Follow only explicit predecessor links, including image drags. A second
 /// copy of the same photo is never evidence of the first one's placement.
 fn rebind_placements(page: &mut Overlay, sources: &[&[u8]], ink: &[u8]) -> Option<bool> {
-    let fields = ["inkChildren", "inkTargets"];
-    if !page.shapes.iter().any(|shape| {
-        fields.iter().any(|field| {
-            shape.data[field]
-                .as_array()
-                .is_some_and(|items| !items.is_empty())
-        })
-    }) {
+    if !page.shapes.iter().any(Shape::has_native_placements) {
         return Some(false);
     }
     let live = crate::ink::live_placements(ink)?;
     let mut links: Option<HashMap<Portable, Portable>> = None;
     let mut changed = false;
     for shape in &mut page.shapes {
-        for field in fields {
+        for field in ["inkChildren", "inkTargets"] {
             let Some(items) = shape.data.get_mut(field) else {
                 continue;
             };
@@ -1125,9 +1131,9 @@ pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) 
     reconcile_edit(current_ink, merged_ink, overlay, None)
 }
 
-/// Strict native ownership was already checked for the exact page. The
-/// simple case has neither placements nor arrow link semantics to reconcile.
-/// Anything else takes the normal full validation path.
+/// Strict native ownership was already checked for the exact page. With
+/// every claim live, no shape can have moved. Validate the browser links
+/// but leave native placements to ordinary reconciliation.
 #[cfg(unix)]
 pub(crate) fn checked_bound_overlay(
     overlay: &[u8],
@@ -1141,10 +1147,8 @@ pub(crate) fn checked_bound_overlay(
 
 #[cfg(unix)]
 fn checked_bound_shape(s: &Shape, bound: &mut impl FnMut(Portable) -> bool) -> bool {
-    s.data["kind"] != "arrow"
-        && ["inkChildren", "inkTargets"]
-            .iter()
-            .all(|field| s.data[*field].as_array().is_none_or(Vec::is_empty))
+    !s.has_native_placements()
+        && s.arrow_links(|_| Some(())).is_some()
         && s.projections(bound).is_some()
 }
 
@@ -1220,14 +1224,12 @@ fn project(
     // A bound arrow recomputes its endpoints from the target shape. Moving
     // one without the other could put the browser and tablet out of step.
     let mut bound = HashSet::new();
-    for arrow in page.shapes.iter().filter(|s| s.data["kind"] == "arrow") {
-        let props: Value = serde_json::from_str(arrow.props.get()).ok()?;
-        if let Some(links) = props["weftArrowLinks"].as_array() {
-            for link in links {
-                bound.insert(arrow.id.clone());
-                bound.insert(link["toId"].as_str()?.to_owned());
-            }
-        }
+    for shape in &page.shapes {
+        shape.arrow_links(|target| {
+            bound.insert(shape.id.clone());
+            bound.insert(target.to_owned());
+            Some(())
+        })?;
     }
     let original = Overlay::read(prior)?;
     let sources: HashMap<_, _> = original.shapes.iter().map(|s| (&s.id, s)).collect();
@@ -1772,7 +1774,7 @@ fn covered_pen_guard_checks_detached_and_rebound_claims() {
 
 #[cfg(test)]
 thread_local! {
-    static REFERENCE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static REFERENCE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[test]
