@@ -1860,6 +1860,139 @@ fn suffix_reuse_multiple_new_labels_reuses_old_rows() {
     assert_eq!(book.state_hash().unwrap(), cold.state_hash().unwrap());
 }
 
+#[cfg(unix)]
+#[test]
+fn signed_owner_run_never_substitutes_another_author_or_an_unseen_erase() {
+    // The three different signing keys all describe the same native writer.
+    let mut source = log();
+    let blank = ink::empty_page(AUTHOR).unwrap();
+    let mut init = Batch::default();
+    put(&mut init, INK, None, &blank);
+    let seed = save(&source, 1, 10, init);
+    accept(&mut source, &seed);
+
+    let first = page(&blank, &[], &[(14, None), (15, None), (16, None)]);
+    let label = drawing("abc", &[14, 15, 16], 20);
+    let mut change = Batch::default();
+    put(&mut change, INK, Some(&blank), &first);
+    put(&mut change, OVERLAY, None, label.to_string().as_bytes());
+    let opened = save(&source, 2, 20, change);
+    accept(&mut source, &opened);
+
+    let next = page(&first, &[], &[(17, None)]);
+    let added = concurrent(&source, 3, 30, &first, Some(&next), &label, None);
+    accept(&mut source, &added);
+    let original = read(&source, OVERLAY);
+    let native = ink::live_lines(&next).unwrap();
+    assert!(native.contains_key(&([0x11; 16], 17)));
+    assert_eq!(native.len(), 4);
+    let added_label = suffix_claim(&label, "shape:a", 17);
+    let claim = concurrent(&source, 4, 40, &next, None, &label, Some(&added_label));
+    let mut good = source.clone();
+    accept(&mut good, &claim);
+    assert!(good.pending().is_empty());
+    let shown = read(&good, OVERLAY);
+    assert!(good.checked_current_overlay(OVERLAY));
+    let display: Value = serde_json::from_slice(&shown).unwrap();
+    assert_eq!(display["shapes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        display["shapes"][0]["rendered"][0]["items"][0],
+        json!({"authorUuid": AUTHOR, "clock": 17})
+    );
+
+    // A signed shape with the same clock but a different native writer
+    // sorts below or above the run. Exercise the real sheet and native caches.
+    for other in [
+        "01010101-0101-0101-0101-010101010101",
+        "22222222-2222-2222-2222-222222222222",
+    ] {
+        let mut invalid = added_label.clone();
+        invalid["shapes"][1]["rendered"][0]["items"][0]["authorUuid"] = json!(other);
+        let bad = concurrent(&source, 6, 40, &next, None, &label, Some(&invalid));
+        for reversed in [false, true] {
+            let mut dst = log();
+            let mut packets = [&seed, &opened, &added, &bad];
+            if reversed {
+                packets.reverse();
+            }
+            for (step, packet) in packets.into_iter().enumerate() {
+                if !reversed && step == 3 {
+                    assert!(dst.checked_current_overlay(OVERLAY));
+                    assert!(dst.cache.borrow()[INK].pen_run.is_some());
+                    ROW_WRITES.set(0);
+                }
+                accept(&mut dst, packet);
+                dst.pending();
+            }
+            assert!(dst.waiting.is_empty());
+            if !reversed {
+                assert_eq!(ROW_WRITES.get(), 1);
+            }
+            assert!(dst.cache.borrow()[INK].pen_run.is_some());
+            assert!(!dst.checked_current_overlay(OVERLAY));
+            assert_eq!(dst.pending(), vec![OVERLAY.to_owned()]);
+            assert_eq!(dst.read("", OVERLAY, |_| Err(MISSING)), Err(UNREADABLE));
+            assert_eq!(read(&dst, INK), next);
+            assert_eq!(
+                dst.read(&added.save.commitment, OVERLAY, |_| Err(MISSING))
+                    .unwrap()
+                    .unwrap(),
+                original
+            );
+            assert!(!dst.receive(&bad.save, &bad.objects).unwrap());
+            assert_eq!(dst.read("", OVERLAY, |_| Err(MISSING)), Err(UNREADABLE));
+        }
+    }
+
+    // The same erased native row can legitimately retire the label only
+    // when this signer saw the assignment. Keep both delivery orders.
+    let erased = page(&next, &[17], &[]);
+    let mut native_only = Batch::default();
+    let delta = ink::native_changes(Some(&next), &erased).unwrap();
+    native_only
+        .captured_ink
+        .insert(INK.into(), Change::Native(delta));
+    for observed in [false, true] {
+        let basis = if observed { &good } else { &source };
+        let erase = save(basis, 5, 50, native_only.clone());
+        for order in [[&claim, &erase], [&erase, &claim]] {
+            let mut dst = log();
+            for packet in [&seed, &opened, &added] {
+                accept(&mut dst, packet);
+            }
+            assert!(dst.pending().is_empty());
+            assert!(dst.cache.borrow()[INK].pen_run.is_some());
+            for packet in order {
+                accept(&mut dst, packet);
+                dst.pending();
+            }
+            assert!(dst.waiting.is_empty());
+            assert_eq!(read(&dst, INK), erased);
+            assert!(dst.cache.borrow()[INK].pen_run.is_none());
+            assert!(!dst.checked_current_overlay(OVERLAY));
+            assert_eq!(
+                dst.read(&claim.save.commitment, OVERLAY, |_| Err(MISSING))
+                    .unwrap()
+                    .unwrap(),
+                shown
+            );
+            assert!(!dst.receive(&erase.save, &erase.objects).unwrap());
+            if observed {
+                assert!(dst.pending().is_empty());
+                let after: Value = serde_json::from_slice(&read(&dst, OVERLAY)).unwrap();
+                assert_eq!(after["shapes"], label["shapes"]);
+                assert_eq!(
+                    after["tombstones"]["shape:a"],
+                    added_label["shapes"][1]["version"]
+                );
+            } else {
+                assert_eq!(dst.pending(), vec![OVERLAY.to_owned()]);
+                assert_eq!(dst.read("", OVERLAY, |_| Err(MISSING)), Err(UNREADABLE));
+            }
+        }
+    }
+}
+
 // A real three-row journal path, with initial blank enrollment separately
 // signed before the first ink assignment. No fabricated private proof.
 #[test]
