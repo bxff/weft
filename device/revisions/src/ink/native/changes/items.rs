@@ -167,12 +167,56 @@ struct Erase<'a> {
     implicit: bool,
 }
 
+#[cfg(test)]
+mod partition;
+
+// Only a compact erase can have an interior cut. Keep clocks local to
+// its parent and author, deduplicating repeated observations as they arrive.
+#[derive(Default)]
+struct EraseCuts(HashMap<(Key, Slot), BTreeSet<u64>>);
+
+impl EraseCuts {
+    fn new<'a>(erases: &[Erase<'a>], values: &BTreeMap<Key, Item<'a>>) -> Self {
+        let mut cuts = Self::default();
+        for erase in erases {
+            let item = &erase.item;
+            if item.links.deleted > 1 {
+                let (slot, first) = item.links.id;
+                cuts.0
+                    .entry((item.parent, slot))
+                    .or_default()
+                    .extend([first, item.end()]);
+            }
+        }
+        if !cuts.0.is_empty() {
+            let singles = erases
+                .iter()
+                .filter(|e| e.item.links.deleted == 1)
+                .map(|e| &e.item);
+            for item in singles.chain(values.values()) {
+                let (slot, first) = item.links.id;
+                if let Some(points) = cuts.0.get_mut(&(item.parent, slot)) {
+                    points.extend([first, item.end()]);
+                }
+            }
+        }
+        cuts
+    }
+
+    fn ends(&self, item: &Item) -> impl Iterator<Item = u64> + '_ {
+        let (slot, first) = item.links.id;
+        let last = item.end();
+        let inner = (item.links.deleted > 1)
+            .then(|| self.0[&(item.parent, slot)].range(first + 1..last));
+        inner.into_iter().flatten().copied().chain([last])
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ItemsById<'a> {
     values: BTreeMap<Key, Item<'a>>,
     erases: Vec<Erase<'a>>,
     generated: BTreeSet<Id>,
-    observed: BTreeSet<Id>,
     winners: BTreeMap<Id, Id>,
     origins: BTreeMap<Id, Id>,
     plain: BTreeSet<Key>,
@@ -400,26 +444,13 @@ impl<'a> ItemsById<'a> {
         if self.erases.is_empty() {
             return Some(());
         }
-        let mut cuts = BTreeSet::new();
-        for item in self
-            .erases
-            .iter()
-            .map(|e| &e.item)
-            .chain(self.values.values())
-        {
-            let (a, start) = item.links.id;
-            cuts.insert((item.parent, a, start));
-            cuts.insert((item.parent, a, item.end()));
-        }
+        let cuts = EraseCuts::new(&self.erases, &self.values);
         let mut budget = MAX_RECORDS.checked_add(self.erases.len())?;
         let mut implicit = BTreeSet::new();
         for erased in &self.erases {
             let (slot, first) = erased.item.links.id;
             let mut start = first;
-            for &(_, _, end) in cuts.range(
-                (erased.item.parent, slot, first + 1)
-                    ..=(erased.item.parent, slot, erased.item.end()),
-            ) {
+            for end in cuts.ends(&erased.item) {
                 budget = budget.checked_sub(1)?;
                 let key = (slot, start);
                 let mut tomb = erased.item;
@@ -429,7 +460,6 @@ impl<'a> ItemsById<'a> {
                     tomb.links.left = (slot, start - 1)
                 }
                 let mut inferred = erased.implicit || erased.item.links.deleted > 1;
-                self.observed.insert(resolved(key, table));
                 if let Some(peer) = self.values.get(&key) {
                     require(
                         peer.parent == tomb.parent
@@ -715,6 +745,13 @@ impl<'a> ItemsById<'a> {
             }
         }
         self.erase_ranges(table, evidence)?;
+        // All deletions here are observed. Only after resolving payload
+        // disputes may the display hide a losing move or layer membership.
+        require(self.disputed.iter().all(|key| {
+            self.values
+                .get(key)
+                .is_some_and(|item| item.value == Value::Empty)
+        }))?;
         require(self.plain.len() <= MAX_RECORDS)?;
         let plain = self
             .values
@@ -725,11 +762,6 @@ impl<'a> ItemsById<'a> {
                     && matches!(item.header[3], 5 | 8 | 15)
             })
             .then(|| std::mem::take(&mut self.plain).into_iter().collect());
-        require(
-            self.disputed
-                .iter()
-                .all(|&key| self.observed.contains(&resolved(key, table))),
-        )?;
         let retired = self.retired(table, slots)?;
         for (&key, item) in &mut self.values {
             if let Some(original) = origin(item) {
@@ -745,7 +777,8 @@ impl<'a> ItemsById<'a> {
             }
         }
         self.protect_layers(table, slots)?;
-        evidence.generated = self.generated.difference(&self.observed).copied().collect();
+        // Both generators select live items only, before any layer rescue.
+        evidence.generated = self.generated.into_iter().collect();
         evidence.winners = self.winners.into_iter().collect();
         evidence.detached = self.detached.into_values().collect();
         require(bounded(&evidence.detached))?;
