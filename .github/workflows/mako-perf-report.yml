@@ -1,0 +1,42 @@
+name: Publish Mako performance summary
+
+# Intentional manual dispatch of a sanitized report from a trusted private
+# benchmark. Never execute PR code with write permissions, and do not move
+# release/deployment provenance onto a personal runner.
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: number
+      sanitized_report:
+        description: Strictly sanitized local benchmark summary JSON
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: mako-perf-comment-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Validate sanitized report and create or update one sticky comment
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          SANITIZED_REPORT: ${{ inputs.sanitized_report }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python3 scripts/ci-perf/publish_mako_report.py
