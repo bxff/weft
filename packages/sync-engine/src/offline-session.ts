@@ -2,12 +2,13 @@ import { assertNoOpaqueRootText, imageCorners, RmDocument } from '@weft/rm-forma
 import { applyOps, hasUnresolvedLayer, type ApplyResult, type InkTransform, type NativeReplacement, type LocalOp } from './apply-ops'
 import { checkText, requireTextLayout, textFits } from './page-text'
 import { itemRefKey, type ItemRef, type OverlayDocument } from './types'
+import { startTiming, type Timing } from './local-timing'
 
 type PageView = { revision: string; doc: RmDocument; overlay: OverlayDocument }
 
 export interface PageJournal extends PageView {
     authorUuid: string
-    commit(parent: string, ops: LocalOp[], photo?: Uint8Array): Promise<PageView & ApplyResult & { rebased?: OverlayDocument }>
+    commit(parent: string, ops: LocalOp[], photo?: Uint8Array, timing?: Timing): Promise<PageView & ApplyResult & { rebased?: OverlayDocument }>
 }
 
 /** Serializes canvas edits against the displayed revision. Only the notebook
@@ -67,12 +68,16 @@ export class OfflineSession {
         delete this.view
     }
 
-    private enqueue<T>(work: () => Promise<T>): Promise<T> {
-        if (this.closed) return Promise.reject(Error('Page closed'))
-        if (this.base.doc.readOnly) return Promise.reject(Error('Read-only page'))
+    private enqueue<T>(work: () => Promise<T>, timing?: Timing): Promise<T> {
+        if (this.closed || this.base.doc.readOnly) {
+            timing?.finish('failed', 'localQueue')
+            return Promise.reject(Error(this.closed ? 'Page closed' : 'Read-only page'))
+        }
         this.queued++
         const write = this.writes.then(work).finally(() => { this.queued-- })
-        this.writes = write.then(() => {}, () => {})
+        this.writes = write.then(() => {}, () => {
+            timing?.finish(timing.durable ? 'savedBeforeError' : 'failed', 'finish')
+        })
         return write
     }
 
@@ -108,13 +113,13 @@ export class OfflineSession {
         }
     }
 
-    private async commit(ops = this.pending, photo?: Uint8Array, onApplied?: () => void) {
+    private async commit(ops = this.pending, photo?: Uint8Array, onApplied?: () => void, timing?: Timing) {
         if (!ops.length) return onApplied?.()
         const parent = this.localRevision
         const before = this.base.overlay
         let saved
         try {
-            saved = await this.journal.commit(parent, ops, photo)
+            saved = await this.journal.commit(parent, ops, photo, timing)
             this.base = saved
             this.pending = []
             this.invalidate()
@@ -138,34 +143,43 @@ export class OfflineSession {
             // even when there are no peer shapes to render yet.
             if (saved.rebased || remapped.size) this.onPatch(before, saved.rebased ?? saved.overlay, remapped)
         }
+        timing?.finish(saved.revision === parent ? 'unchanged' : 'saved', 'rebind', { count: ops.length })
     }
 
-    insertJournalImage(op: Extract<LocalOp, { type: 'insert-image' }>, bytes: Uint8Array) {
+    insertJournalImage(op: Extract<LocalOp, { type: 'insert-image' }>, bytes: Uint8Array, timing = startTiming('image')) {
         return this.enqueue(() => {
+            timing?.end('localQueue')
             if (this.pending.length) throw Error('Save pending edits before adding a photo')
-            return this.commit([op], bytes)
-        })
+            return this.commit([op], bytes, undefined, timing)
+        }, timing)
     }
 
     /** Rebind native shapes before the next gesture can refer to them. A failed
      * save leaves the same replacement IDs in the pending view for retry. */
-    apply(ops: LocalOp[], onApplied?: () => void) {
+    apply(ops: LocalOp[], onApplied?: () => void, timing = startTiming('edit')) {
         return this.enqueue(async () => {
+            timing?.end('localQueue')
             for (const op of ops) this.validate(op)
             this.pending.push(...ops)
             this.invalidate()
-            await this.commit(this.pending, undefined, onApplied)
-        })
+            await this.commit(this.pending, undefined, onApplied, timing)
+        }, timing)
     }
 
     savePending() {
-        return this.enqueue(() => this.commit())
+        const timing = startTiming('edit')
+        return this.enqueue(() => {
+            timing?.end('localQueue')
+            return this.commit(this.pending, undefined, undefined, timing)
+        }, timing)
     }
 
     /** The controller retains the rich text draft for retry. Roll back only
      * its provisional operations if planning or the atomic write fails. */
     applyStableLocalBatch<T>(plan: (stage: (op: LocalOp) => void) => T) {
+        const timing = startTiming('text')
         return this.enqueue(async () => {
+            timing?.end('localQueue')
             const start = this.pending.length
             try {
                 const before = this.document
@@ -175,7 +189,8 @@ export class OfflineSession {
                     this.invalidate()
                 })
                 if (this.pending.length === start) return { result }
-                await this.commit()
+                timing?.end('project')
+                await this.commit(this.pending, undefined, undefined, timing)
                 // A concurrent tab can force a different writer at commit.
                 // Only this saved pair contains the final character IDs.
                 return { result, saved: { before, after: this.base.doc } }
@@ -184,6 +199,6 @@ export class OfflineSession {
                 this.invalidate()
                 throw error
             }
-        })
+        }, timing)
     }
 }

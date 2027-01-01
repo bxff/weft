@@ -7,6 +7,7 @@ import {
 import { origin } from './relay-access'
 import { LocalLog, inputTurn, notifyBrowser, type Allocation, type Receipt, type Sealed, type Save } from './browser'
 import { MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
+import { startTiming, type Timing } from '../../packages/sync-engine/src/local-timing'
 import { pause, temporarilyUnavailable } from './offline'
 import { disputedSlot, receiptError } from './stream-proof'
 import type { Guard } from './branches'
@@ -376,7 +377,7 @@ export class Stream {
         this.vault.free()
     }
 
-    async request(path: string, init: RequestInit = {}, onceIf?: () => Promise<boolean>) {
+    async request(path: string, init: RequestInit = {}, onceIf?: () => Promise<boolean>, timing?: Timing) {
         const target = new URL(path, this.relay)
         if (target.origin !== this.relay || !target.pathname.startsWith('/api/')) throw Error('Invalid relay path')
         if (this.connection.guest && !target.pathname.startsWith(this.path) && target.pathname !== '/api/shares/access')
@@ -395,13 +396,17 @@ export class Stream {
         // Retry it only through ordinary sync with a fresh policy check.
         if (onceIf && !await onceIf()) throw stale()
         signal.throwIfAborted()
+        timing?.end('authorize')
         let response = await send()
+        timing?.end('waitForReply')
         const wait = Number(response.headers.get('retry-after'))
         if (!budget && !onceIf && response.status === 429 && wait > 0 && wait <= 3) {
             await response.body?.cancel()
             await pause(signal, wait * 1000)
             signal.throwIfAborted()
+            timing?.end('retryWait')
             response = await send()
+            timing?.end('waitForReply')
         }
         if (budget) response = budget.limit(response)
         if (response.ok) return response
@@ -881,7 +886,7 @@ export class Stream {
         return (await this.receive(signal, progress => json<{ saves: Save[] }>(response, progress))).saves
     }
 
-    private async fetchPages(view: Inventory, signal?: AbortSignal, repair?: Uint8Array, submitted?: Save, inline?: Save[]) {
+    private async fetchPages(view: Inventory, signal?: AbortSignal, repair?: Uint8Array, submitted?: Save, inline?: Save[], timing?: Timing) {
         for (;;) {
             let durable = this.have
             for (const { writer, seq } of this.unsaved.values()) {
@@ -893,7 +898,10 @@ export class Stream {
             if (submitted && includes(want, submitted) && this.matchesCommit(view, submitted)) saves = [submitted]
             else if (inline) saves = inline
             else {
-                try { saves = await this.readSaves(want, signal) }
+                try {
+                    saves = await this.readSaves(want, signal)
+                    timing?.end('readBody')
+                }
                 catch (cause) {
                     // A whole page can exceed even the absolute deadline.
                     // Resume from a single signed save on the next pass,
@@ -932,6 +940,7 @@ export class Stream {
                 if (group) size += bytes
             }
             if (batch.length) await flush()
+            timing?.end('verify')
             if (this.readLimit) this.readLimit = this.readLimit < 256 ? this.readLimit * 2 : undefined
         }
         this.readLimit = undefined
@@ -947,7 +956,7 @@ export class Stream {
         this.last = view
     }
 
-    private async refresh(signal?: AbortSignal, submitted?: Save, sync = false) {
+    private async refresh(signal?: AbortSignal, submitted?: Save, sync = false, timing?: Timing) {
         // A warm response can carry the first encrypted page. Keep the
         // ordinary range, signature, object and fingerprint checks below.
         const prefix = submitted ? undefined : this.prefix()
@@ -959,6 +968,7 @@ export class Stream {
             request = prepared.take(prefix)
         }
         const view = await this.readInventory(signal, prefix, request)
+        timing?.end('readBody')
         const saves = view.page?.saves
         const inline = prefix && Array.isArray(saves) && saves.length > 0 && saves.length <= 16 &&
             prefix === this.prefix() ? saves : undefined
@@ -991,7 +1001,7 @@ export class Stream {
         // The advertised checkpoint may have rotated out. A grid card
         // must never replay the whole book as a substitute.
         if (!this.log.count() && this.connection.budget?.checkpointOnly) throw Error('Preview checkpoint unavailable')
-        await this.fetchPages(view, signal, undefined, submitted, inline)
+        await this.fetchPages(view, signal, undefined, submitted, inline, timing)
         if (this.log.held()) throw Error('Waiting for missing saves')
         return view
     }
@@ -1078,9 +1088,11 @@ export class Stream {
     async publishFresh(commitment: string, directory: () => string | undefined, signal: AbortSignal) {
         const candidate = this.fresh
         if (!candidate || candidate.commitment !== commitment || this.publishing) return
+        const timing = startTiming('upload')
         this.publishing = true
         try {
             await this.guard(async () => {
+                timing?.end('uploadQueue')
                 if (this.last !== candidate.parent || signal.aborted || !directory()) return
                 await this.local()
                 // A local editor replay can advance this.epoch during an
@@ -1102,8 +1114,16 @@ export class Stream {
                     return !held && !!before && sameBytes(before, epoch) && this.fresh === candidate &&
                         this.last === candidate.parent && directory() === selection
                 }
-                await json(await this.request(this.path + 'append', { ...request, headers }, current))
+                timing?.end('checkOutbox')
+                await json(await this.request(this.path + 'append', { ...request, headers }, current, timing))
+                // Encrypted save JSON is ASCII. This counts the request body,
+                // not headers, retries, network packets or delivered ink.
+                timing?.finish('replied', 'readReply', { count: 1, bytes: (request.body as string).length })
             })
+            timing?.finish(signal.aborted ? 'cancelled' : 'deferred', 'checkOutbox')
+        } catch (cause) {
+            timing?.finish(signal.aborted ? 'cancelled' : 'failed', 'finish')
+            throw cause
         } finally {
             // A directory or inventory miss says nothing about the pinned
             // drawing. Let ordinary sync check that reference after refresh.
@@ -1130,18 +1150,30 @@ export class Stream {
                 headers.set('x-weft-directory', directory)
                 request.headers = headers
             }
-            const receipt = await json<{ ok: true }>(await this.request(this.path + 'append', request))
-            if (receipt.ok !== true) throw Error('Missing upload receipt')
+            const timing = startTiming('upload')
+            try {
+                const receipt = await json<{ ok: true }>(await this.request(this.path + 'append', request, undefined, timing))
+                if (receipt.ok !== true) throw Error('Missing upload receipt')
+                timing?.finish('replied', 'readReply', { count: saves.length, bytes: (request.body as string).length })
+            } catch (cause) {
+                timing?.finish(signal?.aborted ? 'cancelled' : 'failed', 'finish')
+                throw cause
+            }
             this.connection.replayProgress?.transferred?.()
             syncPass(signal)?.progress()
         }
     }
 
     async sync(signal?: AbortSignal) {
+        const timing = startTiming('sync')
         await this.guard(async () => {
+            timing?.end('uploadQueue')
+            const previous = this.last?.tag
             await this.local()
-            let view = await this.refresh(signal, undefined, true)
+            timing?.end('localReplay')
+            let view = await this.refresh(signal, undefined, true, timing)
             const pending = await this.cache.pending()
+            timing?.end('refresh')
             if (this.connection.guest === 'view' && pending.length) throw Error('Read-only link')
             // A peer can pause a notebook or trash its parent after the
             // local policy check. Bind every stage and append to that same
@@ -1171,6 +1203,7 @@ export class Stream {
                 send.push(save)
             }
             const newSaves = send.filter(s => !includes(view.have, s))
+            timing?.end('objects')
             if (newSaves.length) {
                 // An object can be removed by repackaging. The relay checks
                 // every reference in the append transaction. If an ordinary
@@ -1180,7 +1213,9 @@ export class Stream {
                     this.uploadedObject = undefined
                     throw error
                 }
-                view = await this.refresh(signal)
+                timing?.end('append')
+                view = await this.refresh(signal, undefined, false, timing)
+                timing?.end('refresh')
             }
             for (const save of send) {
                 if (!includes(view.have, save) || !this.log.receipt(save.writer, BigInt(save.seq), save.commitment, save.signature))
@@ -1188,12 +1223,19 @@ export class Stream {
                 await this.cache.ack(save)
             }
             await this.confirmLocal(view, signal)
+            // Suppress unchanged background polls. Append request rows are
+            // nested within this pass and never stand for confirmation.
+            if (pending.length || previous !== view.tag)
+                timing?.finish('confirmed', 'confirm', { count: pending.length })
             // An existing receipt proves the original logical history, but
             // another writer may have already repackaged its attachments.
             for (const save of newSaves) {
                 if (save.objects.length === 1 && staged.has(save.objects[0]!) && save.generation === view.generation)
                     this.uploadedObject = { id: save.objects[0]!, generation: save.generation }
             }
+        }).catch(cause => {
+            timing?.finish(signal?.aborted ? 'cancelled' : 'failed', 'finish')
+            throw cause
         })
     }
 
@@ -1253,16 +1295,18 @@ export class Stream {
     // callback can run twice when storage has to make room, so it must not
     // mutate cached editor state or the WASM log.
     private allocate(build: (a: Allocation) => Tx, kind: string, basis: string,
-        delivery: 'outbox' | 'conditional', active?: () => boolean, known?: Uint8Array) {
+        delivery: 'outbox' | 'conditional', active?: () => boolean, known?: Uint8Array, timing?: Timing) {
         if (this.connection.guest === 'view') throw Error('Read-only link')
         return this.cache.append(a => {
             const { batch, ...report } = build(a)
+            timing?.end('preparePage')
             const outgoing = this.log.prepare(string({ ...a, generation: this.generation, now: Date.now(), kind }), batch, basis)
+            timing?.end('seal')
             return { ...unpack(outgoing), ...report }
         }, () => !this.signal.aborted && (!active || active()), delivery, known)
     }
 
-    async append(build: (a: Allocation) => Tx, kind = 'edit', basis = this.version(), active?: () => boolean) {
+    async append(build: (a: Allocation) => Tx, kind = 'edit', basis = this.version(), active?: () => boolean, timing?: Timing) {
         // Inline inventory is only advertised by relays that already enforce
         // the two conditional write headers. Never accelerate a replay.
         const c = this.connection
@@ -1271,8 +1315,13 @@ export class Stream {
             this.last.tag === this.log.tag() ? this.last : undefined
         delete this.fresh
         const known = parent && this.epoch
-        const sealed = await this.allocate(build, kind, basis, 'outbox', active, known ?? undefined)
+        const sealed = await this.allocate(build, kind, basis, 'outbox', active, known ?? undefined, timing)
+        if (timing) {
+            timing.durable = true
+            timing.end('storage')
+        }
         const accepted = await this.accept(sealed.save, sealed.objects)
+        timing?.end('localReplay')
         // This advances only local replay. The outbox, hold, directory
         // and relay receipt checks are still necessary.
         if (accepted && sealed.localEpoch && this.epoch === known) this.epoch = sealed.localEpoch

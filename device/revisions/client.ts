@@ -8,6 +8,7 @@ import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parse
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
+import type { Timing } from '../../packages/sync-engine/src/local-timing'
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import init, { compiled_module, EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_asset_filename, valid_image, import_retired_erases } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
@@ -3297,14 +3298,14 @@ export class Notebook {
         return this.record(parent,()=>({batch:batch.copy(),modified:Date.now()}),kind).finally(()=>batch.free())
     }
 
-    private async record(parent:string,build:Parameters<Stream['append']>[0],kind='edit'){
+    private async record(parent:string,build:Parameters<Stream['append']>[0],kind='edit',timing?:Timing){
         this.writable()
         const stream=this.active
         const id=await stream.append(build,kind,parent,()=>{
             if(this.closed || this.active!==stream || changing.has(this.store)) return false
             this.main.connection.directoryGuard?.()
             return true
-        })
+        },timing)
         this.displayed=id
         return id
     }
@@ -3743,19 +3744,23 @@ export class Notebook {
         const authorUuid=await (current && !this.preview? stream.cache.author(): Promise.resolve(crypto.randomUUID()))
         if(current) this.author=authorUuid
         const readOnly = !current || this.preview
-        return {revision,...await this.page(revision,page,readOnly ? 'preview' : true,stream),authorUuid,commit:async(parent,ops,photo)=>{
+        return {revision,...await this.page(revision,page,readOnly ? 'preview' : true,stream),authorUuid,commit:async(parent,ops,photo,timing)=>{
             if(readOnly || stream!==this.active) throw Error('Read-only page')
-            return this.edit(()=>this.savePage(parent,page,ops,photo,authorUuid))
+            return this.edit(()=>{
+                timing?.end('queueAndLock')
+                return this.savePage(parent,page,ops,photo,authorUuid,false,timing)
+            })
         }}
     }
 
-    private async savePage(parent:string,page:string,edit:string|LocalOp[],photo?:Uint8Array,author?:string,exact=false){
+    private async savePage(parent:string,page:string,edit:string|LocalOp[],photo?:Uint8Array,author?:string,exact=false,timing?:Timing){
         if (exact) this.exactParent(parent)
         else this.requireParent(parent)
         const stream=this.active
         const inkOnly=typeof edit!=='string' && !edit.some(op=>op.type==='edit-root-text')
         const [{key,before,doc:base},prior]=await Promise.all([
             this.nativePage(parent,page,inkOnly),this.read(parent,page+'/overlay')])
+        timing?.end('readPage')
         const shapes=page+'/overlay'
         const raw=base.serialize()
         if(before && !sameBytes(before,raw)) throw Error('Unsupported native page')
@@ -3780,6 +3785,7 @@ export class Notebook {
         let draft: { doc: RmDocument; overlay: OverlayDocument } | undefined = {
             doc: raw === originalPage ? base : parseTextPage(originalPage, inkOnly), overlay: parseOverlay(prior)
         }
+        timing?.end('preparePage')
         type PreparedPage = {
             authorUuid: string
             clockFloor: number
@@ -3797,6 +3803,7 @@ export class Notebook {
         const noop=Error('No change')
         try {
             const prepare = (authorUuid: string, clockFloor: number): (() => PreparedPage) => {
+                timing?.end('allocate')
                 const doc = draft?.doc ?? parseTextPage(originalPage, inkOnly)
                 let overlay = draft?.overlay ?? parseOverlay(prior)
                 draft = undefined
@@ -3826,12 +3833,14 @@ export class Notebook {
                     overlay = parseOverlay(next ?? prior)
                 }
                 const after = doc.serialize()
+                timing?.end('applyChanges')
                 return () => {
                     const saved = parseTextPage(after, inkOnly)
                     if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
                     if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
                     const changed=!sameBytes(originalPage,after)
                     if(!next&&!changed) throw noop
+                    timing?.end('checkPage')
                     return { authorUuid, clockFloor, changed, next, clock: doc.maxClock(),
                         bytes: after, doc: saved, overlay, encoded: next ?? prior, bindings }
                 }
@@ -3846,6 +3855,7 @@ export class Notebook {
                     if (hint) {
                         const finish = prepare(hint.authorUuid, hint.clockFloor)
                         await inputTurn()
+                        timing?.end('schedule')
                         prepared = finish()
                     }
                 } catch {
@@ -3858,6 +3868,7 @@ export class Notebook {
                 // Another tab may have drawn while the draft was being built.
                 const result = prepared?.authorUuid === a.authorUuid && prepared.clockFloor === floor
                     ? prepared : prepare(a.authorUuid, floor)()
+                if (result === prepared) timing?.end('allocate')
                 const batch=new EditSet()
                 if(result.changed) batch.put(key,before,result.bytes)
                 if(result.next) batch.put(shapes,prior,result.next)
@@ -3867,7 +3878,7 @@ export class Notebook {
             }
             revision = exact
                 ? await this.commitExact(parent, build)
-                : await this.record(parent, build)
+                : await this.record(parent, build, 'edit', timing)
         } catch(error) {
             if(error!==noop) throw error
         }
