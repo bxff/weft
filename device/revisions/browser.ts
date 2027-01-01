@@ -118,6 +118,7 @@ export class LocalLog {
     private readonly authorKey: string
     private readonly outbox: string
     private readonly epoch: string
+    private lastObject: string | undefined
 
     constructor(private readonly store: KeyValueStorage, private readonly stream: string,
         lineage: string | undefined, private readonly wrapper: Wrapper, private readonly owner?: string) {
@@ -217,7 +218,7 @@ export class LocalLog {
                 [this.root + 'save/' + id, encode(save)],
                 [this.outbox + id, this.marker(save)],
             ] }
-        })
+        }, { compare: this.lastObject })
         const committed = await allocate().catch(async error => {
             // Rust rejects a restored profile's old counter before it signs.
             // Retry just the allocation once. Never retry a remote write here.
@@ -225,7 +226,12 @@ export class LocalLog {
             await this.retireWriter(stale.writer, stale.seq)
             return allocate()
         })
-        if (delivery === 'outbox') notifyBrowser(this.store, 'content')
+        if (delivery === 'outbox') {
+            // A move can reuse the drawing from a paste. Remember one key,
+            // never its bytes. Unrelated edits incur no extra object reads.
+            if (committed.save.objects.length === 1) this.lastObject = this.objectKey(committed.save.objects[0]!)
+            notifyBrowser(this.store, 'content')
+        }
         return committed
     }
 

@@ -8,7 +8,11 @@ export type StoragePair = readonly [Uint8Array | null, Uint8Array | null]
 type Visit = (suffix: string, record: Uint8Array, linked: Uint8Array | null) => void
 type Known = { prefix: string; includes(suffix: string, proof: Uint8Array): boolean }
 type VisitOptions = { known?: Known; compact?: boolean }
-type WriteOptions = { evict?: boolean }
+type WriteOptions = {
+    evict?: boolean
+    /** A likely repeat. Backends can always perform the original write. */
+    compare?: string | undefined
+}
 
 // The callback runs synchronously in a single read/write transaction. An
 // aborted transaction may be retried, so publish results only on resolution.
@@ -396,7 +400,7 @@ export class IdbStorage implements KeyValueStorage {
             return () => {}
         })
     }
-    update<T>(keys: readonly string[], change: Change<T>, { evict = true }: WriteOptions = {}): Promise<T> {
+    update<T>(keys: readonly string[], change: Change<T>, { evict = true, compare }: WriteOptions = {}): Promise<T> {
         return this.transaction('readwrite', (store, abort) => {
             const reads = keys.map(key => store.get(key))
             let value: T
@@ -416,8 +420,20 @@ export class IdbStorage implements KeyValueStorage {
                     }
                     for (const [key, bytes] of insert) store.add(storageValue(bytes), key)
                     for (const [key, bytes] of writes) {
-                        if (bytes) store.put(storageValue(bytes), key)
-                        else store.delete(key)
+                        if (!bytes) store.delete(key)
+                        else if (key !== compare) store.put(storageValue(bytes), key)
+                        else {
+                            // Keep the check and repair in this same transaction.
+                            // Neither a past write nor key existence proves the
+                            // bytes survived eviction, damage or another tab.
+                            const next = new Uint8Array(bytes)
+                            const prior = store.get(key)
+                            prior.onsuccess = () => {
+                                try {
+                                    if (!sameBytes(this.readBytes(prior.result), next)) store.put(next, key)
+                                } catch (cause) { abort(cause) }
+                            }
+                        }
                     }
                     value = result
                 } catch (cause) { abort(cause) }

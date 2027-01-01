@@ -223,3 +223,60 @@ test('stale tabs cannot undo verification progress or regrant offline access aft
         expect(outcome).toEqual({ staleStep: false, staleKey: false, staleFinish: false, staleGrant: false,
             staleReport: false, cleared: true, resumable: true, unrelated: true })
     })
+
+test('a move reuses identical drawing bytes and atomically restores an evicted or damaged object', async ({ page }) => {
+    await setup(page)
+    const result = await page.evaluate(async () => {
+        const { localDisk: disk, localLog: log } = window
+        const id = '9'.repeat(64), key = 'v3/' + 'a'.repeat(32) + '/object/' + id
+        const writer = 'e'.repeat(64)
+        const bytes = new Uint8Array(46_448).fill(7)
+        const append = () => log.append(({ seq, previous }) => {
+            const commitment = seq.toString(16).padStart(64, '0')
+            return {
+                save: { writer, seq, commitment, signature: commitment.repeat(2), generation: 0,
+                    sealer: writer, seal: commitment.repeat(2), header: 'eA==', body: 'AQ==', objects: [id] },
+                objects: new Map([[id, bytes.slice()]]), clock: [100, previous[1] + 1] as [number, number],
+            }
+        })
+        const writes: number[] = []
+        let abort = false
+        const put = IDBObjectStore.prototype.put
+        IDBObjectStore.prototype.put = function (this: IDBObjectStore, ...args: Parameters<typeof put>) {
+            const request = put.apply(this, args)
+            if (args[1] === key) {
+                writes.push(args[0].byteLength)
+                if (abort) request.onsuccess = () => this.transaction.abort()
+            }
+            return request
+        }
+        try {
+            await append()
+            const first = writes.splice(0)
+            await append()
+            await append()
+            const same = writes.splice(0)
+            const damaged = bytes.slice()
+            damaged[damaged.length - 1] = 8
+            await disk.set(key, damaged)
+            writes.length = 0
+            await append()
+            const repaired = writes.splice(0)
+            const intact = (await log.object(id))?.every(b => b === 7)
+            await disk.delete(key)
+            abort = true
+            const error = await append().then(() => 'committed', e => e.name)
+            const missing = await log.object(id) === null
+            const pending = (await log.pending()).map(s => s.seq)
+            abort = false
+            writes.length = 0
+            const next = await append()
+            return { first, same, repaired, intact, missing, error, pending, seq: next.save.seq,
+                restored: writes, bytes: (await log.object(id))?.length }
+        } finally { IDBObjectStore.prototype.put = put }
+    })
+    expect(result).toEqual({
+        first: [46_448], same: [], repaired: [46_448], intact: true, missing: true,
+        error: 'AbortError', pending: [1, 2, 3, 4], seq: 5, restored: [46_448], bytes: 46_448,
+    })
+})
