@@ -27,8 +27,10 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("verified_air_plan", HERE / "verify-air-fast-status.py")
 policy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(policy)
-BASE = Path(os.environ.get("WEFT_AIR_CI_ROOT", str(Path.home()/".local/share/weft-ci-audit"))).expanduser().resolve()
-LOCK_ROOT = Path(os.environ.get("WEFT_AIR_CI_LOCK_ROOT", str(BASE.parent/"local-ci"))).expanduser().resolve()
+EXPECTED_BASE = Path.home() / "Services/weft-ci-audit"
+EXPECTED_LOCK_ROOT = Path.home() / "Services/local-ci"
+BASE = Path(os.environ.get("WEFT_AIR_CI_ROOT", str(EXPECTED_BASE))).expanduser().absolute()
+LOCK_ROOT = Path(os.environ.get("WEFT_AIR_CI_LOCK_ROOT", str(EXPECTED_LOCK_ROOT))).expanduser().absolute()
 ALLOWLIST = BASE / "trusted-commits.txt"
 PROFILE_RUNNER = BASE / "run-native-profile.sh"
 RUN_DIR = BASE / "public-air-fast-reports"
@@ -140,7 +142,20 @@ def reject_local_configuration(workspace: Path):
         require(bool(matching) and all((workspace/root).is_dir() and not (workspace/root).is_symlink() for root in matching),
                 "unexpected ignored file outside reviewed generated outputs")
 
+def validate_installation_paths(base: Path, lock_root: Path, expected_base: Path, expected_lock: Path):
+    # This plan pins an existing wrapper whose own workspace and lock locations
+    # are hardcoded relative to HOME. Do not validate a different tree/lock
+    # through an apparent override or symlink, then execute the pinned wrapper.
+    require(base == expected_base and lock_root == expected_lock, "installation path differs from pinned controller")
+    for path in (base, lock_root):
+        require(path.is_dir() and not path.is_symlink() and path.resolve(strict=True) == path,
+                "controller installation path is missing or redirected")
+        metadata = path.stat()
+        require(metadata.st_uid == os.getuid() and stat.S_IMODE(metadata.st_mode) == 0o700,
+                "controller installation root must be owner-private")
+
 def validate_local_admission(sha: str):
+    validate_installation_paths(BASE, LOCK_ROOT, EXPECTED_BASE, EXPECTED_LOCK_ROOT)
     require(policy.is_hex(sha, policy.SHA), "exact 40-character SHA required")
     require(ALLOWLIST.is_file() and not ALLOWLIST.is_symlink(), "missing private reviewed SHA allowlist")
     st = ALLOWLIST.stat()

@@ -52,6 +52,28 @@ class ControllerLogTests(unittest.TestCase):
             self.assertRaises(c.policy.VerificationError,self.parsed,changed,"tablet-tools",0)
 
 class AdmissionTests(unittest.TestCase):
+    def test_pinned_wrapper_and_lock_roots_cannot_be_overridden_or_redirected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            outer=Path(temp).resolve()
+            base=outer/"controller"
+            lock=outer/"lock"
+            base.mkdir(mode=0o700)
+            lock.mkdir(mode=0o700)
+            c.validate_installation_paths(base,lock,base,lock)
+            alternate=outer/"different"
+            alternate.mkdir(mode=0o700)
+            with self.assertRaises(c.policy.VerificationError):
+                c.validate_installation_paths(alternate,lock,base,lock)
+            with self.assertRaises(c.policy.VerificationError):
+                c.validate_installation_paths(base,alternate,base,lock)
+            link=outer/"redirect"
+            link.symlink_to(base,target_is_directory=True)
+            with self.assertRaises(c.policy.VerificationError):
+                c.validate_installation_paths(link,lock,link,lock)
+            lock.chmod(0o755)
+            with self.assertRaises(c.policy.VerificationError):
+                c.validate_installation_paths(base,lock,base,lock)
+
     def test_dotenv_rejected_by_name_without_reading_content(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -142,7 +164,7 @@ class AdmissionTests(unittest.TestCase):
             path=Path(temp)/"trusted-commits.txt"
             path.write_text("b"*40+"\n")
             path.chmod(0o600)
-            with patch.object(c,"ALLOWLIST",path):
+            with patch.object(c,"ALLOWLIST",path), patch.object(c,"validate_installation_paths"):
                 with self.assertRaises(c.policy.VerificationError):
                     c.validate_local_admission(SHA)
 

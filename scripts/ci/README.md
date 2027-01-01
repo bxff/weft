@@ -20,11 +20,12 @@ untrusted public contribution natively. Public forks and all other ordinary
 CI remain GitHub-hosted.
 
 The existing reviewed local profile runner and exact toolchains are reused,
-not installed or downloaded by this controller. Set `WEFT_AIR_CI_ROOT` to the
-owner-private installation containing `run-native-profile.sh` and
-`trusted-commits.txt`, and `WEFT_AIR_CI_LOCK_ROOT` to its shared job-lock
-directory. These must refer to the same installation used by the existing
-profile runner.
+not installed or downloaded by this controller. This version pins the wrapper
+whose actual roots are `$HOME/Services/weft-ci-audit` and
+`$HOME/Services/local-ci`. Both must be owner-private real directories;
+optional `WEFT_AIR_CI_ROOT`/`WEFT_AIR_CI_LOCK_ROOT` overrides must match
+these exact roots, never redirect admission or locking to another tree.
+A different installation requires a separately reviewed wrapper plan.
 
 ```sh
 python3 -B scripts/ci/run-reviewed-air-fast.py \
