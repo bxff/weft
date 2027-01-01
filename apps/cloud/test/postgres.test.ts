@@ -37,7 +37,7 @@ test("request bodies reject declared or streamed excess, malformed UTF-8 and inv
 });
 
 test("the relay can initialize, publish and reopen with only database-owner privileges", async () => {
-  await using db = await testDatabase();
+  await using db = await testDatabase({ isolatedCluster: true });
   const name = new URL(db.url).pathname.slice(1);
   const role = "app_" + crypto.randomUUID().replaceAll("-", "");
   await db.sql`CREATE ROLE ${db.sql(role)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION`;
@@ -66,4 +66,27 @@ test("concurrent relay stops both wait for database shutdown", async () => {
   await second;
   expect((await db.sql`SELECT pg_try_advisory_xact_lock(1877,3) AS ok`)[0].ok).toBe(true);
   await expect(relay.store.totalUsageBytes()).rejects.toThrow();
+});
+
+test("fixture databases stay independent and cluster-level tests can request a separate postmaster", async () => {
+  const first = await testDatabase();
+  const firstUrl = new URL(first.url);
+  try { await first.sql`CREATE TABLE private_fixture_state(id int)`; }
+  finally { await first.close(); }
+  const second = await testDatabase();
+  try {
+    const secondUrl = new URL(second.url);
+    expect(secondUrl.pathname).not.toBe(firstUrl.pathname);
+    if (process.env.WEFT_TEST_REUSE_PG === "1") {
+      expect(secondUrl.searchParams.get("host")).toBe(firstUrl.searchParams.get("host"));
+      expect(await second.sql`SELECT 1 FROM pg_database WHERE datname=${firstUrl.pathname.slice(1)}`).toHaveLength(0);
+    }
+    expect(await second.sql`SELECT 1 FROM pg_tables WHERE tablename='private_fixture_state'`).toHaveLength(0);
+    await using own = await testDatabase({ isolatedCluster: true });
+    expect(new URL(own.url).searchParams.get("host")).not.toBe(secondUrl.searchParams.get("host"));
+    const role = "fixture_" + crypto.randomUUID().replaceAll("-", "");
+    await own.sql`CREATE ROLE ${own.sql(role)}`;
+    expect(await own.sql`SELECT 1 FROM pg_roles WHERE rolname=${role}`).toHaveLength(1);
+    expect(await second.sql`SELECT 1 FROM pg_roles WHERE rolname=${role}`).toHaveLength(0);
+  } finally { await second.close(); }
 });
