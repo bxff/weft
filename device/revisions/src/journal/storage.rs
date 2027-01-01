@@ -7,7 +7,10 @@ use std::{
     io::Read,
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 const STATE: &str = "journal.v3";
@@ -101,6 +104,9 @@ pub(super) struct Disk {
     lock: Arc<DirectoryLock>,
     data: File,
     data_version: (u64, i64, i64),
+    // Metadata is only a fast check: filesystems may coalesce same-tick writes.
+    // Once a verified frame fails its digest, never return a cached view until reopen.
+    integrity_failed: Arc<AtomicBool>,
     dirty: bool,
     stamp: Option<[u8; 32]>,
 }
@@ -135,6 +141,7 @@ impl Disk {
             lock,
             data_version: stamp(&data)?,
             dirty: false,
+            integrity_failed: Arc::new(AtomicBool::new(false)),
             data,
             stamp: None,
         };
@@ -143,6 +150,11 @@ impl Disk {
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
+        if self.integrity_failed.load(Ordering::Acquire) {
+            return Err(io::Error::other(
+                "Reopen the encrypted journal after an integrity failure",
+            ));
+        }
         same_file(&self.lock.0, &self.root)?;
         same_file(&self.data, &self.root.join(DATA))?;
         if self.data.metadata()?.nlink() != 1 || stamp(&self.data)? != self.data_version {
@@ -300,6 +312,7 @@ impl Disk {
             lock: self.lock.clone(),
             data: self.data.try_clone()?,
             data_version: self.data_version,
+            integrity_failed: self.integrity_failed.clone(),
             dirty: false,
             stamp: self.stamp,
         };
@@ -344,17 +357,23 @@ impl Disk {
 
     pub(super) fn save(&self, slot: Slot) -> io::Result<Save> {
         self.check()?;
-        let mut len = [0; 4];
-        self.data.read_exact_at(&mut len, slot.at - 4)?;
-        if u32::from_be_bytes(len) != slot.size {
-            return Err(invalid());
+        let result = (|| {
+            let mut len = [0; 4];
+            self.data.read_exact_at(&mut len, slot.at - 4)?;
+            if u32::from_be_bytes(len) != slot.size {
+                return Err(invalid());
+            }
+            let mut bytes = vec![0; slot.size as usize];
+            self.data.read_exact_at(&mut bytes, slot.at)?;
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != slot.hash {
+                return Err(invalid());
+            }
+            postcard::from_bytes(&bytes).map_err(|_| invalid())
+        })();
+        if result.is_err() {
+            self.integrity_failed.store(true, Ordering::Release);
         }
-        let mut bytes = vec![0; slot.size as usize];
-        self.data.read_exact_at(&mut bytes, slot.at)?;
-        if <[u8; 32]>::from(Sha256::digest(&bytes)) != slot.hash {
-            return Err(invalid());
-        }
-        postcard::from_bytes(&bytes).map_err(|_| invalid())
+        result
     }
 
     pub(super) fn object(&self, id: &str) -> io::Result<Vec<u8>> {
@@ -497,5 +516,36 @@ fn old_inventory_registration_recovers_only_its_verified_append_prefix() -> io::
     assert!(j.live_range(&scope, &registered, &tag));
     assert!(!j.live_range(&scope, &later, &tag));
     assert_eq!(j.read(&tag, "api/file")?, Some(vec![1]));
+    Ok(())
+}
+
+#[test]
+fn a_detected_frame_failure_invalidates_cached_reads_until_verified_reopen() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let open = || Journal::open(dir.path(), vault.clone());
+    let mut journal = open()?;
+    let mut batch = Batch::default();
+    batch
+        .put("api/file".into(), None, Some(b"kept".to_vec()))
+        .unwrap();
+    let id = journal.publish("edit", batch)?;
+    let path = dir.path().join(DATA);
+    let bytes = fs::read(&path)?;
+    let mut damaged = bytes.clone();
+    damaged[5] ^= 1;
+    fs::write(&path, damaged)?;
+    // Make the same-stamp collision deterministic, independently of fs clock granularity.
+    journal.disk.data_version = stamp(&journal.disk.data)?;
+    assert!(journal.disk.check().is_ok());
+    assert!(journal.save(&id).is_err());
+    assert!(journal.read(&id, "api/file").is_err());
+    assert!(journal.read("", "api/file").is_err());
+    fs::write(&path, bytes)?;
+    journal.disk.data_version = stamp(&journal.disk.data)?;
+    assert!(journal.read(&id, "api/file").is_err());
+    drop(journal);
+    let recovered = open()?;
+    assert_eq!(recovered.read(&id, "api/file")?, Some(b"kept".to_vec()));
     Ok(())
 }
