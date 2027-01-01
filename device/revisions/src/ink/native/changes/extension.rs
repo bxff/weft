@@ -21,9 +21,151 @@ struct Tail {
     offset: usize,
     remaining: usize,
     plain: bool,
+    // End of the last complete join. Only pens introduced by this
+    // extension, strictly after that clock, can later be retired here.
+    fresh: Option<(u64, usize)>,
 }
 
 impl Tail {
+    /// An observed single-pen erase retains its insertion links. Compare
+    /// against the actual previous items, never an inferred erase range.
+    /// Sending an erase twice or modifying older ink uses ordinary replay.
+    fn retire(
+        &mut self,
+        page: &mut NativeCheckpoint,
+        slots: &Slots,
+        data: &mut &[u8],
+    ) -> Option<()> {
+        let mut retired = BTreeMap::new();
+        while !data.is_empty() {
+            let mut rest = *data;
+            let block = read_block(&mut rest)?;
+            require(block.header[3] == 5 && block.extension.is_empty())?;
+            let mut body = block.payload;
+            require(slots.key(&mut body, 0x1f)? == self.parent)?;
+            let links = Links::read(&mut body, slots)?;
+            if links.deleted == 0 {
+                break;
+            }
+            let (floor, _) = self.fresh?;
+            require(
+                body.is_empty()
+                    && links.deleted == 1
+                    && links.id.0 == self.last.0
+                    && links.id.1 > floor
+                    && links.id.1 <= self.last.1
+                    && retired.insert(links.id, (block.header, links)).is_none(),
+            )?;
+            *data = rest;
+        }
+        if retired.is_empty() {
+            return Some(());
+        }
+        let (floor, start) = self.fresh?;
+        let mut old = page.page().get(start..self.offset)?;
+        let mut revised = Writer::default();
+        let mut removed = Vec::with_capacity(retired.len());
+        for n in floor + 1..=self.last.1 {
+            let before = old;
+            let frame = read_block(&mut old)?;
+            let id = (self.last.0, n);
+            if let Some((header, links)) = retired.remove(&id) {
+                let (item, _) = Item::read(frame.header, frame.payload, slots)?;
+                let tomb = item.erase(frame.header);
+                require(
+                    header == frame.header
+                        && tomb.links == links
+                        && matches!(item.value, Value::Line(_, time, None) if time == id),
+                )?;
+                tomb.write(&mut revised);
+                removed.push(id);
+            } else {
+                revised
+                    .data
+                    .extend_from_slice(&before[..before.len() - old.len()]);
+            }
+        }
+        require(old.is_empty() && retired.is_empty())?;
+        // Checkpoints distinguish observed ordinary erasures from the
+        // hidden losers of a move. These are local keys, in slot order.
+        if matches!(page.rules, CheckpointRules::Original) {
+            page.rules = CheckpointRules::Moves(vec![MoveEvidence::default()]);
+        }
+        let CheckpointRules::Moves(groups) = &mut page.rules else {
+            return None;
+        };
+        let [moves] = groups.as_mut_slice() else {
+            return None;
+        };
+        let plain = moves.plain.get_or_insert_with(Vec::new);
+        require(plain.len() + removed.len() <= MAX_RECORDS)?;
+        plain.extend(removed);
+        plain.sort_unstable();
+        let end = start + revised.data.len();
+        page.view.bytes.splice(start..self.offset, revised.data);
+        self.offset = end;
+        Some(())
+    }
+
+    // The cursor counts allocated IDs, even if the newest stroke was
+    // erased. Keep holes out of both the proof and future browser claims.
+    fn update_runs(&self, page: &NativeCheckpoint, runs: &mut Vec<PenRun>) -> Option<()> {
+        let mut r = runs[self.run];
+        let limit = (page.page().len() / (8 * size_of::<PenRun>())).max(64);
+        let end = runs.partition_point(|p| p.first <= (r.first.0, self.last.1));
+        let mut remaining = limit.checked_sub(runs.len() - (end - self.run))?;
+        let erases = match (&page.rules, self.fresh) {
+            (CheckpointRules::Moves(groups), Some((floor, _))) => {
+                let all = groups.first()?.plain.as_deref().unwrap_or_default();
+                let lo = all.partition_point(|k| *k <= (self.last.0, floor));
+                let hi = all.partition_point(|k| *k <= self.last);
+                &all[lo..hi]
+            }
+            _ => &[],
+        };
+        if erases.is_empty() {
+            require(remaining > 0 && end == self.run + 1)?;
+            runs[self.run].last.1 = self.last.1;
+            return Some(());
+        }
+        let mut new = Vec::new();
+        for &(_, n) in erases {
+            if r.first.1 < n {
+                remaining = remaining.checked_sub(1)?;
+                r.last.1 = n - 1;
+                new.push(r);
+            }
+            r.first.1 = n + 1;
+        }
+        if r.first.1 <= self.last.1 {
+            require(remaining > 0)?;
+            r.last.1 = self.last.1;
+            new.push(r);
+        }
+        runs.splice(self.run..end, new);
+        if runs.capacity() > limit {
+            runs.shrink_to_fit();
+        }
+        require(runs.capacity() <= limit)
+    }
+
+    // A legacy backwards erase can rely on unrelated, terminal pens
+    // between its anchors. A new erase makes its left chain nonterminal.
+    // Require the entire affected chain to be a physical suffix, outside
+    // every earlier bound. A compact erase is never a plain pen ancestor.
+    fn isolated(page: &Page, mut id: Key, mut index: usize) -> bool {
+        while let Some(item) = page.items.get(&id) {
+            if item.links.right != END || !matches!(item.value, Value::Line(_, _, None)) {
+                break;
+            }
+            if !matches!(page.order.get(index), Some(Record::Item(k)) if *k == id) {
+                return false;
+            }
+            id = item.links.left;
+            index = index.saturating_sub(1);
+        }
+        true
+    }
     fn capture(
         page: &Page,
         evidence: &Evidence,
@@ -108,6 +250,7 @@ impl Tail {
             offset: raw.len() - body.len(),
             remaining: MAX_RECORDS.checked_sub(page.record_count())?,
             plain,
+            fresh: Self::isolated(page, last, index).then_some((clock, raw.len() - body.len())),
         })
     }
 }
@@ -144,7 +287,12 @@ impl Emission {
         after: &[u8],
     ) -> Option<(NativeChange, PenRun, PenRun)> {
         let tail = self.tail.as_ref()?;
-        require(tail.plain && after.len() > before.len() && after.len() <= MAX_BYTES)?;
+        require(
+            tail.plain
+                && self.runs[tail.run].last.1 == tail.last.1
+                && after.len() > before.len()
+                && after.len() <= MAX_BYTES,
+        )?;
         let (left, right) = before.split_at_checked(tail.offset)?;
         let rest = after.strip_prefix(left)?;
         let data = rest
@@ -211,7 +359,7 @@ impl Emission {
         require(
             edit.rules == RULES
                 && !edit.initial
-                && clock > tail.last.1
+                && clock >= tail.last.1
                 && clock < LIMIT
                 && records.evidence
                     == Evidence {
@@ -222,10 +370,11 @@ impl Emission {
         let added = usize::try_from(clock - tail.last.1).ok()?;
         tail.remaining = tail.remaining.checked_sub(added)?;
         let prefix = &page.page()[..tail.prefix];
-        let data = records.bytes.strip_prefix(prefix)?;
-        require(data.len() <= MAX_BYTES - page.page().len())?;
+        let mut data = records.bytes.strip_prefix(prefix)?;
+        require(!data.is_empty() && data.len() <= MAX_BYTES - page.page().len())?;
         let table = authors(prefix)?;
         let slots = Slots::new(&table, &table)?;
+        tail.retire(&mut page, &slots, &mut data)?;
         let mut out = Writer::default();
         append_run(data, &slots, tail.parent, clock, &mut tail.last, &mut out)?;
         require(out.data == data)?;
@@ -236,7 +385,7 @@ impl Emission {
         page.view.bytes.splice(tail.offset..tail.offset, out.data);
         tail.offset += data.len();
         page.view.evidence.clock = clock;
-        self.runs[tail.run].last.1 = clock;
+        tail.update_runs(&page, &mut self.runs)?;
         #[cfg(test)]
         crate::ink::EXTENDED_PENS.set(crate::ink::EXTENDED_PENS.get() + added);
         Some((page, self))

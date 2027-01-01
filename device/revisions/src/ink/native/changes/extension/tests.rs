@@ -2,6 +2,8 @@ use super::*;
 use crate::codec::{encode_page, Fields};
 use crate::ink::native::tests::{read, stroke};
 
+mod retire;
+
 fn rewrite(raw: &[u8], change: impl FnOnce(&mut Page<'_>)) -> Vec<u8> {
     let mut page = read(raw);
     change(&mut page);
@@ -26,6 +28,56 @@ fn joined(edits: &[&NativeChange]) -> (NativeCheckpoint, Emission) {
     let (page, proof) = apply_with_runs(None, edits).unwrap();
     assert_eq!(page, apply_borrowed(None, edits).unwrap());
     (page, proof.expect("missing complete ownership"))
+}
+
+#[test]
+fn replace_retire_and_redraw_recent_ink_match_eager_and_restarted_readers() {
+    let raw = blank(&[[1; 16], [2; 16]]).data;
+    let mut history = vec![
+        native_changes(None, &raw).unwrap(),
+        append(&raw, END, 14..=15),
+    ];
+    let (mut page, mut proof) = joined(&history.iter().collect::<Vec<_>>());
+    // Draw, move, resize, duplicate, delete, undo, redo and interior erases.
+    for (drop, count) in [
+        (&[][..], 6),
+        (&[20, 21], 2),
+        (&[22, 23], 2),
+        (&[], 2),
+        (&[26, 27], 0),
+        (&[], 2),
+        (&[28, 29], 0),
+        (&[16, 18], 0),
+        (&[17, 19, 24], 1),
+        (&[], 1),
+    ] {
+        let high = page.max_clock();
+        let mut bytes = page.page().to_vec();
+        if !drop.is_empty() {
+            retire_lines(&mut bytes, drop.iter().map(|&c| ([2; 16], c)).collect()).unwrap();
+        }
+        let mut out = Writer {
+            data: bytes,
+            ..Default::default()
+        };
+        for i in 1..=count {
+            stroke(&mut out, (2, high + i), (2, high + i - 1), 3, false);
+        }
+        let edit = native_changes(Some(page.page()), &out.data).unwrap();
+        let cold = native_apply(Some(&page), std::slice::from_ref(&edit)).unwrap();
+        history.push(edit);
+        let all = history.iter().collect::<Vec<_>>();
+        let (expected, ranges) = joined(&all);
+        assert_eq!(cold, expected);
+        (page, proof) = proof
+            .extend(page, &all)
+            .unwrap_or_else(|| panic!("replayed {drop:?} + {count}"));
+        assert_eq!(page, expected);
+        assert_eq!(proof.runs, ranges.runs);
+        assert_eq!(page.max_clock(), high + count);
+        let restored = postcard::from_bytes(&postcard::to_allocvec(&page).unwrap()).unwrap();
+        assert_eq!(native_apply(Some(&restored), &history).unwrap(), page);
+    }
 }
 
 // The losing move has no payload on disk. Its original samples and the
