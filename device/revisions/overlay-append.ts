@@ -1,5 +1,5 @@
 import { isPageOverlay, itemRefKey, type OverlayDocument, type OverlayShape } from '../../packages/sync-engine/src/types'
-import { sameBytes } from '../../packages/sync-engine/src/storage'
+import { exactBytes, exactByteRange } from './exact-proof-bytes'
 
 // The ordinary full parser, also used for the newly serialized tail.
 export function parseOverlay(data?: Uint8Array): OverlayDocument {
@@ -23,7 +23,7 @@ const rowSpans = Symbol('accepted overlay spans')
 function canonicalEnvelope(bytes: Uint8Array) {
     const n = bytes.length - 2
     return n > start.length && bytes[n - 1] === 125 && bytes[n] === 93 && bytes[n + 1] === 125 &&
-        sameBytes(bytes.subarray(0, start.length), start)
+        exactBytes(bytes.subarray(0, start.length), start)
 }
 
 // A certificate contains only accepted immutable bytes and exact location,
@@ -49,7 +49,7 @@ export function matchesOverlayEncodeCertificate<T extends object>(
     prior: Uint8Array | undefined,
 ): boolean {
     return !!certificate && !!prior && certificate.stream === stream && certificate.page === page &&
-        sameBytes(certificate.bytes, prior)
+        exactBytes(certificate.bytes, prior)
 }
 
 // Fresh rows must be ordinary deterministic JSON records. In particular a
@@ -170,8 +170,7 @@ function sameRowAt(actual: Uint8Array, at: number, expected: Uint8Array,
     from: number, end: number): boolean {
     const length = end - from
     if (length <= 0 || at + length > actual.length - 2) return false
-    for (let i = 0; i < length; i++) if (actual[at + i] !== expected[from + i]) return false
-    return true
+    return exactByteRange(actual, at, expected, from, length)
 }
 
 // Previous rows are literally the unchanged prefix of the submitted
@@ -235,11 +234,11 @@ export function certifyAcceptedOverlay<T extends object>(
     if (!old) return
     const gateStart = performance.now()
     const n = prior.length - 2
-    if (submitted[n] !== 44 || !sameBytes(submitted.subarray(0, n), prior.subarray(0, n))) return
-    if (sameBytes(actual, submitted)) return { stream, page, bytes: actual.slice() }
-    if (actual[n] === 44 && sameBytes(actual.subarray(0, n), prior.subarray(0, n))) {
+    if (submitted[n] !== 44 || !exactByteRange(submitted, 0, prior, 0, n)) return
+    if (exactBytes(actual, submitted)) return { stream, page, bytes: actual.slice() }
+    if (actual[n] === 44 && exactByteRange(actual, 0, prior, 0, n)) {
         const fresh = encode({ shapes: sheet.shapes.slice(old.size) })
-        if (!sameBytes(actual.subarray(n + 1), fresh.subarray(start.length))) return
+        if (!exactBytes(actual.subarray(n + 1), fresh.subarray(start.length))) return
         return { stream, page, bytes: actual.slice() }
     }
     // A span proof belongs only to the exact accepted bytes, location and
@@ -272,10 +271,10 @@ export function reparseAppendedOverlay(
     if (!oldRows.length || applied.tombstones !== undefined || Object.keys(applied).length !== 1 ||
         applied.shapes.length <= oldRows.length || !oldRows.every((row, i) => applied.shapes[i] === row) ||
         n <= start.length || prior[n - 1] !== 125 || prior[n] !== 93 || prior[n + 1] !== 125 ||
-        !sameBytes(prior.subarray(0, start.length), start) ||
+        !exactBytes(prior.subarray(0, start.length), start) ||
         updated.length <= n + 3 || updated[n] !== 44 ||
         updated[updated.length - 2] !== 93 || updated[updated.length - 1] !== 125 ||
-        !sameBytes(updated.subarray(0, n), prior.subarray(0, n))) return
+        !exactByteRange(updated, 0, prior, 0, n)) return
     const suffix = updated.subarray(n + 1)
     const bytes = new Uint8Array(start.length + suffix.length)
     bytes.set(start)

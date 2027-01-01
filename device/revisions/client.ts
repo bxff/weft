@@ -5,6 +5,7 @@ import { BrowserStorage, inputTurn, LocalLog, notifyBrowser, type BrowserField }
 import { BookImportError, importBook, inspectInk, type BookImport, type BookSource } from './import-book'
 import { RmDocument } from '../../packages/rm-format/src/index'
 import { nativeAppendBasis, verifiedNativeTail, type NativeAppendBasis } from './native-tail-roundtrip'
+import { exactBytes } from './exact-proof-bytes'
 import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
@@ -3770,10 +3771,10 @@ export class Notebook {
         // An exact prior byte sequence already round-tripped under the
         // same ink-only parser. Read the signed page normally; reuse that
         // proof only when every byte matches, never on a revision or hash.
-        const checkedPrior = inkOnly && before && this.inkRoundTrip && sameBytes(before, this.inkRoundTrip)
+        const checkedPrior = inkOnly && before && this.inkRoundTrip && exactBytes(before, this.inkRoundTrip)
         if (checkedPrior) performance.mark('weft-trace:page.prior-roundtrip-reused')
         const raw=checkedPrior ? before!.slice() : base.serialize()
-        if(before && !sameBytes(before,raw)) throw Error('Unsupported native page')
+        if(before && !exactBytes(before,raw)) throw Error('Unsupported native page')
         // A tldraw paste can have several placements of one file, along with
         // other canvas edits. Keep their bytes in the same local revision.
         const photos = new Map<string, { filename: string; bytes: Uint8Array }>()
@@ -3891,7 +3892,7 @@ export class Notebook {
                         updated = encode(overlay)
                     }
                     if ((drawAppend && overlay.shapes.length !== count) ||
-                        !sameBytes(original ?? encode(parseOverlay(prior)), updated)) next = updated
+                        !exactBytes(original ?? encode(parseOverlay(prior)), updated)) next = updated
                     // Reuse parsed old rows only for a proved actual change.
                     if (!next) appended = undefined
                     if (appended && plainAppend && appendPrior) appendBase = {
@@ -3918,11 +3919,11 @@ export class Notebook {
                     // the exact native prefix and newly decoded frames.
                     const nativeTail = nativeAppend && before &&
                         verifiedNativeTail(nativeAppend.basis, before, after, saved, nativeAppend.added)
-                    if (!nativeTail && !sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
+                    if (!nativeTail && !exactBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
                     if (nativeTail) performance.mark('weft-lab:native-roundtrip-tail')
                     performance.measure('weft-lab:prepare.native-roundtrip-check', { start: nativeCheckStart, duration: performance.now() - nativeCheckStart })
                     performance.mark('weft-trace:page.native-roundtrip-end')
-                    const changed=!sameBytes(originalPage,after)
+                    const changed=!exactBytes(originalPage,after)
                     if(!next&&!changed) throw noop
                     return { authorUuid, clockFloor, changed, next, clock: doc.maxClock(),
                         bytes: after, doc: saved, overlay, encoded: next ?? prior, bindings, appendBase }
@@ -3985,9 +3986,9 @@ export class Notebook {
         const [{ ink }, overlay] = await Promise.all([
             this.nativeBytes(revision, page), this.read(revision, shapes)])
         performance.mark('weft-trace:page.committed-read-end')
-        const sameInk = checked && sameBytes(ink, checked.bytes)
+        const sameInk = checked && exactBytes(ink, checked.bytes)
         const saved = sameInk ? checked!.doc : parseTextPage(ink, inkOnly)
-        const sheet = checked && sameBytes(overlay ?? null, checked.encoded ?? null) ? checked.overlay : parseOverlay(overlay)
+        const sheet = checked && exactBytes(overlay ?? null, checked.encoded ?? null) ? checked.overlay : parseOverlay(overlay)
         // Retain only a proved exact read after the complete normal edit
         // validation, bounded to one page. A different byte sequence or
         // parse mode always uses the original reserialization check.

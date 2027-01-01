@@ -2,7 +2,7 @@ import {
     HEADER_V6, writeBlocks, crdtId, crdtIdEquals, isEndMarker,
     type CrdtId, type RmBlock, type RmDocument, type SceneLineItemBlock,
 } from '../../packages/rm-format/src/index'
-import { sameBytes } from '../../packages/sync-engine/src/storage'
+import { exactBytes, exactByteRange } from './exact-proof-bytes'
 
 /**
  * A structural snapshot of the *ordinary parsed* old page. The caller
@@ -32,7 +32,7 @@ export function nativeAppendBasis(
     doc: RmDocument, before: Uint8Array, authorUuid: string,
 ): NativeAppendBasis | undefined {
     try {
-        if (doc.readOnly || !sameBytes(before.subarray(0, HEADER_V6.length), HEADER_V6)) return
+        if (doc.readOnly || !exactBytes(before.subarray(0, HEADER_V6.length), HEADER_V6)) return
         const authors = doc.authorTable()
         const layers = doc.layers()
         const last = doc.blocks.at(-1)
@@ -83,7 +83,7 @@ export function verifiedNativeTail(
     basis: NativeAppendBasis, before: Uint8Array, after: Uint8Array, saved: RmDocument, added: number,
 ): boolean {
     if (basis.before !== before || saved.readOnly || !Number.isSafeInteger(added) || added < 1 ||
-        after.length <= before.length || !sameBytes(before, after.subarray(0, before.length)) ||
+        after.length <= before.length || !exactByteRange(before, 0, after, 0, before.length) ||
         saved.blocks.length !== basis.count + added) return false
     try {
         const authors = saved.authorTable()
@@ -100,7 +100,7 @@ export function verifiedNativeTail(
         // The exact byte comparison also excludes any unsupported trailing
         // fragment that the forgiving ordinary full decoder might ignore.
         const encoded = writeBlocks(suffix)
-        return sameBytes(encoded.subarray(0, HEADER_V6.length), HEADER_V6) &&
-            sameBytes(encoded.subarray(HEADER_V6.length), after.subarray(before.length))
+        return exactBytes(encoded.subarray(0, HEADER_V6.length), HEADER_V6) &&
+            exactBytes(encoded.subarray(HEADER_V6.length), after.subarray(before.length))
     } catch { return false } // The original full reserialization reports errors.
 }
