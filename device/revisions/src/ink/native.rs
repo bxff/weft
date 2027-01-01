@@ -1906,13 +1906,16 @@ impl<'a> Page<'a> {
         Some(page)
     }
 
-    fn write(&self, live: &Table, target: &Table, size: usize) -> Option<Vec<u8>> {
-        let mut w = Writer::default();
-        let records = self.order.len()
+    fn record_count(&self) -> usize {
+        self.order.len()
             + self.layers.len() * 3
             + self.text.as_ref().map_or(0, Text::records)
-            + self.images.iter().map(Registry::records).sum::<usize>();
-        require(records <= MAX_RECORDS)?;
+            + self.images.iter().map(Registry::records).sum::<usize>()
+    }
+
+    fn write(&self, live: &Table, target: &Table, size: usize) -> Option<Vec<u8>> {
+        let mut w = Writer::default();
+        require(self.record_count() <= MAX_RECORDS)?;
         w.data.reserve(size);
         w.data.extend(HEADER);
         let mut emitted_text = false;

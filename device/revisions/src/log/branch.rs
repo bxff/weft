@@ -165,6 +165,7 @@ impl Log {
         self.photos.take();
         self.backups.take();
         self.cache.get_mut().clear();
+        self.previous = Default::default();
         Ok(())
     }
 

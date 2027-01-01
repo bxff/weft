@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 
+mod extension;
+pub(crate) use extension::Emission;
 mod items;
 mod motion;
 pub(crate) use motion::{Series, Shift, Trace, Translation};
@@ -1321,11 +1323,11 @@ pub(crate) fn apply_borrowed(
 }
 
 // Keep the exact displayed ownership from the final writer if it can
-// be represented compactly. This never proves a page is appendable.
+// be represented compactly. Only a subset also admits a tail extension.
 pub(crate) fn apply_with_runs(
     base: Option<&NativeCheckpoint>,
     changes: &[&NativeChange],
-) -> Option<(NativeCheckpoint, Option<Vec<PenRun>>)> {
+) -> Option<(NativeCheckpoint, Option<Emission>)> {
     if base.is_some() {
         return apply_borrowed(base, changes).map(|p| (p, None));
     }
@@ -1605,7 +1607,7 @@ fn apply_inner<'a>(
     base: Option<&'a NativeCheckpoint>,
     changes: impl Iterator<Item = &'a NativeChange> + Clone,
     usage: RangeUse,
-    runs: Option<&mut Option<Vec<PenRun>>>,
+    runs: Option<&mut Option<Emission>>,
 ) -> Option<NativeCheckpoint> {
     let old = if let Some(cp) = base {
         Some(cp.inputs()?)
@@ -1637,7 +1639,7 @@ pub fn native_hash(page: &[u8]) -> Option<[u8; 32]> {
 fn combine<'a>(
     inputs: impl Iterator<Item = Input<'a>>,
     usage: RangeUse,
-    mut runs: Option<&mut Option<Vec<PenRun>>>,
+    mut runs: Option<&mut Option<Emission>>,
 ) -> Option<NativeCheckpoint> {
     let mut groups = BTreeMap::<Conversion, Vec<Source>>::new();
     let mut budget = MAX_INPUT;

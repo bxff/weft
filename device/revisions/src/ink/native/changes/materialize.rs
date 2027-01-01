@@ -317,7 +317,7 @@ impl<'a> Context<'a> {
         table: &Table,
         usage: RangeUse,
         evidence: &Evidence,
-        runs: Option<&mut Option<Vec<PenRun>>>,
+        runs: Option<(&mut Option<Emission>, bool)>,
     ) -> Option<Vec<u8>> {
         let (authors, migration) = self.prefix(table);
         let mut order = vec![Record::Raw(&authors)];
@@ -386,8 +386,9 @@ impl<'a> Context<'a> {
         scene.valid_ranges(usage)?;
         let attached = scene.attached(scene.layers.keys().copied())?;
         let raw = scene.write(table, table, 0)?;
-        if let Some(out) = runs {
-            *out = emitted_runs(&scene, table, &attached, raw.len());
+        if let Some((out, joined)) = runs {
+            *out = emitted_runs(&scene, table, &attached, raw.len())
+                .map(|pens| Emission::new(&scene, evidence, table, &raw, pens, joined));
         }
         Some(raw)
     }
@@ -449,7 +450,7 @@ fn emitted_runs(
 pub(super) fn join(
     sources: &[Source],
     usage: RangeUse,
-    runs: Option<&mut Option<Vec<PenRun>>>,
+    runs: Option<&mut Option<Emission>>,
 ) -> Option<(Records, MoveEvidence, Vec<u8>, bool)> {
     compose(sources, usage, false, runs)
 }
@@ -463,7 +464,7 @@ fn compose(
     sources: &[Source],
     mut usage: RangeUse,
     prior_format: bool,
-    mut runs: Option<&mut Option<Vec<PenRun>>>,
+    mut runs: Option<&mut Option<Emission>>,
 ) -> Option<(Records, MoveEvidence, Vec<u8>, bool)> {
     let winner = sources
         .iter()
@@ -654,7 +655,15 @@ fn compose(
         });
     let runs = runs
         .filter(|_| usage == RangeUse::Display && !chronological && projection.omitted.is_empty());
-    let bytes = context.emit(result, &table, usage, &evidence, runs)?;
+    // A second distinct observation can change how the trailing text
+    // style is projected. Only extend an already joined observation.
+    let bytes = context.emit(
+        result,
+        &table,
+        usage,
+        &evidence,
+        runs.map(|r| (r, sources.len() > 1)),
+    )?;
     Some((
         Records { bytes, evidence },
         hidden,

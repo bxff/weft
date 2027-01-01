@@ -327,8 +327,8 @@ impl Cached {
     }
 }
 
-// Disposable proof stored beside the exact cached projection. Never serialized
-// or reused when ink, paper selection or the overlay is invalidated.
+// Disposable proof stored beside the exact cached projection. A new
+// selection always has to establish its own overlay checks.
 #[derive(Clone)]
 pub(super) struct CacheRow {
     pub value: Cached,
@@ -336,7 +336,7 @@ pub(super) struct CacheRow {
     pub overlay_checked: bool,
     pub pen_run: Option<ink::PenRun>,
     // Exact live ownership, weaker than the chain required by append_pens.
-    pub emitted: Option<Vec<ink::PenRun>>,
+    pub emitted: Option<ink::Emission>,
 }
 
 #[derive(Default)]
@@ -344,7 +344,52 @@ struct FoldProof {
     #[cfg_attr(not(unix), allow(dead_code))]
     overlay_checked: bool,
     pen_run: Option<ink::PenRun>,
-    emitted: Option<Vec<ink::PenRun>>,
+    emitted: Option<ink::Emission>,
+}
+
+// A single invalidated unprojected page, consumed at most once. No page
+// copies on receipt or log cloning. Missing the hint only costs a replay.
+#[derive(Default)]
+pub(super) struct PreviousPage(
+    std::cell::Cell<Option<Box<(String, ink::NativeCheckpoint, ink::Emission)>>>,
+);
+
+impl Clone for PreviousPage {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PreviousPage {
+    pub fn keep(&mut self, name: &str, cache: &mut BTreeMap<String, CacheRow>) -> bool {
+        let Some(CacheRow {
+            value: Cached::Page(page),
+            emitted: Some(proof),
+            ..
+        }) = cache.remove(name)
+        else {
+            return false;
+        };
+        if !proof.can_extend() {
+            return false;
+        }
+        self.0.set(Some(Box::new((name.into(), page, proof))));
+        true
+    }
+
+    fn extend(
+        &self,
+        name: &str,
+        edits: &[&ink::NativeChange],
+    ) -> Option<(ink::NativeCheckpoint, ink::Emission)> {
+        let slot = self.0.take()?;
+        if slot.0 != name {
+            self.0.set(Some(slot));
+            return None;
+        }
+        let (_, page, proof) = *slot;
+        proof.extend(page, edits)
+    }
 }
 
 pub(super) fn fold(
@@ -504,8 +549,8 @@ fn fold_selected(
                                     || matches!(page, std::borrow::Cow::Borrowed(_))
                                         && row
                                             .emitted
-                                            .as_deref()
-                                            .is_some_and(|runs| projection.covered_by(runs)))
+                                            .as_ref()
+                                            .is_some_and(|p| projection.covered_by(&p.runs)))
                         });
                     match if exact_run {
                         Ok(())
@@ -1046,7 +1091,17 @@ fn fold_selected(
                         .strip_suffix("/ink")
                         .is_some_and(|id| log.paths.contains_key(&format!("{id}/overlay")))
                 {
-                    let (page, pens) = ink::apply_with_runs(None, &edits)?;
+                    // A complete direct selection at both ends. Historical
+                    // pins, skipped ranks and paper changes use ordinary replay.
+                    let previous = if last_drop.is_none() && edits.len() == path.len() {
+                        log.previous.extend(name, &edits)
+                    } else {
+                        None
+                    };
+                    let (page, pens) = match previous {
+                        Some((page, proof)) => (page, Some(proof)),
+                        None => ink::apply_with_runs(None, &edits)?,
+                    };
                     emitted = pens;
                     Some((page, None))
                 } else {
@@ -1078,9 +1133,14 @@ fn fold_selected(
             if let Some(id) = name.strip_suffix("/ink") {
                 let overlay = format!("{id}/overlay");
                 if let Some(overlays) = log.paths.get(&overlay) {
-                    if let Some(projected) =
-                        shapes::project(log, &overlay, overlays, have, &page, emitted.as_deref())?
-                    {
+                    if let Some(projected) = shapes::project(
+                        log,
+                        &overlay,
+                        overlays,
+                        have,
+                        &page,
+                        emitted.as_ref().map(|p| p.runs.as_slice()),
+                    )? {
                         state = Some(projected)
                     }
                 }

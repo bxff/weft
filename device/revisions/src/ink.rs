@@ -86,11 +86,15 @@ fn pen_payload(data: &mut &[u8], version: u8, native: bool) -> Option<()> {
 }
 
 mod native;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXTENDED_PENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 pub(crate) use native::changes::{
     append_pens, append_projected, apply_borrowed, apply_with_runs, archive_append, covered_tail,
     held_replacement, identity_apply, identity_hash, import_snapshot, pending_successor,
     rebind_snapshot, recorded_restore, recovered_pen, selected_snapshot, snapshot_changes,
-    unattached_ink, PenRun, Series, Shift, Trace, Translation,
+    unattached_ink, Emission, PenRun, Series, Shift, Trace, Translation,
 };
 #[cfg(unix)]
 pub(crate) use native::changes::{covered_append, installed_tail, rebind_physical};

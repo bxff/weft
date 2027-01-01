@@ -75,6 +75,7 @@ mod emitted_runs {
         let Some(runs) = runs else {
             return (actual, None);
         };
+        let runs = runs.runs;
         assert_eq!(actual.delivery_bytes().as_ref(), actual.page());
         assert!(runs.windows(2).all(|pair| pair[0].last < pair[1].first));
         let budget = actual.page().len() / (8 * size_of::<crate::ink::PenRun>());

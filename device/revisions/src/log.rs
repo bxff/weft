@@ -349,6 +349,7 @@ pub struct Log {
     // into checkpoints or used as proof of receipt.
     anchor: wire::DrawingCache,
     cache: std::cell::RefCell<BTreeMap<String, delta::CacheRow>>,
+    previous: delta::PreviousPage,
     archive_cut: std::cell::RefCell<Option<delta::ArchiveCut>>,
     page_order: std::cell::OnceCell<std::sync::Arc<[String]>>,
     paper: std::cell::OnceCell<std::sync::Arc<paper::Scope>>,
@@ -389,6 +390,7 @@ impl Log {
             drawing: Default::default(),
             anchor: Default::default(),
             cache: Default::default(),
+            previous: Default::default(),
             archive_cut: Default::default(),
         }
     }
@@ -997,6 +999,32 @@ impl Log {
         self.anchor.accept(save.generation, opening);
         if let Some(fork) = body.fork {
             self.fork = Some((rank.clone(), fork))
+        }
+        // Only a direct append to the immutable path can use the prior
+        // projection. Move it out before invalidation, never expose it as a hit.
+        self.previous = Default::default();
+        if body.inherited.is_empty()
+            && body.named_draft.is_none()
+            && self.fork.is_none()
+            && !changed.contains("content")
+            && !changed.contains("pdf")
+            && !changed.contains("epub")
+        {
+            for (name, change) in &body.edits {
+                if matches!(change, Change::Native(_))
+                    // A checkpoint can reduce other files while retaining
+                    // this page's entire native and overlay paths.
+                    && self.base(name).is_none()
+                    && self
+                        .paths
+                        .get(name)
+                        .and_then(|p| p.last_key_value())
+                        .is_some_and(|(last, _)| last < &rank)
+                    && self.previous.keep(name, self.cache.get_mut())
+                {
+                    break;
+                }
+            }
         }
         for c in body
             .inherited

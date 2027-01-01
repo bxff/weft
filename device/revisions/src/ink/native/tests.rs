@@ -10,7 +10,7 @@ fn page(writer: u8) -> Writer {
     blank(&names)
 }
 
-fn stroke(w: &mut Writer, id: Key, left: Key, color: u8, deleted: bool) {
+pub(super) fn stroke(w: &mut Writer, id: Key, left: Key, color: u8, deleted: bool) {
     let mut pen = hex::decode(
         "031411000000240000000038000000000000004044000000005c0e0000000000f04100000000000014000080",
     )
@@ -34,7 +34,7 @@ fn stroke(w: &mut Writer, id: Key, left: Key, color: u8, deleted: bool) {
     .write(w)
 }
 
-fn read(bytes: &[u8]) -> Page<'_> {
+pub(super) fn read(bytes: &[u8]) -> Page<'_> {
     let t = authors(bytes).unwrap();
     Page::read(bytes, &Slots::new(&t, &t).unwrap()).unwrap()
 }
