@@ -235,13 +235,24 @@ for (const change of ['text', 'delete', 'move and return'] as const) test('undo 
         await check()
     })
 
-async function typeColumn(page: Page, text: string, at = 'End') {
+async function editColumn(page: Page, text: string, at = 'End') {
     await page.getByTestId('tools.device-text').click()
     await expect(page.locator('[data-shape-type=device-text] .ProseMirror')).toBeFocused()
     await page.keyboard.press(at)
     await page.keyboard.type(text)
     await page.keyboard.press('Escape')
+}
+
+async function typeColumn(page: Page, text: string, at = 'End') {
+    await editColumn(page, text, at)
+    // Offline fixtures must still observe the local durable save.
     await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+}
+
+async function publishColumn(page: Page, text: string) {
+    // Online commits may reach the relay before the local-only notice paints.
+    // Observe the actual successful append and the resulting synced state.
+    await publish(page, () => editColumn(page, text))
 }
 
 test('draw on imported text, then edit the same column after the ink renumbers its author', async ({ page, browser }) => {
@@ -292,16 +303,13 @@ test('Undo in the typed column edits just the local characters', async ({ page, 
     const key = await createLibrary(page)
     await createItem(page, 'Column')
     await openNotebook(page, 'Column')
-    await typeColumn(page, 'Start')
-    await expect(page.getByText('Synced with Weft.')).toBeVisible()
-    await typeColumn(page, ' here')
-    await expect(page.getByText('Synced with Weft.')).toBeVisible()
+    await publishColumn(page, 'Start')
+    await publishColumn(page, ' here')
     const peer = await browser.newPage()
     await login(peer)
     await unlock(peer, key)
     await openNotebook(peer, 'Column')
-    await typeColumn(peer, ' today')
-    await expect(peer.getByText('Synced with Weft.')).toBeVisible()
+    await publishColumn(peer, ' today')
     await peer.close()
     await page.bringToFront()
     const column = page.locator('[data-shape-type=device-text]')
@@ -310,7 +318,7 @@ test('Undo in the typed column edits just the local characters', async ({ page, 
         await replay(page, action)
         await expect(column).toContainText(action === 'Undo' ? 'Start today' : 'Start here today')
     }
-    await typeColumn(page, '!')
+    await publishColumn(page, '!')
     await button(page, 'Close').click()
     await openNotebook(page, 'Column')
     await expect(column).toContainText('Start today!')
@@ -320,8 +328,7 @@ async function sharedColumn(page: Page) {
     const key = await createLibrary(page)
     await createItem(page, 'Shared')
     await openNotebook(page, 'Shared')
-    await typeColumn(page, 'Start')
-    await expect(page.getByText('Synced with Weft.')).toBeVisible()
+    await publishColumn(page, 'Start')
     const peer = await page.context().newPage()
     await peer.goto('/library')
     await openNotebook(peer, 'Shared')
@@ -409,8 +416,7 @@ test('a second offline tab formats the characters created on its branch', async 
     await createLibrary(page)
     await createItem(page, 'Tabs')
     await openNotebook(page, 'Tabs')
-    await typeColumn(page, 'Start')
-    await expect(page.getByText('Synced with Weft.')).toBeVisible()
+    await publishColumn(page, 'Start')
     const other = await context.newPage()
     await other.goto('/library')
     await openNotebook(other, 'Tabs')
