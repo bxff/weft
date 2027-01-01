@@ -7,7 +7,11 @@ pub(crate) mod tests;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{fs, io, path::Path};
-use zbus::{connection::Builder, interface};
+use zbus::{
+    connection::Builder,
+    interface,
+    object_server::{DispatchResult, Interface, SignalContext},
+};
 
 const SERVICE: &str = "no.remarkable.sync";
 const PATH: &str = "/Synchronizer";
@@ -192,27 +196,16 @@ impl Synchronizer {
         eprintln!("dbus <- setAvailableDiskSpace({available})");
     }
 
-    /// Called by xochitl when it wants a sync pass.
+    /// Called by xochitl when it wants a sync pass. The registered Legacy
+    /// dispatch wrapper starts the existing work only after the generated
+    /// unit reply has been sent. Keep the original generated XML and reply.
     #[zbus(name = "execute")]
     fn execute(
         &mut self,
         _base_path: &str,
         _request: ExecuteRequest,
-        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(connection)] _conn: &zbus::Connection,
     ) {
-        let conn = conn.clone();
-        let pending = self.pending.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let reload = pending.lock().unwrap().take();
-            if let Some((doc_id, paths)) = reload {
-                if let Err(e) = emit_full_sync_sequence(&conn, &doc_id, &paths).await {
-                    eprintln!("dbus x execute emit error: {e}");
-                }
-            } else {
-                let _ = emit_empty_sync(&conn).await;
-            }
-        });
     }
 
     #[zbus(name = "triggerReload")]
@@ -301,6 +294,78 @@ pub(crate) async fn start_paired(peer: Arc<crate::paired::Peer>) -> zbus::Result
     .await
 }
 
+// zbus 4.4's ResponseDispatchNotifier<()> preserves an empty wire body,
+// but its interface macro also advertises a spurious empty output arg.
+// Delegate the generated Legacy interface unchanged, including XML and
+// invalid-input replies; only schedule execute work after successful reply
+// dispatch. The locked zbus version's Interface trait is the dispatch boundary.
+#[derive(Default)]
+struct LegacyResponseDispatch(Synchronizer);
+
+#[zbus::export::async_trait::async_trait]
+impl Interface for LegacyResponseDispatch {
+    fn name() -> zbus::names::InterfaceName<'static> {
+        <Synchronizer as Interface>::name()
+    }
+
+    fn spawn_tasks_for_methods(&self) -> bool {
+        self.0.spawn_tasks_for_methods()
+    }
+
+    async fn get(&self, name: &str) -> Option<zbus::fdo::Result<zbus::zvariant::OwnedValue>> {
+        self.0.get(name).await
+    }
+
+    async fn get_all(&self) -> zbus::fdo::Result<std::collections::HashMap<String, zbus::zvariant::OwnedValue>> {
+        self.0.get_all().await
+    }
+
+    fn set<'call>(&'call self, name: &'call str, value: &'call zbus::zvariant::Value<'_>, ctxt: &'call SignalContext<'_>) -> DispatchResult<'call> {
+        self.0.set(name, value, ctxt)
+    }
+
+    async fn set_mut(&mut self, name: &str, value: &zbus::zvariant::Value<'_>, ctxt: &SignalContext<'_>) -> Option<zbus::fdo::Result<()>> {
+        self.0.set_mut(name, value, ctxt).await
+    }
+
+    fn call<'call>(&'call self, server: &'call zbus::ObjectServer, connection: &'call zbus::Connection, msg: &'call zbus::Message, name: zbus::names::MemberName<'call>) -> DispatchResult<'call> {
+        self.0.call(server, connection, msg, name)
+    }
+
+    fn call_mut<'call>(&'call mut self, server: &'call zbus::ObjectServer, connection: &'call zbus::Connection, msg: &'call zbus::Message, name: zbus::names::MemberName<'call>) -> DispatchResult<'call> {
+        // The generated method dispatch deserializes the same pair. Do not
+        // schedule work for an invalid method call even if its error reply
+        // was sent successfully.
+        let valid_execute = name.as_str() == "execute"
+            && msg.body().deserialize::<(&str, ExecuteRequest)>().is_ok();
+        let pending = self.0.pending.clone();
+        match self.0.call_mut(server, connection, msg, name) {
+            DispatchResult::Async(reply) if valid_execute => {
+                DispatchResult::Async(Box::pin(async move {
+                    reply.await?;
+                    let conn = connection.clone();
+                    tokio::spawn(async move {
+                        let reload = pending.lock().unwrap().take();
+                        if let Some((doc_id, paths)) = reload {
+                            if let Err(e) = emit_full_sync_sequence(&conn, &doc_id, &paths).await {
+                                eprintln!("dbus x execute emit error: {e}");
+                            }
+                        } else {
+                            let _ = emit_empty_sync(&conn).await;
+                        }
+                    });
+                    Ok(())
+                }))
+            }
+            other => other,
+        }
+    }
+
+    fn introspect_to_writer(&self, writer: &mut dyn std::fmt::Write, level: usize) {
+        self.0.introspect_to_writer(writer, level)
+    }
+}
+
 async fn start_current(builder: Builder<'_>, service: current::Synchronizer) -> zbus::Result<Bus> {
     let conn = builder.serve_at(PATH, service)?.build().await?;
     Ok(Bus {
@@ -316,7 +381,7 @@ async fn start_on(builder: Builder<'_>, profile: Profile) -> zbus::Result<Bus> {
     }
 
     let conn = builder
-        .serve_at(PATH, Synchronizer::default())?
+        .serve_at(PATH, LegacyResponseDispatch::default())?
         .build()
         .await?;
     Ok(Bus { conn, profile })
