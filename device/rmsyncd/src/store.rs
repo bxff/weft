@@ -61,7 +61,7 @@ struct Publications {
 enum Publication {
     File(FileStamp),
     // Child installs change directory timestamps. Only the exact directory
-    // held open by an ongoing enrollment can witness its own rename.
+    // held open by an ongoing install can witness its own rename.
     Folder(std::sync::Weak<File>),
 }
 
@@ -111,7 +111,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct FileStamp {
     device: u64,
     inode: u64,
@@ -590,7 +590,7 @@ impl Store {
         revision: &str,
         earlier: impl FnOnce(&[u8], u64) -> bool,
         check_group: impl Fn() -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<FileStamp>> {
         let lock = self.page_lock(doc, page).await;
         let _guard = lock.lock().await;
         // Never wait on another notebook's proof with Qt's shared
@@ -601,7 +601,7 @@ impl Store {
         let native_locks = std::cell::RefCell::new(self.lock_editor_page(doc)?);
         let (hash, stamp) = self.sync_installed_page(doc, page, revision)?;
         if self.stock_owns_index {
-            return Ok(());
+            return Ok(stamp);
         }
         let path = self.page_path(doc, page);
         let verify_page = || {
@@ -640,7 +640,7 @@ impl Store {
         };
         self.patch_tree(doc, page, &previous, &hash, prove, verify_page)?;
         verify_page()?;
-        Ok(())
+        Ok(stamp)
     }
 
     fn sync_installed_page(
@@ -687,23 +687,68 @@ impl Store {
         sync_directory(&self.xochitl_dir)
     }
 
+    // A post-mkdir stat could identify another writer's replacement.
+    // Use the same exclusive rename and held directory as enrollment.
+    pub(crate) fn publish_directory(&self, path: &Path) -> io::Result<Option<Arc<File>>> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let dir = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)?;
+        // Keep create_dir's mode and umask. Never recursively clean a
+        // staging name that another writer might now own.
+        let stage = tempfile::Builder::new()
+            .prefix(DURABLE_TEMP_PREFIX)
+            .tempdir_in(parent)?
+            .keep();
+        let meta = stage.symlink_metadata()?;
+        if !meta.is_dir() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let stamp = FileStamp::from_metadata(&meta).ok_or(io::ErrorKind::InvalidData)?;
+        let result = self.publish_new(&dir, &stage, path, &stamp);
+        if result.is_err()
+            && stage
+                .symlink_metadata()
+                .ok()
+                .and_then(|m| FileStamp::from_metadata(&m))
+                .as_ref()
+                == Some(&stamp)
+        {
+            let _ = std::fs::remove_dir(stage);
+        }
+        result
+    }
+
     pub(crate) fn write_asset_if(
         &self,
         doc: &str,
         page: &str,
         file: &str,
         bytes: &[u8],
+        create: bool,
         check: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Arc<File>>> {
         if !safe_id(doc) || !safe_id(page) || !valid_asset_filename(file) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unsafe asset path",
             ));
         }
-        let dir = self.initial_asset_directory(doc, page, true)?;
-        atomic_write_checked(&dir.join(file), bytes, check)?;
-        self.sync_document_directory(doc)
+        let (dir, folder) = self.initial_asset_directory(doc, page, true)?;
+        // Preserve private asset permissions. A late native file must win
+        // the race to an absent name even after the install check.
+        write_checked(
+            &dir.join(file),
+            bytes,
+            create.then_some(0o600),
+            check,
+            // Only a no-clobber publish proves a concurrent native rename
+            // could not have landed here between the check and the install.
+            create.then_some(self),
+        )?;
+        self.sync_document_directory(doc)?;
+        Ok(folder)
     }
 
     fn initial_asset_directory(
@@ -711,7 +756,8 @@ impl Store {
         doc: &str,
         page: &str,
         create: bool,
-    ) -> std::io::Result<PathBuf> {
+    ) -> io::Result<(PathBuf, Option<Arc<File>>)> {
+        let mut folder = None;
         let document = self.xochitl_dir.join(doc);
         let directory = document.join(page);
         for path in [&document, &directory] {
@@ -719,12 +765,12 @@ impl Store {
                 Ok(metadata) if metadata.is_dir() => {}
                 Ok(_) => return Err(std::io::Error::other("invalid first-page asset directory")),
                 Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir(path)?;
+                    folder = self.publish_directory(path)?;
                 }
                 Err(error) => return Err(error),
             }
         }
-        Ok(directory)
+        Ok((directory, folder))
     }
 
     pub(crate) fn certify_initial_asset(
@@ -733,7 +779,7 @@ impl Store {
         page: &str,
         file: &Path,
     ) -> std::io::Result<()> {
-        let directory = self.initial_asset_directory(doc, page, false)?;
+        let (directory, _) = self.initial_asset_directory(doc, page, false)?;
         let parent = file
             .parent()
             .ok_or_else(|| std::io::Error::other("asset has no directory"))?;
@@ -1008,7 +1054,10 @@ impl Store {
     }
 }
 
-fn verify_installed_page_path(path: &Path, stamp: &Option<FileStamp>) -> std::io::Result<()> {
+pub(crate) fn verify_installed_page_path(
+    path: &Path,
+    stamp: &Option<FileStamp>,
+) -> std::io::Result<()> {
     let named = std::fs::symlink_metadata(path).map_err(installed_page_disappeared)?;
     if !named.is_file() || FileStamp::from_metadata(&named).as_ref() != stamp.as_ref() {
         return Err(std::io::Error::new(
@@ -1315,6 +1364,132 @@ mod tests {
     }
 
     #[test]
+    fn late_native_image_wins_and_rejected_writes_issue_no_proof() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned());
+        let relative = Path::new("book/page/test.png");
+        let file = root.path().join(relative);
+        let png = include_bytes!("../../../fixtures/test-photo.png");
+        let late = store.write_asset_if("book", "page", "test.png", png, true, || {
+            std::fs::write(&file, b"late stock file")
+        });
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&file)?, b"late stock file");
+        assert!(!store.published_event(relative));
+        assert!(!store.published_event(relative.parent().unwrap()));
+
+        let before = stamp(&file);
+        let denied = store.write_asset_if("book", "page", "test.png", png, false, || {
+            Err(io::ErrorKind::WouldBlock.into())
+        });
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(before == stamp(&file));
+        assert!(!store.published_event(relative));
+        Ok(())
+    }
+
+    #[test]
+    fn image_proof_is_limited_to_new_assets_and_the_installing_process() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned());
+        let relative = Path::new("book/page/test.png");
+        let png = include_bytes!("../../../fixtures/test-photo.png");
+        let _folder = store.write_asset_if("book", "page", "test.png", png, true, || Ok(()))?;
+        assert!(store.published_event(relative));
+        let restarted = Store::new(root.path().to_owned());
+        assert!(!restarted.published_event(relative));
+        assert!(!restarted.published_event(relative.parent().unwrap()));
+
+        // Stock saved identical bytes via rename. Its queued event can arrive
+        // after a legitimate replacement has changed the same path again.
+        let stock = root.path().join("stock");
+        std::fs::write(&stock, png)?;
+        std::fs::rename(stock, root.path().join(relative))?;
+        let red = hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082").unwrap();
+        let _ = store.write_asset_if("book", "page", "test.png", &red, false, || Ok(()))?;
+        assert_eq!(std::fs::read(root.path().join(relative))?, red);
+        assert!(!store.published_event(relative));
+        Ok(())
+    }
+
+    #[test]
+    fn image_folder_proof_ends_with_the_install_and_never_clears_a_pen_save() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path().to_owned());
+        let relative = Path::new("book/page");
+        let png = include_bytes!("../../../fixtures/test-photo.png");
+        store.native_write("book");
+        let proof = store.write_asset_if("book", "page", "test.png", png, true, || Ok(()))?;
+        assert!(store.published_event(relative));
+        assert!(store.published_event(&relative.join("test.png")));
+        assert!(store.quiet_in("book").is_some());
+        drop(proof);
+        assert!(!store.published_event(relative));
+        Ok(())
+    }
+
+    #[test]
+    fn asset_directory_publication_is_exclusive_and_preserves_umask() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let store = Store::new(root.into());
+        let control = root.join("control");
+        std::fs::create_dir(&control)?;
+        let target = root.join("page");
+        let _live = store.publish_directory(&target)?;
+        assert_eq!(
+            target.metadata()?.permissions().mode(),
+            control.metadata()?.permissions().mode(),
+        );
+        let before = stamp(&target);
+        assert_eq!(
+            store.publish_directory(&target).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(stamp(&target) == before);
+        std::fs::write(target.join("other.png"), b"native")?;
+        assert!(store.publish_directory(&target).is_err());
+        assert_eq!(std::fs::read(target.join("other.png"))?, b"native");
+        assert_eq!(std::fs::read_dir(root)?.count(), 2);
+        std::fs::rename(&target, root.join("saved"))?;
+        std::os::unix::fs::symlink("saved", &target)?;
+        assert!(!store.published_event(Path::new("page")));
+        assert!(store.publish_directory(&target).is_err());
+        assert!(target.symlink_metadata()?.is_symlink());
+        Ok(())
+    }
+
+    #[test]
+    fn newly_published_image_still_requires_every_directory_sync() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let store = Store::new(root.into());
+        let doc = root.join("book");
+        let folder = doc.join("page");
+        std::fs::create_dir_all(&folder)?;
+        let png = include_bytes!("../../../fixtures/test-photo.png");
+        let control = tempfile::NamedTempFile::new_in(&folder)?;
+        let mode = control.as_file().metadata()?.permissions().mode();
+        for (i, dir) in [folder.as_path(), doc.as_path(), root]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("new-{i}.png");
+            fail_directory_sync_once(dir);
+            let result = store.write_asset_if("book", "page", &name, png, true, || Ok(()));
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "injected asset directory sync failure"
+            );
+            let target = folder.join(name);
+            assert_eq!(std::fs::read(&target)?, png);
+            assert_eq!(target.metadata()?.permissions().mode(), mode);
+            store.certify_initial_asset("book", "page", &target)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn staged_data_must_still_match_the_verified_file() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::new(root.path().to_owned());
@@ -1507,7 +1682,7 @@ mod tests {
         // A different notebook can finish its proof while we wait.
         drop(store.lock_editor_page(doc)?);
         drop(guard);
-        certify.await
+        certify.await.map(drop)
     }
 
     #[tokio::test]

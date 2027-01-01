@@ -3,7 +3,7 @@ use crate::{
     native_capture::{
         directory, exchange_entries, hash_payload, remove_at, rename_new, MAX_ASSET_BYTES,
     },
-    store::{atomic_write_checked, install_new_file, sha256_hex, stage_with_page_temp, Store},
+    store::{atomic_write_checked, sha256_hex, stage_with_page_temp, Store},
 };
 use sha2::{Digest, Sha256};
 use weft_revisions::catalogue::{document_order, metadata_parent, valid_image, PageChanges};
@@ -598,6 +598,10 @@ impl Notebook {
                 part.continued.is_none()
                     && matches!(part.target_file, Target::Ink(_) | Target::Metadata(_))
             });
+        // Bound open descriptors even during a large catch-up. Late events
+        // from earlier page folders take the normal writer quiet period.
+        let mut new_document = None;
+        let mut new_page_folder = None;
         let (catalogue, complete, completed_pages) = tokio::task::block_in_place(|| {
             #[cfg(target_os = "linux")]
             let locks = store.lock_editor_page(doc)?;
@@ -672,7 +676,7 @@ impl Notebook {
                 let folder = store.xochitl_dir.join(doc);
                 if restore::absent(&folder)? {
                     verify_session()?;
-                    fs::create_dir(folder)?;
+                    new_document = store.publish_directory(&folder)?;
                 }
                 sync_directory(&store.xochitl_dir)?;
             }
@@ -721,10 +725,10 @@ impl Notebook {
                         let path = root.join(&key);
                         let dir = path.parent().ok_or_else(invalid)?;
                         if restore::absent(dir)? {
-                            fs::create_dir(dir)?;
+                            new_page_folder = store.publish_directory(dir)?;
                             sync_directory(&root)?;
                         }
-                        install_new_file(&path, &bytes, 0o666, || {
+                        store.publish_file(&path, &bytes, true, || {
                             verify_session()?;
                             if inventory(store, doc)? != expected {
                                 return Err(invalid());
@@ -848,7 +852,11 @@ impl Notebook {
                     ),
                 };
                 if let Target::Asset(page, file) = c.target_file {
-                    store.write_asset_if(doc, page, file, &bytes, verify)?;
+                    if let Some(folder) =
+                        store.write_asset_if(doc, page, file, &bytes, c.prior.is_none(), verify)?
+                    {
+                        new_page_folder = Some(folder);
+                    }
                 } else {
                     // A title or catalogue rename wakes the same watcher as ink.
                     // Only the exact installed file can bypass the editor quiet gate.
@@ -896,6 +904,7 @@ impl Notebook {
             Ok(())
         };
         let mut paths = Vec::new();
+        let mut certified = Vec::new();
         for c in &changes {
             match c.target_file {
                 Target::Ink(page) => {
@@ -908,7 +917,7 @@ impl Notebook {
                     };
                     #[cfg(test)]
                     exit_after("before-index");
-                    store
+                    let stamp = store
                         .certify_page_for_refresh(
                             doc,
                             page,
@@ -930,6 +939,9 @@ impl Notebook {
                             verify_group,
                         )
                         .await?;
+                    if state.dbus.is_some() {
+                        certified.push((&c.path, stamp));
+                    }
                     #[cfg(test)]
                     exit_after("after-index");
                 }
@@ -963,6 +975,12 @@ impl Notebook {
             // reload. Retain the receipt and re-check every file on resume.
             store.check_quiet(doc)?;
             verify_group()?;
+            // A completed native pen rename can precede its watcher event.
+            // Check the exact files certified above before asking for reload.
+            // The receipt still requires the full post-signal byte checks.
+            for (path, stamp) in &certified {
+                crate::store::verify_installed_page_path(path, stamp)?;
+            }
             if !crate::dbus::trigger_reload(bus, doc, &paths).await {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -971,12 +989,15 @@ impl Notebook {
             }
             #[cfg(test)]
             exit_after("reload");
-            // The installed page is already durable. Let the reader take
-            // the notebook lock before we reacquire it to prove the receipt.
-            #[cfg(target_os = "linux")]
+        }
+        drop((new_document, new_page_folder));
+        let signalled = state.dbus.is_some() && !paths.is_empty();
+        // The installed page is already durable. Let the reader take
+        // the notebook lock before we reacquire it to prove the receipt.
+        #[cfg(target_os = "linux")]
+        if signalled {
             store.yield_to_editor().await;
         }
-        let signalled = state.dbus.is_some() && !paths.is_empty();
         let _lock = confirm_reload(signalled, || {
             local.verify_document(doc)?;
             #[cfg(target_os = "linux")]

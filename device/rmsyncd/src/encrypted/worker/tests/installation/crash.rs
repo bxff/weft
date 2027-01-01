@@ -1069,3 +1069,72 @@ fn erase_remote_line(page: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pen_saved_after_index_before_notification_stops_reload() -> io::Result<()> {
+    let Some(mut probe) = ReloadProbe::start().await else {
+        return Ok(());
+    };
+    let cuts = recordings();
+    let base = ink::native_apply(None, &[ink::native_changes(None, cuts[0]).unwrap()]).unwrap();
+    let mut f = Fixture::with_install("notebook", base.page(), cuts[1], None)?;
+    f.state.dbus = Some(probe.bus());
+    let path = f.page();
+    let tree_path = f.state.store.xochitl_dir.join(".tree");
+    fs::write(&tree_path, tree(base.page()))?;
+    let initial = ink::native_changes(None, &f.projection).unwrap();
+    let delta = ink::native_changes(Some(&f.projection), cuts[2]).unwrap();
+    let pen = ink::native_apply(None, &[initial, delta])
+        .unwrap()
+        .page()
+        .to_vec();
+    assert!(pen.starts_with(&f.projection) && pen.len() > f.projection.len());
+    let (delivery, saves) = {
+        let log = f.book.journal.lock().unwrap();
+        (
+            log.delivery(WRITER, false)?.unwrap(),
+            log.ids().cloned().collect::<Vec<_>>(),
+        )
+    };
+    let dest = path.clone();
+    let saved = pen.clone();
+    let hook = move |event: &str| {
+        if event == "before-reload" {
+            // A successful native rename and fsync ahead of the watch event.
+            let tmp = dest.with_extension("rm.tmp");
+            fs::write(&tmp, &saved).unwrap();
+            fs::File::open(&tmp).unwrap().sync_all().unwrap();
+            fs::rename(&tmp, &dest).unwrap();
+            fs::File::open(dest.parent().unwrap())
+                .unwrap()
+                .sync_all()
+                .unwrap();
+        }
+    };
+    delivery::EDIT_DURING_INSTALL
+        .scope(Box::new(hook), f.step(&mut Worker::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(fs::read(&path)?, pen);
+    assert_eq!(fs::read(&tree_path)?, tree(&f.projection));
+    drop(f.book);
+    let root = f._temp.path().canonicalize()?;
+    {
+        let log = open(&root)?;
+        assert!(log.delivery(WRITER, true)?.as_ref() == Some(&delivery));
+        assert!(log.ids().eq(&saves));
+    }
+    probe.silent().await;
+    for _ in 0..2 {
+        advance(&root, Some(probe.bus())).await?;
+        probe.silent().await;
+        let log = open(&root)?;
+        assert!(log.delivery(WRITER, true)?.is_none());
+        assert!(log.ids().take(saves.len()).eq(&saves));
+        assert_eq!(log.ids().len(), saves.len() + 1);
+        assert!(drawing(&log.read("", &format!("{PAGE}/ink"))?.unwrap()) == drawing(cuts[2]));
+        assert_eq!(fs::read(&path)?, pen);
+        assert_eq!(fs::read(&tree_path)?, tree(&pen));
+    }
+    Ok(())
+}
