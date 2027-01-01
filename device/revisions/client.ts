@@ -287,6 +287,20 @@ function extendedPage(doc: RmDocument, bytes: Uint8Array) {
     return import_retired_erases(bytes) ?? bytes
 }
 
+// Compare exactly the two page views. These potentially large local
+// round-trip checks do not need a separate hash or an extra byte copy.
+function samePage(a: Uint8Array, b: Uint8Array) {
+    if (a.length !== b.length) return false
+    if (a.length < 128 || !(a.buffer instanceof ArrayBuffer) || !(b.buffer instanceof ArrayBuffer)
+        || (a.byteOffset | b.byteOffset) & 3) return sameBytes(a, b)
+    const count = Math.floor(a.length / 4)
+    const left = new Uint32Array(a.buffer, a.byteOffset, count)
+    const right = new Uint32Array(b.buffer, b.byteOffset, count)
+    for (let i = 0; i < count; i++) if (left[i] !== right[i]) return false
+    for (let i = count * 4; i < a.length; i++) if (a[i] !== b[i]) return false
+    return true
+}
+
 function parseOverlay(data?: Uint8Array): OverlayDocument {
     if (!data) return { shapes: [] }
     let overlay: unknown
@@ -2826,6 +2840,7 @@ export class Notebook {
     private displayed: string | undefined
     private displayedRepair = 0
     private checkedMain: { tag: string; repair: number } | undefined
+    #roundTrip: Uint8Array | undefined
     private author: string | undefined
     get editorAuthor(){ return this.author }
     private writes: Promise<unknown> = Promise.resolve()
@@ -3060,6 +3075,7 @@ export class Notebook {
     close() {
         if(this.closed) return
         this.closed=true
+        this.#roundTrip = undefined
         for(const child of this.children.values()) child.close()
         this.children.clear()
         this.catalogue?.close()
@@ -3111,6 +3127,7 @@ export class Notebook {
                 this.writable()
                 if(previous && previous!==this.active) throw Object.assign(Error('Refresh the selection'),{status:412})
                 this.displayed=undefined
+                this.#roundTrip = undefined
                 this.active=stream
             },
             (stream,version,page)=>this.journal(stream,page,version),
@@ -3762,8 +3779,11 @@ export class Notebook {
             this.nativePage(parent,page,inkOnly),this.read(parent,page+'/overlay')])
         timing?.end('readPage')
         const shapes=page+'/overlay'
-        const raw=base.serialize()
-        if(before && !sameBytes(before,raw)) throw Error('Unsupported native page')
+        // Always read and parse the selected parent. Only the redundant
+        // encode can be reused, and only for the exact bytes checked below.
+        const known = author && inkOnly && before && this.#roundTrip && samePage(before, this.#roundTrip)
+        const raw = known ? before : base.serialize()
+        if (before && !known && !samePage(before, raw)) throw Error('Unsupported native page')
         // A tldraw paste can have several placements of one file, along with
         // other canvas edits. Keep their bytes in the same local revision.
         const photos = new Map<string, { filename: string; bytes: Uint8Array }>()
@@ -3837,8 +3857,8 @@ export class Notebook {
                 return () => {
                     const saved = parseTextPage(after, inkOnly)
                     if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
-                    if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
-                    const changed=!sameBytes(originalPage,after)
+                    if (!samePage(after, saved.serialize())) throw Error('Native page did not round-trip')
+                    const changed=!samePage(originalPage,after)
                     if(!next&&!changed) throw noop
                     timing?.end('checkPage')
                     return { authorUuid, clockFloor, changed, next, clock: doc.maxClock(),
@@ -3889,9 +3909,14 @@ export class Notebook {
         // Reuse the round-trip checks only for byte-identical results.
         const [{ ink }, overlay] = await Promise.all([
             this.nativeBytes(revision, page), this.read(revision, shapes)])
+        const identical = checked && samePage(ink, checked.bytes)
+        // A returned document is mutable. Keep one private byte witness
+        // from an accepted native page, never an editor object or a proposal.
+        this.#roundTrip = identical && author && before && inkOnly && !this.closed && stream === this.active
+            ? new Uint8Array(ink) : undefined
         return {
             revision, ...checked?.bindings,
-            doc: checked && sameBytes(ink, checked.bytes) ? checked.doc : parseTextPage(ink, inkOnly),
+            doc: identical ? checked.doc : parseTextPage(ink, inkOnly),
             overlay: checked && sameBytes(overlay ?? null, checked.encoded ?? null) ? checked.overlay : parseOverlay(overlay),
         }
     }
