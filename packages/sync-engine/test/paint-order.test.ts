@@ -1,3 +1,4 @@
+import { PaintEdit } from '../src/paint-order'
 import { expect, test } from 'bun:test'
 import { RmDocument, PenColor, crdtIdKey, type CrdtId } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
@@ -309,4 +310,81 @@ test('a native reorder in the same batch can use ink the user just detached', ()
         { type: 'set-ink-index', item, paint: { before: null, rank: 1 } },
     )
     expect(f.view()).toEqual(['red', 'pen'])
+})
+
+test('explicit fresh draw tail shortcut is byte identical to general placement', () => {
+    const prototype = PaintEdit.prototype as unknown as { appendedBatch: (...a: unknown[]) => boolean }
+    const shortcut = prototype.appendedBatch
+    let accepted = 0
+    for (const mode of ['tail', 'reverse', 'between', 'two-parts', 'other-layer', 'existing', 'group'] as const) {
+        const run = (fast: boolean) => {
+            prototype.appendedBatch = function (...args) {
+                const yes = fast && shortcut.apply(this, args)
+                if (yes) accepted++
+                return yes
+            }
+            try {
+                const f = fixture()
+                f.apply(draw('blue', 'a1'))
+                const pen = f.pen()
+                const previous = f.doc.serialize()
+                const op = (name: string, index: string, rank: number) => {
+                    const result = draw(name, index)
+                    result.shape.kind = 'draw-native'
+                    result.paint = { before: null, rank }
+                    return result
+                }
+                const a = op('red', 'a2', 1), b = op('green', 'a3', 2)
+                if (mode === 'reverse') [a.paint!.rank, b.paint!.rank] = [2,1]
+                if (mode === 'between') a.paint!.before = pen
+                if (mode === 'two-parts') a.parts.push(...draw('red','a2',1,['second']).parts)
+                if (mode === 'other-layer') b.layer = layerIdToRef(f.doc, f.doc.createLayer('Upper', { authorUuid }))
+                if (mode === 'existing') { a.shape.shapeId = shapeId('blue'); a.shape.version = version(2) }
+                if (mode === 'group') a.shape.parentId = 'shape:group'
+                f.apply(a,b)
+                const bytes = f.doc.serialize()
+                const overlay = JSON.stringify(f.overlay)
+                const order = f.view()
+                expect(previous.byteLength).toBeGreaterThan(0)
+                return { bytes, overlay, order }
+            } finally { prototype.appendedBatch = shortcut }
+        }
+        const before = accepted
+        expect(run(true)).toEqual(run(false))
+        expect(accepted - before).toBe(mode === 'tail' ? 1 : 0)
+    }
+})
+
+
+test('only the proved fresh root draw batch exposes untouched prior row identities', () => {
+    for (const mode of ['tail', 'existing', 'mixed', 'between', 'duplicate', 'tombstone', 'group'] as const) {
+        const f = fixture()
+        const first = draw('blue', 'a1')
+        first.shape.kind = 'draw-native'
+        f.apply(first)
+        const before = f.overlay.shapes.slice()
+        const snapshot = JSON.stringify(before)
+        const op = (name: string, index: string, rank: number) => {
+            const result = draw(name, index)
+            result.shape.kind = 'draw-native'
+            result.paint = { before: null, rank }
+            return result
+        }
+        const a = op('red', 'a2', 1), b = op('green', 'a3', 2)
+        let ops: LocalOp[] = [a, b]
+        if (mode === 'existing') { a.shape.shapeId = first.shape.shapeId; a.shape.version = version(2) }
+        if (mode === 'mixed') ops = [a, { type: 'set-opacity', shapeId: first.shape.shapeId, opacity: 0.5, version: version(2) }]
+        if (mode === 'between') a.paint!.before = f.items('blue')[0]!
+        if (mode === 'duplicate') b.shape.shapeId = a.shape.shapeId
+        if (mode === 'tombstone') f.overlay.tombstones = { gone: version(1) }
+        if (mode === 'group') a.shape.parentId = 'shape:group'
+        let observed: readonly import('../src/types').OverlayShape[] | undefined
+        applyOps(f.doc, f.overlay, ops, { authorUuid, freshDrawAppend: rows => { observed = rows } })
+        expect(!!observed).toBe(mode === 'tail')
+        if (observed) {
+            expect(observed[0]).toBe(before[0])
+            expect(f.overlay.shapes[0]).toBe(before[0])
+            expect(JSON.stringify(observed)).toBe(snapshot)
+        }
+    }
 })

@@ -268,6 +268,12 @@ impl Journal {
                 bad_source |= !self.verify_entry(&base, &key, &after)?;
                 continue;
             }
+            // Delivery already certified this exact installed page. An
+            // unchanged file requires no historical page materialization.
+            // Every mismatch still follows the original capture path.
+            if copy.is_some() && native_ink(&key) && self.unchanged_checked_ink(&base, &key, &after) {
+                continue;
+            }
             let mut before = if base.is_empty() {
                 None
             } else {

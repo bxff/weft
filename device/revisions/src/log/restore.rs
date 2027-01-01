@@ -1,4 +1,20 @@
 use super::*;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::prelude::*;
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = performance, js_name = mark)]
+    fn lab_fresh_append_mark(name: &str);
+}
+
+
+#[cfg(test)]
+thread_local! {
+    static FRESH_APPEND_RECONCILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHECKED_APPEND_RECONCILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RAW_PREFIX_RECONCILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl Log {
     // A sparse native delta cannot follow a held file. Match the exact
@@ -102,7 +118,7 @@ impl Log {
 
     /// Derive editable label/shape consequences from the same native page
     /// the user edited. Never infer an erasure from a missing raw record.
-    pub(super) fn follow_lines(&self, batch: &mut Batch, observed: &[Have]) -> R<()> {
+    pub(super) fn follow_lines(&self, batch: &mut Batch, observed: &[Have]) -> R<BTreeMap<String, shapes::Update>> {
         // An import receipt records that we have the archived draft. Its
         // bindings are absent from the Main page the editor actually saw.
         let main = (!self.archived.is_empty())
@@ -116,6 +132,7 @@ impl Log {
             && self.waiting.is_empty()
             && observed == self.index.have;
         let mut shapes = vec![];
+        let mut prepared = BTreeMap::new();
         for (key, (prior, next)) in &batch.entries {
             let (Some(page), Some(before), Some(after)) = (key.strip_suffix("/ink"), prior, next)
             else {
@@ -176,11 +193,93 @@ impl Log {
                 ordinary = merged;
                 (before.as_slice(), &ordinary)
             };
-            if let Some(adjusted) =
-                crate::overlay::reconcile_edit(before, merged.page(), &current, edited)
+            let fresh_append = (|| {
+                let edited = edited?;
+                // Keep mixed/forced edits, held originals and old selections
+                // on the full native reconciliation path.
+                if !current_view
+                    || retired.is_some()
+                    || batch.held_ink.contains_key(key)
+                    || !batch.force.is_empty()
+                    || batch.entries.len() != 2
+                    || batch.entries.get(&overlay).and_then(|(old, _)| old.as_deref())
+                        != Some(current.as_slice())
+                {
+                    return None;
+                }
+                let (old_run, next_run) = {
+                    let cache = self.cache.borrow();
+                    let row = cache.get(key)?;
+                    let delta::Cached::Page(page) = &row.value else {
+                        return None;
+                    };
+                    if page.page() != before {
+                        return None;
+                    }
+                    let run = row.pen_run?;
+                    let next = merged.extended_pen_run(before, run);
+                    (run, next?)
+                };
+                // Resolve the exact paper selection before locking the
+                // drawing cache. Never populate a certificate here.
+                if let Some(checked) = self.paper_scope(None).ok().and_then(|paper| {
+                    self.drawing.checked_fresh_append(
+                        &overlay, self.paths.get(&overlay)?, paper.for_key(&overlay),
+                        &current, edited, old_run, next_run,
+                    )
+                }) {
+                    #[cfg(test)]
+                    CHECKED_APPEND_RECONCILES.set(CHECKED_APPEND_RECONCILES.get() + 1);
+                    #[cfg(target_arch = "wasm32")]
+                    lab_fresh_append_mark("weft-lab:overlay-checked-prior");
+                    if checked.used_raw_prefix() {
+                        #[cfg(test)]
+                        RAW_PREFIX_RECONCILES.set(RAW_PREFIX_RECONCILES.get() + 1);
+                        #[cfg(target_arch = "wasm32")]
+                        lab_fresh_append_mark("weft-lab:overlay-raw-prefix");
+                    }
+                    return Some(checked);
+                }
+                let result = crate::overlay::reconcile_fresh_append(&current, edited, old_run, next_run);
+                result
+            })();
+            #[cfg(target_arch = "wasm32")]
+            if fresh_append.is_some() {
+                lab_fresh_append_mark("weft-lab:overlay-fresh-append");
+            }
+            if let Some(fast) = fresh_append {
+                #[cfg(test)]
+                {
+                    FRESH_APPEND_RECONCILES.set(FRESH_APPEND_RECONCILES.get() + 1);
+                    let (old, next) = fast.parsed();
+                    let (reference, parsed) =
+                        crate::overlay::reconcile_edit_with_validated(before, merged.page(), &current, edited)
+                            .expect("fresh append must pass full reconciliation");
+                    let (old_ref, next_ref) = parsed.expect("full reconciliation must preserve explicit sheet");
+                    assert_eq!(reference, edited.expect("explicit fresh append"));
+                    assert_eq!(serde_json::to_vec(old).unwrap(), serde_json::to_vec(&old_ref).unwrap());
+                    assert_eq!(serde_json::to_vec(next).unwrap(), serde_json::to_vec(&next_ref).unwrap());
+                }
+                let update = shapes::Update::capture_fresh_append(fast)?;
+                #[cfg(test)]
+                assert!(update == shapes::Update::capture(Some(&current), edited.expect("explicit fresh append"), false)?);
+                prepared.insert(overlay, update);
+                continue;
+            }
+            if let Some((adjusted, validated)) =
+                crate::overlay::reconcile_edit_with_validated(before, merged.page(), &current, edited)
             {
                 if adjusted != edited.unwrap_or(&current) {
                     shapes.push((overlay, current, adjusted));
+                } else if let Some((old, new)) = validated {
+                    // The observed signed sheet and the explicit Batch old
+                    // bytes must be identical. A stale pin gets the normal path.
+                    if batch.entries.get(&overlay).and_then(|(old, _)| old.as_deref()) == Some(current.as_slice()) {
+                        let update=shapes::Update::capture_validated(old,new)?;
+                        #[cfg(test)]
+                        assert!(update == shapes::Update::capture(Some(&current),&adjusted,false)?);
+                        prepared.insert(overlay,update);
+                    }
                 }
             } else if edited.is_some() {
                 return Err(INVALID);
@@ -193,7 +292,7 @@ impl Log {
             batch.entries.remove(&key);
             batch.put(key, Some(before), Some(after))?;
         }
-        Ok(())
+        Ok(prepared)
     }
 
     // A restore allocates fresh IDs and leaves erasures in the file. Equal
@@ -476,5 +575,94 @@ fn current_and_historical_erases_use_the_overlay_the_writer_saw() -> R<()> {
     assert!(live.captured_ink == stale.captured_ink);
     log.follow_lines(&mut erase, &log.index.have)?;
     assert!(!erase.entries.contains_key(&overlay));
+    Ok(())
+}
+
+
+// Same controller exports as the existing dense native oracle. This is
+// intentionally opt-in, since the generated fixture is not checked in.
+#[test]
+#[ignore]
+fn actual_dense_fresh_append_reconciles_through_signed_current_cache() -> R<()> {
+    dense_fresh_append_fixture(false)
+}
+
+// A deliberately constructed prefix workload: canonical signed old bytes
+// plus fresh rows from the controller exports. This is not evidence that
+// the unmodified browser's actual full JSON has the same lexical prefix.
+#[test]
+#[ignore]
+fn actual_dense_canonical_prefix_uses_raw_tail_proof() -> R<()> {
+    dense_fresh_append_fixture(true)
+}
+
+#[cfg(test)]
+fn dense_fresh_append_fixture(canonical_prefix: bool) -> R<()> {
+    let mut log = Log::new(Vault::new(&[3; 16], &[4; 32])?);
+    let page = "10000000-1111-4111-8111-111111111111";
+    let ink = format!("{page}/ink");
+    let overlay = format!("{page}/overlay");
+    let root = std::path::PathBuf::from(std::env::var_os("WEFT_DENSE_APPEND_FIXTURES")
+        .expect("set WEFT_DENSE_APPEND_FIXTURES to generated synthetic controller snapshots"));
+    let mut previous = None;
+    FRESH_APPEND_RECONCILES.set(0);
+    CHECKED_APPEND_RECONCILES.set(0);
+    RAW_PREFIX_RECONCILES.set(0);
+    for (index, n) in std::iter::once(0).chain((748..=1100).step_by(22)).enumerate() {
+        let current = (
+            std::fs::read(root.join(format!("{n}.rm"))).unwrap(),
+            std::fs::read(root.join(format!("{n}.json"))).unwrap(),
+        );
+        let mut batch = Batch::default();
+        let prev: Option<&(Vec<u8>, Vec<u8>)> = previous.as_ref();
+        batch.put(ink.clone(), prev.map(|v| v.0.clone()), Some(current.0.clone()))?;
+        let edited = if canonical_prefix && index >= 2 {
+            let prior = &prev.expect("earlier accepted page").1;
+            let old = crate::overlay::Overlay::read(Some(prior)).ok_or(INVALID)?;
+            let next = crate::overlay::Overlay::read(Some(&current.1)).ok_or(INVALID)?;
+            let ids: std::collections::HashSet<_> = old.shapes.iter().map(|s| s.id.as_str()).collect();
+            let fresh: Vec<_> = next.shapes.iter().filter(|s| !ids.contains(s.id.as_str())).collect();
+            assert_eq!(fresh.len(), 22);
+            let mut edited = prior.strip_suffix(b"]}").expect("canonical prior").to_vec();
+            for row in fresh {
+                edited.push(b',');
+                edited.extend_from_slice(&serde_json::to_vec(row).unwrap());
+            }
+            edited.extend_from_slice(b"]}");
+            // The constructed spelling must produce exactly the same
+            // ordinary signed records as the actual controller export.
+            assert!(shapes::Update::capture(Some(prior), &edited, false)?
+                == shapes::Update::capture(Some(prior), &current.1, false)?);
+            edited
+        } else {
+            current.1.clone()
+        };
+        batch.put(overlay.clone(), prev.map(|v| v.1.clone()), Some(edited))?;
+        let seed = [8; 32];
+        let packet = log.prepare(
+            WriteContext::new(&seed, index as u64 + 1, log.clock(), index as u64 + 1, 0),
+            "edit", batch,
+        )?;
+        log.receive(&packet.save, &packet.objects)?;
+        // Unix's incremental serializer deliberately clears this proof;
+        // exercise a normal cold accepted read (as WASM does) on each
+        // iteration instead. Never warm the certificate via prepare.
+        log.drawing.evict_for_append_test();
+        log.cache.borrow_mut().remove(&overlay);
+        // Force the same ordinary current projection as the browser read.
+        let prior_ink = log.read("", &ink, |_| Err(MISSING))?.ok_or(MISSING)?;
+        assert_eq!(prior_ink.as_slice(), current.0.as_slice());
+        let prior_overlay = log.read("", &overlay, |_| Err(MISSING))?.ok_or(MISSING)?;
+        // A browser captures the exact canonical signed overlay it read,
+        // not necessarily the previous submitted JSON spelling.
+        previous = Some((prior_ink, prior_overlay));
+    }
+    assert!(FRESH_APPEND_RECONCILES.get() >= 10, "dense append proof must actually be exercised: {} hits", FRESH_APPEND_RECONCILES.get());
+    assert!(CHECKED_APPEND_RECONCILES.get() >= 10, "ordinary accepted reads must exercise cached prior proof: {} hits", CHECKED_APPEND_RECONCILES.get());
+    if canonical_prefix {
+        assert!(RAW_PREFIX_RECONCILES.get() >= 10, "constructed canonical prefix must exercise raw tail proof: {} hits", RAW_PREFIX_RECONCILES.get());
+    } else {
+        eprintln!("unmodified fixture raw-prefix hits: {}", RAW_PREFIX_RECONCILES.get());
+    }
     Ok(())
 }

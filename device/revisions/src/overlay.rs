@@ -48,6 +48,14 @@ fn coordinate(n: f64) -> Option<Value> {
     }
 }
 
+// A projection can prove its ownership range in the same complete sheet
+// validation pass. Ordinary reads keep the unconstrained global ID check.
+#[derive(Clone, Copy)]
+enum ClaimRange {
+    Any,
+    Within { first: Portable, last: Portable, nonempty: bool },
+}
+
 impl Overlay {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
@@ -59,6 +67,13 @@ impl Overlay {
     }
 
     pub(crate) fn read(bytes: Option<&[u8]>) -> Option<Self> {
+        Self::read_with_claims(bytes, |_| Some(ClaimRange::Any))
+    }
+
+    fn read_with_claims(
+        bytes: Option<&[u8]>,
+        mut range_for: impl FnMut(&Shape) -> Option<ClaimRange>,
+    ) -> Option<Self> {
         let Some(bytes) = bytes else {
             return Some(Self::default());
         };
@@ -70,7 +85,20 @@ impl Overlay {
             if !ids.insert(&shape.id) {
                 return None;
             }
-            shape.projections(|id| claims.insert(id))?;
+            let range = range_for(shape)?;
+            let mut claimed = false;
+            shape.projections(|id| {
+                claimed = true;
+                match range {
+                    ClaimRange::Any => claims.insert(id),
+                    ClaimRange::Within { first, last, .. } =>
+                        id.0 == first.0 && id.0 == last.0 && first.1 <= id.1 &&
+                        id.1 <= last.1 && claims.insert(id),
+                }
+            })?;
+            if matches!(range, ClaimRange::Within { nonempty: true, .. }) && !claimed {
+                return None;
+            }
         }
         page.tombstones.values().all(version).then_some(page)
     }
@@ -1176,19 +1204,319 @@ pub(super) fn reconcile_edit(
     prior: &[u8],
     edited: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
+    reconcile_edit_with_validated(before, after, prior, edited).map(|(bytes, _)| bytes)
+}
+
+/// When an explicit browser edit required no reconciliation changes, both
+/// decoded sheets have already passed the exact normal validation. Reuse
+/// them only for capture of those same before/after bytes.
+pub(crate) fn reconcile_edit_with_validated(
+    before: &[u8],
+    after: &[u8],
+    prior: &[u8],
+    edited: Option<&[u8]>,
+) -> Option<(Vec<u8>, Option<(Overlay, Overlay)>)> {
     let input = edited.unwrap_or(prior);
-    let (page, changed) = project(
-        before,
-        after,
-        input,
-        edited.map(|_| prior),
-        BindingMode::NewEdit,
+    let (page, changed, old) = project(
+        before, after, input, edited.map(|_| prior), BindingMode::NewEdit,
     )?;
     if changed {
-        serde_json::to_vec(&page).ok()
+        Some((serde_json::to_vec(&page).ok()?, None))
     } else {
-        Some(input.to_vec())
+        Some((input.to_vec(), old.filter(|_| edited.is_some()).map(|old| (old, page))))
     }
+}
+
+// An exact semantic comparison only skips canonical record serialization
+// when it proves the serialized fields match. Raw props preserve JSON key
+// spelling/order, flattened data uses the same map iteration order, and
+// floating-point signed zero must not be collapsed by Value equality.
+pub(crate) fn exact_json(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => a == b && a.is_f64() == b.is_f64()
+            && (!a.is_f64() || a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)),
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len()
+            && a.iter().zip(b).all(|(a,b)| exact_json(a,b)),
+        (Value::Object(a), Value::Object(b)) => a.len() == b.len()
+            && a.iter().zip(b).all(|((ak,av),(bk,bv))| ak == bk && exact_json(av,bv)),
+        (Value::Null, Value::Null) | (Value::Bool(_), Value::Bool(_)) |
+        (Value::String(_), Value::String(_)) => a == b,
+        _ => false,
+    }
+}
+
+
+/// An opaque certificate produced only by complete fresh append validation.
+/// The old rows need neither re-serialization nor a second comparison.
+/// Fresh indices are in input order, and extraction in reverse index
+/// order cannot displace any lower yet-unextracted row.
+pub(crate) struct FreshAppend {
+    next: Overlay,
+    fresh: Vec<usize>,
+    raw_prefix: bool,
+    #[cfg(test)]
+    prior: Overlay,
+    #[cfg(test)]
+    complete_next: Option<Overlay>,
+}
+
+impl FreshAppend {
+    pub(crate) fn into_rows(self) -> Vec<Shape> {
+        let Self { mut next, fresh, .. } = self;
+        fresh.into_iter().rev()
+            .map(|i| next.shapes.swap_remove(i))
+            .collect()
+    }
+
+    pub(crate) fn used_raw_prefix(&self) -> bool {
+        self.raw_prefix
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parsed(&self) -> (&Overlay, &Overlay) {
+        (&self.prior, self.complete_next.as_ref().unwrap_or(&self.next))
+    }
+}
+
+/// The caller has proved an exact current plain pen run, then verified
+/// that the ordinary merged checkpoint extended only that same run.
+/// All inherited rows and claims must remain exact, and only entirely
+/// fresh native draw rows can claim the new suffix. Use the same sheet
+/// decoder as project(), including its global ownership/ID checks.
+pub(crate) fn reconcile_fresh_append(
+    prior: &[u8],
+    edited: &[u8],
+    old_run: crate::ink::PenRun,
+    next_run: crate::ink::PenRun,
+) -> Option<FreshAppend> {
+    if old_run.first != next_run.first
+        || old_run.parent != next_run.parent
+        || old_run.last.0 != next_run.last.0
+        || old_run.last.1 >= next_run.last.1
+    {
+        return None;
+    }
+    let plain = |shape: &Shape| {
+        shape.data["kind"] == "draw-native"
+            && shape.data["state"] == "live"
+            && shape.data.get("parentId").is_none()
+            && !shape.has_native_placements()
+            && (shape.data.get("layer").is_none() || shape.layer() == Some(old_run.parent))
+    };
+    let inherited_range = ClaimRange::Within {
+        first: old_run.first, last: old_run.last, nonempty: false,
+    };
+    let old = Overlay::read_with_claims(Some(prior), |shape| plain(shape).then_some(inherited_range))?;
+    if !old.tombstones.is_empty() {
+        return None;
+    }
+    reconcile_fresh_append_rows(prior, old.shapes.iter(), edited, old_run, next_run)
+}
+
+/// The full edited sheet is still supplied; this is a lexical proof that
+/// every old serialized row is literally unchanged. Only enter after the
+/// one-hot Replay's exact current bytes, ranks, read and native ownership
+/// checks. Its ordered binding map is the complete inherited ID domain.
+pub(crate) fn reconcile_raw_prefix_fresh_append(
+    prior: &[u8],
+    edited: &[u8],
+    old_run: crate::ink::PenRun,
+    next_run: crate::ink::PenRun,
+    mut inherited_id: impl FnMut(&str) -> bool,
+) -> Option<FreshAppend> {
+    const START: &[u8] = b"{\"shapes\":[";
+    let prefix = prior.strip_suffix(b"]}")?;
+    if !prefix.starts_with(START) || prefix.len() <= START.len()
+        || prefix.last() != Some(&b'}')
+        || old_run.first != next_run.first
+        || old_run.parent != next_run.parent
+        || old_run.first.0 != old_run.last.0
+        || old_run.last.0 != next_run.last.0
+        || old_run.last.1 >= next_run.last.1
+    {
+        return None;
+    }
+    let tail = edited.strip_prefix(prefix)?.strip_prefix(b",")?;
+    if !tail.ends_with(b"]}") {
+        return None;
+    }
+    // Decode only the actual new tail using the ordinary strict overlay
+    // decoder, shape checks and global claim uniqueness. No partial JSON
+    // or advisory payload is accepted.
+    let mut bytes = Vec::with_capacity(START.len() + tail.len());
+    bytes.extend_from_slice(START);
+    bytes.extend_from_slice(tail);
+    let range = ClaimRange::Within {
+        first: (old_run.last.0, old_run.last.1.checked_add(1)?),
+        last: next_run.last,
+        nonempty: true,
+    };
+    let next = Overlay::read_with_claims(Some(&bytes), |shape| {
+        (shape.data["kind"] == "draw-native"
+            && shape.data["state"] == "live"
+            && shape.data.get("parentId").is_none()
+            && !shape.has_native_placements()
+            && (shape.data.get("layer").is_none() || shape.layer() == Some(old_run.parent))
+            && !inherited_id(&shape.id)).then_some(range)
+    })?;
+    if next.shapes.is_empty() || !next.tombstones.is_empty() {
+        return None;
+    }
+    // The certified prior owns only earlier native claims. All new claims
+    // lie in the strictly disjoint suffix and all IDs are globally new.
+    let fresh = (0..next.shapes.len()).collect();
+    #[cfg(test)]
+    let (prior, complete_next) = {
+        let ordinary = reconcile_fresh_append(prior, edited, old_run, next_run)
+            .expect("raw prefix must pass ordinary complete sheet proof");
+        assert_eq!(ordinary.fresh.len(), next.shapes.len());
+        for (at, shape) in ordinary.fresh.iter().zip(&next.shapes) {
+            assert_eq!(serde_json::to_vec(&ordinary.next.shapes[*at]).unwrap(),
+                serde_json::to_vec(shape).unwrap());
+        }
+        // Independently reconstruct the full sheet out of certified old
+        // and new-only rows, and check the full reference decoder.
+        let complete = Overlay {
+            shapes: ordinary.prior.shapes.iter().cloned()
+                .chain(next.shapes.iter().cloned()).collect(),
+            tombstones: BTreeMap::new(),
+        };
+        assert_eq!(serde_json::to_vec(&complete).unwrap(),
+            serde_json::to_vec(&ordinary.next).unwrap());
+        (ordinary.prior, Some(complete))
+    };
+    Some(FreshAppend {
+        next,
+        fresh,
+        raw_prefix: true,
+        #[cfg(test)]
+        prior,
+        #[cfg(test)]
+        complete_next,
+    })
+}
+
+/// Only called by the one-hot Replay after checking exact current bytes,
+/// exact visible ranks, and its normal-materialization certificate. The
+/// borrowed rows have already passed the whole-sheet prior proof.
+pub(crate) fn reconcile_checked_fresh_append<'a>(
+    prior: &[u8],
+    inherited_rows: impl Iterator<Item = &'a Shape>,
+    edited: &[u8],
+    old_run: crate::ink::PenRun,
+    next_run: crate::ink::PenRun,
+) -> Option<FreshAppend> {
+    let result = reconcile_fresh_append_rows(prior, inherited_rows, edited, old_run, next_run);
+    #[cfg(test)]
+    if let Some(checked) = &result {
+        // Independently revalidate the actual prior sheet, all of its
+        // inherited claims and ID domain, then compare fresh index order.
+        let ordinary = reconcile_fresh_append(prior, edited, old_run, next_run)
+            .expect("cached proof must also pass ordinary full prior validation");
+        assert_eq!(checked.fresh, ordinary.fresh);
+        assert_eq!(serde_json::to_vec(&checked.next).unwrap(),
+            serde_json::to_vec(&ordinary.next).unwrap());
+    }
+    result
+}
+
+fn reconcile_fresh_append_rows<'a>(
+    _prior: &[u8],
+    inherited_rows: impl Iterator<Item = &'a Shape>,
+    edited: &[u8],
+    old_run: crate::ink::PenRun,
+    next_run: crate::ink::PenRun,
+) -> Option<FreshAppend> {
+    if old_run.first != next_run.first
+        || old_run.parent != next_run.parent
+        || old_run.last.0 != next_run.last.0
+        || old_run.last.1 >= next_run.last.1
+    {
+        return None;
+    }
+    let plain = |shape: &Shape| {
+        shape.data["kind"] == "draw-native"
+            && shape.data["state"] == "live"
+            && shape.data.get("parentId").is_none()
+            && !shape.has_native_placements()
+            && (shape.data.get("layer").is_none() || shape.layer() == Some(old_run.parent))
+    };
+    let suffix_range = ClaimRange::Within {
+        first: (old_run.last.0, old_run.last.1.checked_add(1)?),
+        last: next_run.last, nonempty: true,
+    };
+    // Keep the original ID domain throughout the walk. Consuming a
+    // reference must not turn a duplicate old ID into a fresh shape.
+    let mut inherited = HashMap::new();
+    for shape in inherited_rows {
+        if inherited.insert(shape.id.as_str(), Some(shape)).is_some() {
+            return None;
+        }
+    }
+    let mut remaining = inherited.len();
+    let mut fresh = Vec::new();
+    let mut fresh_ids = HashSet::new();
+    let mut fresh_claims = HashSet::new();
+    // Decode exactly the same complete sheet as read_with_claims.
+    let mut next = Overlay::decode(edited)?;
+    if !next.tombstones.is_empty() {
+        return None;
+    }
+    for (at, shape) in next.shapes.iter_mut().enumerate() {
+        if let Some(previous) = inherited.get_mut(shape.id.as_str()) {
+            let previous = previous.take()?;
+            // The prior row has passed normal Shape::validate and its
+            // global claim/ID checks. Exact canonical props/data equality
+            // proves this row is already in the same validated form,
+            // including normalized coordinates. A raw value which would
+            // need normalization instead takes the ordinary path.
+            if previous.props.get() != shape.props.get()
+                || !exact_json(&previous.data, &shape.data)
+            {
+                return None;
+            }
+            remaining -= 1;
+            continue;
+        }
+
+        // Only fresh rows need ordinary per-shape validation again.
+        // Their ID cannot occur in the original domain; each is unique
+        // among fresh IDs, and each claimed pen lies strictly beyond the
+        // already globally validated inherited range.
+        shape.validate()?;
+        if !plain(shape) || !fresh_ids.insert(shape.id.as_str()) {
+            return None;
+        }
+        let ClaimRange::Within { first, last, .. } = suffix_range else {
+            return None;
+        };
+        let mut claimed = false;
+        shape.projections(|id| {
+            claimed = true;
+            id.0 == first.0 && id.0 == last.0
+                && first.1 <= id.1 && id.1 <= last.1
+                && fresh_claims.insert(id)
+        })?;
+        if !claimed {
+            return None;
+        }
+        fresh.push(at);
+    }
+    if remaining != 0 || fresh.is_empty() {
+        return None;
+    }
+    // Native placement rebinding and arrow following cannot apply to
+    // these rows. Every inherited projection is identical in the two
+    // exact native prefixes, and every new claim is live in the suffix.
+    Some(FreshAppend {
+        next,
+        fresh,
+        raw_prefix: false,
+        #[cfg(test)]
+        prior: Overlay::read(Some(_prior)).expect("certified prior overlay must decode"),
+        #[cfg(test)]
+        complete_next: None,
+    })
 }
 
 // A gesture can erase native ink and edit a different browser object.
@@ -1200,7 +1528,7 @@ fn project(
     overlay: &[u8],
     prior: Option<&[u8]>,
     mode: BindingMode,
-) -> Option<(Overlay, bool)> {
+) -> Option<(Overlay, bool, Option<Overlay>)> {
     let mut page = Overlay::read(Some(overlay))?;
     let mut changed = rebind_placements(&mut page, &[current_ink], merged_ink)?;
     if prior.is_none()
@@ -1209,7 +1537,7 @@ fn project(
                 && shape.data["rendered"].as_array().is_some_and(Vec::is_empty)
         })
     {
-        return Some((page, changed));
+        return Some((page, changed, None));
     }
     let before = crate::ink::live_lines(current_ink)?;
     // A journal validation compares the very same slice. Still parse it
@@ -1328,7 +1656,7 @@ fn project(
             page.retire(shape.id, shape.data["version"].take())
         }
     }
-    Some((page, changed))
+    Some((page, changed, prior.map(|_| original)))
 }
 
 #[cfg(test)]
@@ -1353,6 +1681,120 @@ fn two_strokes() -> (Vec<u8>, Vec<u8>, &'static str) {
         {"authorUuid":"11111111-1111-1111-1111-111111111111","clock":14},
         {"authorUuid":"11111111-1111-1111-1111-111111111111","clock":15}]}]}]}"#;
     (both, ink, old)
+}
+
+#[test]
+fn fresh_append_overlay_proof_matches_normal_and_rejects_mixed_rows() {
+    let (both, first, old) = two_strokes();
+    let mut old: Value = serde_json::from_str(old).unwrap();
+    let shape = &mut old["shapes"][0];
+    shape["kind"] = "draw-native".into();
+    shape["extra"] = serde_json::from_str(r#"{"nested":{"a":1,"b":2},"float":0.0}"#).unwrap();
+    let second = shape["rendered"][0]["items"].as_array_mut().unwrap().pop().unwrap();
+    let mut next = old.clone();
+    let mut added = next["shapes"][0].clone();
+    added["shapeId"] = "fresh".into();
+    added["rendered"][0]["items"] = serde_json::json!([second]);
+    // The stable JSON sheet can place new random IDs before old ones.
+    next["shapes"].as_array_mut().unwrap().insert(0, added);
+    let old_pen = ([0x11; 16], 14);
+    let parent = crate::ink::live_lines(&first).unwrap()[&old_pen].1;
+    let run = crate::ink::PenRun { first: old_pen, last: old_pen, parent };
+    let end = crate::ink::PenRun { last: ([0x11; 16], 15), ..run };
+    let old_bytes = serde_json::to_vec(&old).unwrap();
+    let next_bytes = serde_json::to_vec(&next).unwrap();
+    let fast = reconcile_fresh_append(&old_bytes, &next_bytes, run, end).unwrap();
+    let (reference, parsed) =
+        reconcile_edit_with_validated(&first, &both, &old_bytes, Some(&next_bytes)).unwrap();
+    assert_eq!(reference, next_bytes);
+    let (old_ref, next_ref) = parsed.unwrap();
+    let (old_fast, next_fast) = fast.parsed();
+    assert_eq!(serde_json::to_vec(old_fast).unwrap(), serde_json::to_vec(&old_ref).unwrap());
+    assert_eq!(serde_json::to_vec(next_fast).unwrap(), serde_json::to_vec(&next_ref).unwrap());
+    let rows = fast.into_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "fresh");
+    for case in ["changed-old", "group", "parent", "detached", "missing", "duplicate",
+        "foreign", "outside", "tombstone", "signed-zero", "version",
+        "no-claim", "duplicate-shape"] {
+        let mut mixed = next.clone();
+        match case {
+            "changed-old" => mixed["shapes"][1]["x"] = 99.into(),
+            "group" => mixed["shapes"][0]["kind"] = "group".into(),
+            "parent" => mixed["shapes"][0]["parentId"] = "other".into(),
+            "detached" => mixed["shapes"][0]["state"] = "detached".into(),
+            "missing" => { mixed["shapes"].as_array_mut().unwrap().pop(); }
+            "duplicate" => mixed["shapes"][0]["rendered"][0]["items"][0]["clock"] = 14.into(),
+            "foreign" => mixed["shapes"][0]["rendered"][0]["items"][0]["authorUuid"] =
+                "22222222-2222-2222-2222-222222222222".into(),
+            "outside" => mixed["shapes"][0]["rendered"][0]["items"][0]["clock"] = 16.into(),
+            "tombstone" => mixed["tombstones"] = serde_json::json!({"gone":{"ts":2,"actor":"a"}}),
+            "signed-zero" => mixed["shapes"][1]["extra"]["float"] =
+                serde_json::from_str("-0.0").unwrap(),
+            "version" => mixed["shapes"][1]["version"]["ts"] = 2.into(),
+            "no-claim" => mixed["shapes"][0]["rendered"][0]["items"] = serde_json::json!([]),
+            "duplicate-shape" => mixed["shapes"][0]["shapeId"] = "a".into(),
+            _ => unreachable!(),
+        }
+        assert!(reconcile_fresh_append(
+            &old_bytes, &serde_json::to_vec(&mixed).unwrap(), run, end,
+        ).is_none(), "{case}");
+    }
+
+    // The original-ID map must retain consumed IDs. Here the genuine old
+    // row is seen first, then a duplicate old ID with a distinct *valid*
+    // fresh suffix claim. Fresh-claim uniqueness alone cannot reject it.
+    let extended = crate::ink::PenRun { last: ([0x11; 16], 16), ..run };
+    for duplicate_id in ["a", "fresh", "second-fresh"] {
+        let mut mixed = next.clone();
+        let mut duplicate = mixed["shapes"][0].clone();
+        duplicate["shapeId"] = duplicate_id.into();
+        if duplicate_id != "second-fresh" {
+            duplicate["rendered"][0]["items"][0]["clock"] = 16.into();
+        }
+        mixed["shapes"].as_array_mut().unwrap().push(duplicate);
+        assert!(reconcile_fresh_append(
+            &old_bytes, &serde_json::to_vec(&mixed).unwrap(), run, extended,
+        ).is_none(), "duplicate inherited ID, duplicate fresh ID or duplicate fresh claim: {duplicate_id}");
+    }
+    let mut duplicate = next.clone();
+    duplicate["shapes"].as_array_mut().unwrap().push(next["shapes"][1].clone());
+    assert!(reconcile_fresh_append(
+        &old_bytes, &serde_json::to_vec(&duplicate).unwrap(), run, end,
+    ).is_none(), "an exact repeated old row still has a duplicate ID");
+
+    // A raw coordinate requiring normalization is not a previously
+    // validated row. The full path still accepts the normalized result.
+    let mut noncanonical = String::from_utf8(next_bytes.clone()).unwrap();
+    let at = noncanonical.rfind(r#""x":1"#).unwrap();
+    noncanonical.replace_range(at..at+r#""x":1"#.len(), r#""x":1.0"#);
+    assert!(reconcile_fresh_append(&old_bytes, noncanonical.as_bytes(), run, end).is_none());
+    let (unchanged, _) = reconcile_edit_with_validated(
+        &first, &both, &old_bytes, Some(noncanonical.as_bytes()),
+    ).unwrap();
+    assert_eq!(unchanged, noncanonical.as_bytes());
+
+    // Reordering input keys is only a real signed change when the decoder
+    // retains that order. Exercise raw bytes so this test also checks a
+    // serde_json build with preserve_order enabled.
+    for (ordered, reversed) in [
+        (r#""nested":{"a":1,"b":2}"#, r#""nested":{"b":2,"a":1}"#),
+        (r#""x":1,"y":0"#, r#""y":0,"x":1"#),
+    ] {
+        let mut mixed = String::from_utf8(next_bytes.clone()).unwrap();
+        // The second (old) row is the last occurrence of these fields.
+        let at = mixed.rfind(ordered).expect("ordered adversarial fields");
+        mixed.replace_range(at..at+ordered.len(), reversed);
+        let mixed_page = Overlay::read(Some(mixed.as_bytes())).unwrap();
+        let old_page = Overlay::read(Some(&old_bytes)).unwrap();
+        let row = mixed_page.shapes.iter().find(|s| s.id == "a").unwrap();
+        let canonical_changed =
+            serde_json::to_vec(row).unwrap() != serde_json::to_vec(&old_page.shapes[0]).unwrap();
+        assert_eq!(
+            reconcile_fresh_append(&old_bytes, mixed.as_bytes(), run, end).is_none(),
+            canonical_changed,
+        );
+    }
 }
 
 #[test]

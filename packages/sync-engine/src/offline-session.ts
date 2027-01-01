@@ -7,6 +7,10 @@ type PageView = { revision: string; doc: RmDocument; overlay: OverlayDocument }
 
 export interface PageJournal extends PageView {
     authorUuid: string
+    /** Optional scheduling hint for a durable, locally accepted
+     * conditional Main save, before the committed page is read.
+     * Never use this to install a page or mark the editor saved. */
+    durablySaved?(revision: string): void
     commit(parent: string, ops: LocalOp[], photo?: Uint8Array): Promise<PageView & ApplyResult & { rebased?: OverlayDocument }>
 }
 

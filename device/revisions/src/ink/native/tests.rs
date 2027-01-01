@@ -3816,3 +3816,79 @@ fn native_owner_run_never_certifies_missing_duplicate_or_writer_group_membership
         );
     }
 }
+
+#[test]
+fn dense_initial_native_page_reuses_checked_pen_suffixes() {
+    use crate::ink::{append_pens as with_proof, apply_borrowed, native_changes};
+    use std::cell::Cell;
+    let mut page=blank(&[[1;16],[2;16]]);
+    for clock in 14..1038 {
+        stroke(&mut page,(2,clock),if clock==14 {END}else{(2,clock-1)},1,false);
+    }
+    assert!(page.data.len()>64<<10);
+    let seed=native_changes(None,&page.data).unwrap();
+    let first=apply_borrowed(None,&[&seed]).unwrap();
+    page.data=first.page().to_vec();
+    let mut add=|start:u64|{
+        let old=page.data.clone();
+        for clock in start..start+22 {stroke(&mut page,(2,clock),(2,clock-1),2,false);}
+        native_changes(Some(&old),&page.data).unwrap()
+    };
+    let b=add(1038);let c=add(1060);
+    let expected=apply_borrowed(None,&[&seed,&b,&c]).unwrap();
+    let flags=[const {Cell::new(false)};3];
+    for _ in 0..2 {
+        let (fast,run)=with_proof([Some((&seed,&flags[0])),Some((&b,&flags[1])),Some((&c,&flags[2]))].into_iter()).expect("dense initial page has valid simple append history");
+        assert_eq!(fast,expected);
+        assert!(run.is_some(),"contiguous same-author ownership proof");
+        assert!(flags[1].get()&&flags[2].get());
+        assert!(with_proof([Some((&seed,&flags[0])),Some((&c,&flags[2]))].into_iter()).is_none(),"cannot bridge a missing signed predecessor");
+    }
+}
+
+#[test]
+fn dense_opening_cache_reuses_only_exact_initial_input() {
+    use crate::ink::{append_pens_cached, DenseOpeningSlot,apply_borrowed,native_changes};
+    use std::cell::Cell;
+    let make=|color|{
+        let mut page=blank(&[[1;16],[2;16]]);
+        for i in 14..1038 {stroke(&mut page,(2,i),if i==14{END}else{(2,i-1)},color,false);}
+        let seed=native_changes(None,&page.data).unwrap();
+        let canonical=apply_borrowed(None,&[&seed]).unwrap();
+        page.data=canonical.page().to_vec();
+        native_changes(None,&page.data).unwrap()
+    };
+    let seed=make(1);let different=make(2);
+    let canonical=apply_borrowed(None,&[&seed]).unwrap();
+    let mut page=Writer {data:canonical.page().to_vec(),..Default::default()};
+    let mut add=|start:u64|{
+        let old=page.data.clone();for i in start..start+22 {stroke(&mut page,(2,i),(2,i-1),3,false);}native_changes(Some(&old),&page.data).unwrap()
+    };
+    let b=add(1038);let c=add(1060);
+    let expected=apply_borrowed(None,&[&seed,&b,&c]).unwrap();
+    let other_expected=apply_borrowed(None,&[&different,&b,&c]).unwrap();
+    assert_ne!(expected,other_expected);
+    let slots=[DenseOpeningSlot::default(),DenseOpeningSlot::default()];
+    let flags=[const {Cell::new(false)};3];
+    let call=|first:&crate::ink::NativeChange,slot:&DenseOpeningSlot|append_pens_cached([Some((first,&flags[0])),Some((&b,&flags[1])),Some((&c,&flags[2]))].into_iter(),Some(slot)).unwrap().0;
+    PEN_READS.set(0);assert_eq!(call(&seed,&slots[0]),expected);let cold=PEN_READS.get();assert!(cold>900);
+    PEN_READS.set(0);assert_eq!(call(&seed,&slots[0]),expected);assert!(PEN_READS.get()<32,"canonical input should not parse old pens again");
+    PEN_READS.set(0);assert_eq!(call(&different,&slots[0]),other_expected);assert!(PEN_READS.get()>900,"different input cannot borrow proof");
+    PEN_READS.set(0);assert_eq!(call(&different,&slots[0]),other_expected);assert!(PEN_READS.get()<32);
+    assert_eq!(call(&seed,&slots[1]),expected);
+    PEN_READS.set(0);assert_eq!(call(&different,&slots[0]),other_expected);assert!(PEN_READS.get()>900,"different hot log should evict prior opening");
+    let worker_slot = DenseOpeningSlot::default();
+    std::thread::scope(|scope| {
+        let worker_slot = &worker_slot;
+        let seed = &seed;
+        let b = &b;
+        let c = &c;
+        scope.spawn(move || {
+            let flags = [const { Cell::new(false) }; 3];
+            assert!(append_pens_cached([Some((seed,&flags[0])),Some((b,&flags[1])),Some((c,&flags[2]))].into_iter(),Some(worker_slot)).is_some());
+        }).join().unwrap();
+    });
+    PEN_READS.set(0);
+    assert_eq!(call(&seed,&worker_slot),expected);
+    assert!(PEN_READS.get()>900,"exiting worker must release its opening proof");
+}
