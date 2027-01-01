@@ -48,7 +48,10 @@ impl Record {
 }
 
 fn records(bytes: Option<&[u8]>) -> R<BTreeMap<String, Record>> {
-    let page = Overlay::read(bytes).ok_or(INVALID)?;
+    encode_records(Overlay::read(bytes).ok_or(INVALID)?)
+}
+
+fn encode_records(page: Overlay) -> R<BTreeMap<String, Record>> {
     let mut out = BTreeMap::<String, Record>::new();
     for shape in page.shapes {
         let raw = serde_json::to_string(&shape).map_err(|_| INVALID)?;
@@ -68,8 +71,18 @@ pub(super) struct Update {
 
 impl Update {
     pub fn capture(before: Option<&[u8]>, after: &[u8], force: bool) -> R<Self> {
-        let old = records(before)?;
-        let mut next = records(Some(after))?;
+        Self::diff(records(before)?, records(Some(after))?, force)
+    }
+
+    pub(super) fn capture_validated(before: Overlay, after: Overlay) -> R<Self> {
+        Self::diff(encode_records(before)?, encode_records(after)?, false)
+    }
+
+    fn diff(
+        old: BTreeMap<String, Record>,
+        mut next: BTreeMap<String, Record>,
+        force: bool,
+    ) -> R<Self> {
         let mut edits = BTreeMap::new();
         for (id, prior) in old {
             let value = next.remove(&id).unwrap_or_default();

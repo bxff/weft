@@ -895,6 +895,15 @@ impl<'a> Text<'a> {
         Some(result)
     }
 
+    // Paragraph styles are a map with unique targets. A merge can emit
+    // that map in a different order. Sort only the temporary layout view,
+    // preserving text runs and the native file's original representation.
+    pub(super) fn write_layout(&mut self, table: &Table, w: &mut Writer) {
+        self.styles
+            .sort_unstable_by_key(|&(slot, clock), _| (table[&slot], clock));
+        self.write(w);
+    }
+
     pub(super) fn write(&self, w: &mut Writer) {
         let shell = &self.shell;
         w.frame(&shell.header, |w| {

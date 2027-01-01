@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod paired;
+
 impl Log {
     // A sparse native delta cannot follow a held file. Match the exact
     // signed file the editor observed, never a later incoming tip.
@@ -103,6 +106,8 @@ impl Log {
     /// Derive editable label/shape consequences from the same native page
     /// the user edited. Never infer an erasure from a missing raw record.
     pub(super) fn follow_lines(&self, batch: &mut Batch, observed: &[Have]) -> R<()> {
+        use crate::overlay::Reconciled;
+
         // An import receipt records that we have the archived draft. Its
         // bindings are absent from the Main page the editor actually saw.
         let main = (!self.archived.is_empty())
@@ -116,6 +121,7 @@ impl Log {
             && self.waiting.is_empty()
             && observed == self.index.have;
         let mut shapes = vec![];
+        let mut unchanged = vec![];
         for (key, (prior, next)) in &batch.entries {
             let (Some(page), Some(before), Some(after)) = (key.strip_suffix("/ink"), prior, next)
             else {
@@ -143,10 +149,10 @@ impl Log {
             // A multi-selection can erase native strokes and remove another
             // browser object in the same gesture. Reconcile the inherited
             // bindings in that edit, leaving fresh browser renders alone.
-            let edited = match batch.entries.get(&overlay) {
+            let (prior, edited) = match batch.entries.get(&overlay) {
                 Some((_, None)) => continue,
-                Some((_, Some(value))) => Some(value.as_slice()),
-                None => None,
+                Some((old, Some(value))) => (old.as_deref(), Some(value.as_slice())),
+                None => (None, None),
             };
             let Some(current) = self
                 .view(&overlay, (!current_view).then_some(observed))?
@@ -176,17 +182,30 @@ impl Log {
                 ordinary = merged;
                 (before.as_slice(), &ordinary)
             };
-            if let Some(adjusted) =
-                crate::overlay::reconcile_edit(before, merged.page(), &current, edited)
-            {
-                if adjusted != edited.unwrap_or(&current) {
+            match crate::overlay::reconcile_sheets(before, merged.page(), &current, edited) {
+                Some(Reconciled::Original(old, next))
+                    if current_view
+                        && !batch.held_ink.contains_key(key)
+                        && prior == Some(current.as_slice()) =>
+                {
+                    // These are exactly the two sheets Change::capture would
+                    // decode again. Preserve empty edits and incarnation checks.
+                    let mut update = shapes::Update::capture_validated(old, next)?;
+                    if update.empty() {
+                        unchanged.push(overlay);
+                    } else {
+                        update.bind_recreations(self, &overlay, observed)?;
+                        batch.captured_ink.insert(overlay, Change::Shapes(update));
+                    }
+                }
+                Some(Reconciled::Adjusted(adjusted)) if adjusted != edited.unwrap_or(&current) => {
                     shapes.push((overlay, current, adjusted));
                 }
-            } else if edited.is_some() {
-                return Err(INVALID);
+                None if edited.is_some() => return Err(INVALID),
+                _ => {}
             }
         }
-        for key in batch.captured_ink.keys() {
+        for key in batch.captured_ink.keys().chain(&unchanged) {
             batch.entries.remove(key);
         }
         for (key, before, after) in shapes {

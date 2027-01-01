@@ -1142,7 +1142,9 @@ pub(crate) fn checked_bound_overlay(
     let Some(page) = Overlay::read(Some(overlay)) else {
         return false;
     };
-    page.shapes.iter().all(|s| checked_bound_shape(s, &mut bound))
+    page.shapes
+        .iter()
+        .all(|s| checked_bound_shape(s, &mut bound))
 }
 
 #[cfg(unix)]
@@ -1170,24 +1172,43 @@ pub(crate) fn checked_bound_row(
     matches!(page.shapes.as_slice(), [s] if s.id == id && checked_bound_shape(s, &mut bound))
 }
 
+#[cfg(any(test, unix, target_arch = "wasm32"))]
 pub(super) fn reconcile_edit(
     before: &[u8],
     after: &[u8],
     prior: &[u8],
     edited: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
-    let input = edited.unwrap_or(prior);
-    let (page, changed) = project(
+    match reconcile_sheets(before, after, prior, edited)? {
+        Reconciled::Original(..) => Some(edited.unwrap_or(prior).to_vec()),
+        Reconciled::Adjusted(bytes) => Some(bytes),
+    }
+}
+
+// Keep the validated sheets only if the proposed bindings survived intact.
+// An erase, move or placement correction must use the adjusted wire bytes.
+pub(super) enum Reconciled {
+    Original(Overlay, Overlay),
+    Adjusted(Vec<u8>),
+}
+
+pub(super) fn reconcile_sheets(
+    before: &[u8],
+    after: &[u8],
+    prior: &[u8],
+    edited: Option<&[u8]>,
+) -> Option<Reconciled> {
+    let (page, changed, original) = project(
         before,
         after,
-        input,
+        edited.unwrap_or(prior),
         edited.map(|_| prior),
         BindingMode::NewEdit,
     )?;
     if changed {
-        serde_json::to_vec(&page).ok()
+        Some(Reconciled::Adjusted(serde_json::to_vec(&page).ok()?))
     } else {
-        Some(input.to_vec())
+        Some(Reconciled::Original(original, page))
     }
 }
 
@@ -1200,7 +1221,7 @@ fn project(
     overlay: &[u8],
     prior: Option<&[u8]>,
     mode: BindingMode,
-) -> Option<(Overlay, bool)> {
+) -> Option<(Overlay, bool, Overlay)> {
     let mut page = Overlay::read(Some(overlay))?;
     let mut changed = rebind_placements(&mut page, &[current_ink], merged_ink)?;
     if prior.is_none()
@@ -1209,15 +1230,15 @@ fn project(
                 && shape.data["rendered"].as_array().is_some_and(Vec::is_empty)
         })
     {
-        return Some((page, changed));
+        return Some((page, changed, Overlay::default()));
     }
-    let before = crate::ink::live_lines(current_ink)?;
+    let before = crate::ink::edit_lines(current_ink)?;
     // A journal validation compares the very same slice. Still parse it
     // and check every claimed line, but build the projection only once.
     let other = if std::ptr::eq(current_ink, merged_ink) {
         None
     } else {
-        Some(crate::ink::live_lines(merged_ink)?)
+        Some(crate::ink::edit_lines(merged_ink)?)
     };
     let after = other.as_ref().unwrap_or(&before);
     let mut seen = HashSet::new();
@@ -1328,7 +1349,7 @@ fn project(
             page.retire(shape.id, shape.data["version"].take())
         }
     }
-    Some((page, changed))
+    Some((page, changed, original))
 }
 
 #[cfg(test)]

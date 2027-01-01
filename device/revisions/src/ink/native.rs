@@ -174,18 +174,24 @@ impl Slots {
 struct Writer {
     data: Vec<u8>,
     used: IndexSet<Slot>,
+    // Only for comparing layout across pages with different author tables.
+    relative_slots: bool,
 }
 
 impl Writer {
     fn var(&mut self, n: u64) {
         write_var(&mut self.data, n);
     }
-    fn key(&mut self, code: u8, (author, clock): Key) {
+    fn key(&mut self, code: u8, (mut author, clock): Key) {
         if code != 0 {
             self.data.push(code)
         }
         if author != 0 {
-            self.used.insert(author);
+            let (i, _) = self.used.insert_full(author);
+            if self.relative_slots {
+                // There are at most Slot::MAX non-system authors.
+                author = (i + 1) as Slot;
+            }
         }
         self.var(u64::from(author));
         self.var(clock);
@@ -225,6 +231,7 @@ fn blank(names: &[Uuid]) -> Writer {
     Writer {
         data: new_page(names, None).unwrap(),
         used: IndexSet::from([1]), // migration ID
+        ..Writer::default()
     }
 }
 
@@ -1219,12 +1226,28 @@ pub(crate) fn live_lines(ink: &[u8]) -> Option<HashMap<Portable, Projection<'_>>
     binding_lines(ink, false)
 }
 
+// Only a new edit can compare the original file to a renumbered replay.
+// Historical imports and recovery must reproduce their original decisions.
+pub(crate) fn edit_lines(ink: &[u8]) -> Option<HashMap<Portable, Projection<'_>>> {
+    #[cfg(test)]
+    LINE_PROJECTIONS.set(LINE_PROJECTIONS.get() + 1);
+    project_lines(ink, false, true)
+}
+
 // Only a selected, intact retained observation can prove overlay ownership
 // across retired pen erases. Never use this fallback for movement, archive
 // recovery, or a general identity proof. Raw erasures cannot supply a pen.
 pub(crate) fn binding_lines(
     ink: &[u8],
     original: bool,
+) -> Option<HashMap<Portable, Projection<'_>>> {
+    project_lines(ink, original, false)
+}
+
+fn project_lines(
+    ink: &[u8],
+    original: bool,
+    portable_layout: bool,
 ) -> Option<HashMap<Portable, Projection<'_>>> {
     let mut table = authors(ink)?;
     let mut page = Page::view(ink, &Slots::new(&table, &table)?, &table).or_else(|| {
@@ -1251,9 +1274,22 @@ pub(crate) fn binding_lines(
             continue;
         };
         let text = layout.get_or_insert_with(|| {
-            let mut w = Writer::default();
-            if let Some(t) = &page.text {
-                t.write(&mut w);
+            // Slot numbers are local to the native file. Replaying a signed
+            // change can renumber every author without changing the text.
+            // Encode slots in encounter order, then include the corresponding
+            // author identities in the same order below.
+            let portable_layout =
+                portable_layout && page.text.as_ref().is_some_and(|t| !t.has_extra());
+            let mut w = Writer {
+                relative_slots: portable_layout,
+                ..Writer::default()
+            };
+            if let Some(t) = &mut page.text {
+                if portable_layout {
+                    t.write_layout(&table, &mut w);
+                } else {
+                    t.write(&mut w);
+                }
             }
             let mut hash = Sha256::new().chain_update(w.data);
             for slot in w.used {

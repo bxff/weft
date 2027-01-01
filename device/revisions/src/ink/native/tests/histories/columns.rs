@@ -95,7 +95,21 @@ impl Column {
     }
 
     fn build(self, boundary: Option<(u64, bool)>) -> Vec<u8> {
-        let mut w = page(2);
+        let styles: &[(Key, Key, &[u8])] = if self.heading {
+            &[(END, (1, 501), &[17, 2])]
+        } else {
+            &[]
+        };
+        self.styled(boundary, page(2), 2, styles)
+    }
+
+    fn styled(
+        self,
+        boundary: Option<(u64, bool)>,
+        mut w: Writer,
+        mut author: Slot,
+        styles: &[(Key, Key, &[u8])],
+    ) -> Vec<u8> {
         if self.photo {
             w.data = photo();
         }
@@ -142,7 +156,6 @@ impl Column {
         // Keep the original unbounded cases reproducible. The second
         // family moves one end of a bounded range outside its literal.
         let mut ends = [(1, after.1 - 1), after, l, r];
-        let mut author = 2;
         let bounded;
         let mut body = s;
         let mut extra = None;
@@ -220,11 +233,11 @@ impl Column {
                 });
                 w.sub(0x2c, |w| {
                     w.sub(0x1c, |w| {
-                        w.var(self.heading.into());
-                        if self.heading {
-                            w.key(0, END);
-                            w.key(0x1f, (1, 501));
-                            w.sub(0x2c, |w| w.data.extend([17, 2]));
+                        w.var(styles.len() as u64);
+                        for &(target, stamp, value) in styles {
+                            w.key(0, target);
+                            w.key(0x1f, stamp);
+                            w.sub(0x2c, |w| w.data.extend_from_slice(value));
                         }
                     })
                 });
@@ -238,6 +251,55 @@ impl Column {
         });
         w.data
     }
+}
+
+#[test]
+fn anchored_edit_layout_ignores_local_slots_and_style_order_only() {
+    let column = Column {
+        word: 5, // 字\n文. The newline has ID (1, 15).
+        gap: 1,
+        clock: 40,
+        origin: 16,
+        right: false,
+        anchor: true,
+        erased: false,
+        layout: 0,
+        photo: false,
+        ..Column::generate(0)
+    };
+    let make = |slot, writer, reverse, style: &[u8]| {
+        let mut w = page(0);
+        add_authors(&mut w.data, vec![(slot, [writer; 16])]).unwrap();
+        let mut styles = [(END, (1, 501), &[17, 2][..]), ((1, 15), (slot, 502), style)];
+        if reverse {
+            styles.reverse();
+        }
+        column.styled(None, w, slot, &styles)
+    };
+    let anchor = |bytes: &[u8]| edit_lines(bytes).unwrap()[&([1; 16], 800)].2.unwrap();
+    let original = make(2, 2, false, &[17, 3]);
+    let expected = anchor(&original);
+    for (slot, reverse) in [(128, false), (2, true), (128, true)] {
+        let moved = make(slot, 2, reverse, &[17, 3]);
+        assert_eq!(expected, anchor(&moved));
+        // Historical imports must retain the original comparison.
+        assert!(live_lines(&original).unwrap() != live_lines(&moved).unwrap());
+    }
+    assert_ne!(expected, anchor(&make(2, 3, false, &[17, 3])));
+    assert_ne!(expected, anchor(&make(2, 2, false, &[17, 4])));
+    let mut changed = original.clone();
+    let at = changed
+        .windows(3)
+        .position(|b| b == "字".as_bytes())
+        .unwrap();
+    changed[at..at + 3].copy_from_slice("文".as_bytes());
+    assert_ne!(expected, anchor(&changed));
+    // Unknown paragraph properties must keep the original wire comparison.
+    let extra = &[17, 3, 0x21, 99];
+    assert_ne!(
+        anchor(&make(2, 2, false, extra)),
+        anchor(&make(128, 2, true, extra))
+    );
 }
 
 fn check(c: Column) -> Result<[Vec<u8>; 5], &'static str> {
