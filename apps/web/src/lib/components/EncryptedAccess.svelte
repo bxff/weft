@@ -1062,6 +1062,20 @@
         // photo can differ from both the preview and its initial journal.
         const assetRevision = (): string => canvas === view ? displayed
             : retained?.canvas === view ? retained.revision : journal.revision
+        // The early scheduling hook and normal committed callback use the
+        // very same foreground registration and policy checks. The hook
+        // does not change canvas state and never starts ordinary sync.
+        const sendForeground = (revision: string, beforeCommittedRead = false) => {
+            if (canvas !== view || beforeCommittedRead && (active?.availability || view.preview)) return 'ineligible'
+            if (owner && owner === library && session?.book === book && watchedBook === book &&
+                !branch && !document.hidden && navigator.onLine && !access.localOnly && access.current()) {
+                if (!book.main.hasFresh(revision)) return 'ordinary'
+                const signal = AbortSignal.any([access.signal, AbortSignal.timeout(20_000)])
+                void owner.publishEditor(session, revision, signal, beforeCommittedRead).catch(() => {})
+                return 'fresh'
+            }
+            return 'ineligible'
+        }
         const view: NotebookPage = {
             preview: !!history || inspecting, paper,
             tools: history || inspecting ? undefined : tools,
@@ -1144,16 +1158,12 @@
                 // Start the conditional upload even if the previous directory
                 // read is slow. The regular pass below confirms it or retries
                 // from the durable outbox after checking the latest policy.
-                if (owner && owner === library && session?.book === book && watchedBook === book &&
-                    !branch && !document.hidden && navigator.onLine && !access.localOnly && access.current()) {
-                    // With no conditional candidate, only the regular pass can send this save.
-                    if (!book.main.hasFresh(revision)) return schedule(0, true)
-                    const signal = AbortSignal.any([access.signal, AbortSignal.timeout(20_000)])
-                    void owner.publishEditor(session, revision, signal).catch(() => {})
-                }
+                // With no conditional candidate, only the regular pass can send this save.
+                if (sendForeground(revision) === 'ordinary') return schedule(0, true)
                 schedule(editWake, true)
             },
         }
+        journal.durablySaved = revision => { sendForeground(revision, true) }
         notice = undefined
         pendingText = typing = pendingShapes = false
         waitingForIdle = undefined

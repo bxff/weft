@@ -924,3 +924,158 @@ test('foreground reads the already replayed epoch and outbox concurrently, but a
     expect(await book.pending()).toEqual([two])
     expect(await f.disk.get(book.main.cache.holdKey)).not.toBeNull()
 })
+
+
+test('conditional durable hint publishes before the committed page read without clearing the outbox', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    const journal = await book.editorPage(page)
+    const readEntered = Promise.withResolvers<void>(), readRelease = Promise.withResolvers<void>()
+    const requestEntered = Promise.withResolvers<void>()
+    let durable = '', publication: Promise<void> | undefined, returned = false, hadFresh = false
+    const read = book.read.bind(book)
+    const blocked = spyOn(book, 'read').mockImplementation(async (version, key, signal) => {
+        if (version === durable && key === page + '/overlay') {
+            readEntered.resolve()
+            await readRelease.promise
+        }
+        return read(version, key, signal)
+    })
+    const controller = new AbortController()
+    journal.durablySaved = id => {
+        durable = id
+        hadFresh = book.main.hasFresh(id)
+        publication = f.library.publishEditor(f.active, id,
+            AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]), true)
+        void publication.catch(() => {})
+    }
+    f.requests.length = 0
+    f.intercept(async path => {
+        if (!path.endsWith(library + '/append')) return
+        requestEntered.resolve()
+    })
+    const task = journal.commit(journal.revision, [{
+        type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'Durable before display' }],
+    }]).then(result => { returned = true; return result })
+    try {
+        await Promise.race([readEntered.promise, task.then(() => { throw Error('Commit returned before blocked read') })])
+        expect(durable).not.toBe('')
+        expect(hadFresh).toBe(true)
+        const [pending] = await book.main.cache.pending()
+        expect(pending?.commitment).toBe(durable)
+        expect(book.main.log.receipt(pending!.writer, BigInt(pending!.seq), pending!.commitment, pending!.signature)).toBe(true)
+        if (!publication) throw Error('Missing early publish')
+        await Promise.race([requestEntered.promise, publication.then(() => { throw Error('No early request') })])
+        await publication
+        expect(returned).toBe(false)
+        expect(await book.pending()).toEqual([durable])
+        // A second conditional call must not resend or clear the durable save.
+        await f.library.publishEditor(f.active, durable, AbortSignal.timeout(5000))
+        expect(f.requests).toEqual(['/api/encrypted/v3/' + library + '/append'])
+    } finally {
+        readRelease.resolve()
+        blocked.mockRestore()
+        f.intercept()
+        controller.abort()
+        await publication?.catch(() => {})
+        await task.catch(() => {})
+    }
+    const result = await task
+    expect(result.revision).toBe(durable)
+    expect(await book.text(result.revision, page)).toBe('Durable before display')
+    await book.exchangeEditor()
+    expect(await book.pending()).toEqual([])
+})
+
+test('early foreground hold defers without local replay until normal publication', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip } = f.active
+    const page = (await book.pages(tip))[0]!
+    const journal = await book.editorPage(page)
+    let durable = '', publication: Promise<void> | undefined
+    const readEntered = Promise.withResolvers<void>(), readRelease = Promise.withResolvers<void>()
+    const read = book.read.bind(book)
+    const blocked = spyOn(book, 'read').mockImplementation(async (version, key, signal) => {
+        if (version === durable && key === page + '/overlay') {
+            readEntered.resolve()
+            await readRelease.promise
+        }
+        return read(version, key, signal)
+    })
+    const local = spyOn(book.main, 'local')
+    let localAtDurability = 0
+    journal.durablySaved = id => {
+        durable = id
+        localAtDurability = local.mock.calls.length
+        publication = (async () => {
+            await book.main.cache.hold()
+            await f.library.publishEditor(f.active, id, AbortSignal.timeout(5000), true)
+        })()
+        void publication.catch(() => {})
+    }
+    f.requests.length = 0
+    const task = journal.commit(journal.revision, [{
+        type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'Held durable' }],
+    }])
+    try {
+        await Promise.race([readEntered.promise, task.then(() => { throw Error('Commit returned before blocked read') })])
+        // Ignore any precursor local read; the early send itself must not
+        // enter the replay/repair path after durability.
+        if (!publication) throw Error('Missing early publish')
+        await publication
+        expect(local.mock.calls.length).toBe(localAtDurability)
+        expect(f.requests).toEqual([])
+        expect(book.main.hasFresh(durable)).toBe(true)
+        expect(await book.pending()).toEqual([durable])
+    } finally {
+        readRelease.resolve()
+        blocked.mockRestore()
+        await publication?.catch(() => {})
+        await task.catch(() => {})
+        local.mockRestore()
+    }
+    expect((await task).revision).toBe(durable)
+    await f.library.publishEditor(f.active, durable, AbortSignal.timeout(5000))
+    expect(book.main.disagreement).toBe(true)
+    expect(f.requests).toEqual([])
+    expect(await book.pending()).toEqual([durable])
+})
+
+test('an optional durable hint cannot turn an accepted local save into a failed commit', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip } = f.active
+    const page = (await book.pages(tip))[0]!
+    const journal = await book.editorPage(page)
+    let durable = ''
+    journal.durablySaved = revision => { durable = revision; throw Error('Scheduling failure') }
+    const result = await journal.commit(journal.revision, [{
+        type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'Still durable' }],
+    }])
+    expect(durable).toBe(result.revision)
+    expect(await book.pending()).toEqual([result.revision])
+    expect(await book.text(result.revision, page)).toBe('Still durable')
+})
+
+test('a failed atomic local allocation emits no durable publication hint', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip } = f.active
+    const page = (await book.pages(tip))[0]!
+    const journal = await book.editorPage(page)
+    let hints = 0
+    journal.durablySaved = () => { hints++ }
+    const append = spyOn(book.main.cache, 'append').mockRejectedValueOnce(Error('Write did not commit'))
+    f.requests.length = 0
+    try {
+        await expect(journal.commit(journal.revision, [{
+            type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'No outbox' }],
+        }])).rejects.toThrow('Write did not commit')
+    } finally { append.mockRestore() }
+    expect(hints).toBe(0)
+    expect(await book.pending()).toEqual([])
+    expect(f.requests).toEqual([])
+})

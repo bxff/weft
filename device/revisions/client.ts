@@ -1141,7 +1141,7 @@ export class Library {
 
     // Submit only an edit from this open Main editor. A changed policy or
     // unknown outcome leaves exactly the same durable save for normal sync.
-    async publishEditor(editor: ActiveEditor, revision: string, signal: AbortSignal) {
+    async publishEditor(editor: ActiveEditor, revision: string, signal: AbortSignal, beforeCommittedRead = false) {
         const { eligible, session } = this.#foreground(editor, signal)
         const { book, document } = editor
         const tip = session.tip
@@ -1151,7 +1151,7 @@ export class Library {
                 session.root.main.tag === tip && book.coversProof(session.proof) &&
                 book.covers(entry.book.revision, entry.indexed ?? entry.book.revision))
                 return this.#guard(document)
-        }, signal)
+        }, signal, beforeCommittedRead)
     }
 
     foregroundRead(editor: ForegroundRead, signal?: AbortSignal) {
@@ -3742,13 +3742,17 @@ export class Notebook {
         const authorUuid=await (current && !this.preview? stream.cache.author(): Promise.resolve(crypto.randomUUID()))
         if(current) this.author=authorUuid
         const readOnly = !current || this.preview
-        return {revision,...await this.page(revision,page,readOnly ? 'preview' : true,stream),authorUuid,commit:async(parent,ops,photo)=>{
-            if(readOnly || stream!==this.active) throw Error('Read-only page')
-            return this.edit(()=>this.savePage(parent,page,ops,photo,authorUuid))
-        }}
+        const journal: PageJournal & {source:PageSource|undefined;template:string|undefined} = {
+            revision,...await this.page(revision,page,readOnly ? 'preview' : true,stream),authorUuid,commit:async(parent,ops,photo)=>{
+                if(readOnly || stream!==this.active) throw Error('Read-only page')
+                return this.edit(()=>this.savePage(parent,page,ops,photo,authorUuid,false,journal.durablySaved))
+            },
+        }
+        return journal
     }
 
-    private async savePage(parent:string,page:string,edit:string|LocalOp[],photo?:Uint8Array,author?:string,exact=false){
+    private async savePage(parent:string,page:string,edit:string|LocalOp[],photo?:Uint8Array,author?:string,exact=false,
+        durablySaved?: (revision: string) => void){
         if (exact) this.exactParent(parent)
         else this.requireParent(parent)
         const stream=this.active
@@ -3965,6 +3969,15 @@ export class Notebook {
         }
         if (revision === parent) {
             return { revision, doc: parseTextPage(raw, inkOnly), overlay: parseOverlay(prior) }
+        }
+        // record() returned only after the atomic outbox write and local
+        // signed replay. Offer only the existing conditional Main hint;
+        // this is not the committed page/canvas notification. A scheduling
+        // hook cannot fail or make an already durable local edit retry.
+        if (!exact && durablySaved && stream === this.main && stream === this.active && stream.hasFresh(revision)) {
+            performance.mark('weft-trace:page.durable-publish-hint')
+            try { void Promise.resolve(durablySaved(revision)).catch(() => {}) }
+            catch { /* the regular committed callback still schedules sync */ }
         }
         // Replay can renumber native slots and update overlay references.
         // Reuse the round-trip checks only for byte-identical results.

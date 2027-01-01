@@ -1079,10 +1079,12 @@ export class Stream {
     // verified inventories. The relay checks them in the append transaction.
     // Even a successful HTTP response leaves the outbox intact for sync(),
     // which alone checks the resulting signed history and marks it delivered.
-    async publishFresh(commitment: string, directory: () => string | undefined, signal: AbortSignal) {
+    async publishFresh(commitment: string, directory: () => string | undefined, signal: AbortSignal,
+        beforeCommittedRead = false) {
         const candidate = this.fresh
         if (!candidate || candidate.commitment !== commitment || this.publishing) return
         this.publishing = true
+        let attempted = false
         try {
             await this.guard(async () => {
                 if (this.last !== candidate.parent || signal.aborted || !directory()) return
@@ -1103,6 +1105,14 @@ export class Stream {
                     }
                 }
                 if (!pending) {
+                    // While the accepted page is still being read, this
+                    // optional send must never replay/repair or replace the
+                    // WASM log. Leave the original candidate for the later
+                    // committed callback, or ordinary sync.
+                    if (beforeCommittedRead) {
+                        performance.mark('weft-trace:foreground.early-deferred')
+                        return
+                    }
                     await this.local()
                     before = this.epoch
                     pending = await this.cache.pending()
@@ -1124,12 +1134,14 @@ export class Stream {
                     return !held && !!before && sameBytes(before, epoch) && this.fresh === candidate &&
                         this.last === candidate.parent && directory() === selection
                 }
+                attempted = true
+                if (beforeCommittedRead) performance.mark('weft-trace:foreground.early-attempt')
                 await json(await this.request(this.path + 'append', { ...request, headers }, current))
             })
         } finally {
             // A directory or inventory miss says nothing about the pinned
             // drawing. Let ordinary sync check that reference after refresh.
-            if (this.fresh === candidate) delete this.fresh
+            if (this.fresh === candidate && (!beforeCommittedRead || attempted)) delete this.fresh
             this.publishing = false
         }
     }
