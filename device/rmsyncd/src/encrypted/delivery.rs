@@ -727,33 +727,43 @@ impl Notebook {
                 }
                 sync_directory(&store.xochitl_dir)?;
             }
-            for change in &changes {
-                if !resume && matches!(change.target_file, Target::Source) {
-                    let slot = change.source_slot(&delivery.source);
-                    if !restore::absent(&store.xochitl_dir.join(&slot))?
-                        || !restore::absent(&store.xochitl_dir.join(format!("{slot}.part")))?
-                    {
+            // The existing page can be checked while the *private* replacement
+            // is written. Nothing may publish or record an intent until all
+            // predecessors and the editor session have been verified.
+            let temporary = match changes.as_slice() {
+                [c] if !resume && photos.is_empty() && links.is_empty()
+                    && c.prior.is_some() && matches!(c.target_file, Target::Ink(_)) =>
+                    c.prepared.as_deref().map(|bytes| (&c.path, bytes)),
+                _ => None,
+            };
+            let stage = || {
+                for change in &changes {
+                    if !resume && matches!(change.target_file, Target::Source) {
+                        let slot = change.source_slot(&delivery.source);
+                        if !restore::absent(&store.xochitl_dir.join(&slot))?
+                            || !restore::absent(&store.xochitl_dir.join(format!("{slot}.part")))?
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                    if let Target::RetireAsset(_, staged) = &change.target_file {
+                        // Once the image moved, the new scene was already on
+                        // disk. Even a return to the original bytes is a later edit.
+                        if resume && restore::absent(&change.path)? {
+                            change.check_scene(store, doc)?;
+                        }
+                        if !resume && !restore::absent(staged)? {
+                            return Err(invalid());
+                        }
+                    }
+                    if !links.contains_key(&change.path) && change.installed()? && !resume {
                         return Err(invalid());
                     }
                 }
-                if let Target::RetireAsset(_, staged) = &change.target_file {
-                    // Once the image moved, the new scene was already on
-                    // disk. Even a return to the original bytes is a later edit.
-                    if resume && restore::absent(&change.path)? {
-                        change.check_scene(store, doc)?;
-                    }
-                    if !resume && !restore::absent(staged)? {
-                        return Err(invalid());
-                    }
+                verify_session()?;
+                if resume {
+                    return Ok(());
                 }
-                if !links.contains_key(&change.path) && change.installed()? && !resume {
-                    return Err(invalid());
-                }
-            }
-            verify_session()?;
-            let mut prepared_page = None;
-            if !resume {
-                let private_only = photos.is_empty() && links.is_empty();
                 // Undo can reuse an image without changing its bytes, so it
                 // need not appear in the delta. Complete the verified parent
                 // before staging. A restart then sees a normal full copy.
@@ -788,27 +798,21 @@ impl Notebook {
                     verify_session()?;
                 }
                 timing.enter(Stage::StageFiles);
-                let stage = || self.journal.lock().unwrap().stage_delivery(&delivery);
-                if let [c] = changes.as_slice() {
-                    if private_only && c.prior.is_some()
-                        && matches!(c.target_file, Target::Ink(_))
-                    {
-                        if let Some(bytes) = &c.prepared {
-                            #[cfg(test)]
-                            if INSTALL_EXIT.get().is_some_and(|at| at == "private-temp") {
-                                crate::store::EXIT_AFTER_PRIVATE_TEMP.with(|v| v.set(true));
-                            }
-                            prepared_page = stage_with_page_temp(&c.path, bytes, stage)?;
-                        } else {
-                            stage()?;
-                        }
-                    } else {
-                        stage()?;
-                    }
-                } else {
-                    stage()?;
-                }
+                self.journal.lock().unwrap().stage_delivery(&delivery)
+            };
+            let mut prepared_page = if let Some((path, bytes)) = temporary {
+                verify_session()?;
                 #[cfg(test)]
+                if INSTALL_EXIT.get().is_some_and(|at| at == "private-temp") {
+                    crate::store::EXIT_AFTER_PRIVATE_TEMP.with(|v| v.set(true));
+                }
+                stage_with_page_temp(path, bytes, stage)?
+            } else {
+                stage()?;
+                None
+            };
+            #[cfg(test)]
+            if !resume {
                 exit_after("stage");
             }
             timing.enter(Stage::Publish);

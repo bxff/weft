@@ -717,6 +717,105 @@ async fn displaced_sources_retain_their_cleanup_receipt_until_directory_sync() -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_pen_before_predecessor_check_leaves_no_intent_and_reopens_once() -> io::Result<()> {
+    // Two different recorded pens extend clock 68 independently. The
+    // tablet saves the original recording through 69. Only adjust the
+    // remote stroke's left link so clock 70 does not depend on 69.
+    let cuts = recordings();
+    let base = ink::native_apply(None, &[ink::native_changes(None, cuts[0]).unwrap()]).unwrap();
+    let saved = cuts[1];
+    let mut other = cuts[2].strip_prefix(saved).unwrap().to_vec();
+    assert_eq!(&other[11..17], &[0x2f, 1, 70, 0x3f, 1, 69]);
+    other[16] = 68;
+    let remote = [cuts[0], &other].concat();
+    let mut f = Fixture::with_install("notebook", base.page(), &remote, None)?;
+    let mut probe = ReloadProbe::start().await;
+    f.state.dbus = probe.as_ref().map(ReloadProbe::bus);
+    let native = f.state.store.xochitl_dir.clone();
+    let page = f.page();
+    let index = native.join(".tree");
+    let old_index = tree(base.page());
+    fs::write(&index, &old_index)?;
+    let history = f._temp.path().canonicalize()?.join("history");
+    let (saves, expected) = {
+        let log = f.book.journal.lock().unwrap();
+        (
+            log.ids().cloned().collect::<Vec<_>>(),
+            log.delivery(WRITER, false)?.unwrap(),
+        )
+    };
+    let dest = page.clone();
+    let hook = move |point: &str| {
+        assert_ne!(point, "stage", "a pen raced the preflight check");
+        if point == "check-target" {
+            assert_eq!(fs::read(&dest).unwrap(), base.page());
+            let tmp = dest.with_extension("rm.tmp");
+            fs::write(&tmp, saved).unwrap();
+            fs::File::open(&tmp).unwrap().sync_all().unwrap();
+            fs::rename(tmp, &dest).unwrap();
+            fs::File::open(dest.parent().unwrap())
+                .unwrap()
+                .sync_all()
+                .unwrap();
+        }
+    };
+    delivery::EDIT_DURING_INSTALL
+        .scope(Box::new(hook), f.step(&mut Worker::default()))
+        .await
+        .unwrap_err();
+    drop(f.book.journal);
+    let check_disk = || -> io::Result<()> {
+        assert_eq!(fs::read(&page)?, saved);
+        assert_eq!(fs::read(&index)?, old_index);
+        assert_eq!(fs::read_dir(page.parent().unwrap())?.count(), 1);
+        Ok(())
+    };
+    check_disk()?;
+    {
+        let log = Journal::open(&history, vault())?;
+        assert!(log.ids().eq(&saves));
+        assert!(log.delivery(WRITER, true)?.is_none());
+        assert!(log.delivery(WRITER, false)?.as_ref() == Some(&expected));
+    }
+    // No watcher event, relay, confirmation or in-memory page cache.
+    let key = format!("{PAGE}/ink");
+    let mut captured = None;
+    for _ in 0..2 {
+        let log = Journal::open(&history, vault())?;
+        f.signal = relay::Signal::new(&log);
+        f.book.journal = Arc::new(Mutex::new(log));
+        f.book.stamps.clear();
+        f.state.store = Store::new(native.clone());
+        f.step(&mut Worker::default()).await?;
+        drop(f.book.journal);
+        check_disk()?;
+        let log = Journal::open(&history, vault())?;
+        assert!(log.delivery(WRITER, true)?.is_none());
+        assert!(log.ids().take(saves.len()).eq(&saves));
+        assert_eq!(log.ids().len(), saves.len() + 1);
+        let id = log.ids().last().unwrap();
+        assert_eq!(&*captured.get_or_insert_with(|| id.clone()), id);
+        assert_eq!(log.log().kind(id), Some("tablet"));
+        assert!(log.verify_entry(&log.head(WRITER).unwrap(), &key, saved)?);
+        let live = log.read("", &key)?.unwrap();
+        // Compare the recorded tool and samples without the placement
+        // links or trailing stamp, which can use different author slots.
+        for frame in [saved.strip_prefix(cuts[0]).unwrap(), other.as_slice()] {
+            assert!(frame.ends_with(&[0x6f, 0, 1]));
+            let sample = &frame[30..frame.len() - 3];
+            assert_eq!(
+                live.windows(sample.len()).filter(|w| *w == sample).count(),
+                1
+            );
+        }
+    }
+    if let Some(bus) = &mut probe {
+        bus.silent().await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_ink_checks_its_predecessor_once_after_staging() -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
