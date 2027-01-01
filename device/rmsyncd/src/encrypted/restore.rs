@@ -1,5 +1,6 @@
 //! Install the pinned version before the new tablet starts its own branch.
 use super::*;
+use crate::timing::history::{Attempt, Operation, Stage};
 use crate::{server::AppState, store::install_new_file};
 use std::os::unix::fs::PermissionsExt;
 use weft_revisions::catalogue::{complete, document_parent};
@@ -367,10 +368,27 @@ impl Notebook {
         if absent(&folder.join(&marker))? {
             return Ok(());
         }
+        let mut timing = Attempt::new(Operation::Restore, Stage::Check);
+        let result = self
+            .complete_restore(state, pin, &folder, &marker, &mut timing)
+            .await;
+        timing.finish(&result);
+        result
+    }
+
+    async fn complete_restore(
+        &self,
+        state: &AppState,
+        pin: &str,
+        folder: &Path,
+        marker: &str,
+        timing: &mut Attempt,
+    ) -> io::Result<()> {
+        let doc = &self.document;
         if self.journal.lock().unwrap().install_blocked() {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        owned(&folder, &marker, pin)?;
+        owned(folder, marker, pin)?;
         if absent(&state.store.xochitl_dir.join(format!("{doc}.metadata")))? {
             return Err(invalid());
         }
@@ -378,6 +396,7 @@ impl Notebook {
         if let Some(bus) = &state.dbus {
             state.store.check_quiet(doc)?;
             let paths = [format!("{doc}.metadata"), format!("{doc}.content")];
+            timing.enter(Stage::Notify);
             if !crate::dbus::trigger_reload(bus, doc, &paths).await {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -385,13 +404,15 @@ impl Notebook {
                 ));
             }
         }
+        timing.enter(Stage::Confirm);
         delivery::confirm_reload(state.dbus.is_some(), || {
-            owned(&folder, &marker, pin)?;
+            owned(folder, marker, pin)?;
             state.store.check_local_lock(doc)
         })
         .await?;
+        timing.enter(Stage::Receipt);
         fs::remove_file(folder.join(marker))?;
-        sync_directory(&folder)?;
+        sync_directory(folder)?;
         if state.dbus.is_some() {
             crate::timing::reload_receipt();
         }

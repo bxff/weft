@@ -18,6 +18,8 @@ use futures_util::TryStreamExt;
 use std::path::{Path, PathBuf};
 use tokio::sync::broadcast;
 
+const CLOUD_CONFIG: &str = "/home/root/weft/cloud.json";
+
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     args.iter()
@@ -71,6 +73,16 @@ fn setup_pending(path: &Path) -> bool {
 
 #[tokio::main]
 async fn main() {
+    if let Some(result) = timing::history::command(
+        &std::env::args_os().skip(1).collect::<Vec<_>>(),
+        Path::new(CLOUD_CONFIG),
+    ) {
+        if result.is_err() {
+            eprintln!("Cannot access local timings. Use --timing-history or --clear-timing-history [--cloud-config ABSOLUTE_PATH] alone.");
+            std::process::exit(2);
+        }
+        return;
+    }
     // A failed worker must not leave a healthy-looking daemon.
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -357,9 +369,8 @@ async fn main() {
         .trim()
         .to_string();
 
-    let cloud_config_path = PathBuf::from(
-        arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
-    );
+    let cloud_config_path =
+        PathBuf::from(arg("--cloud-config").unwrap_or_else(|| CLOUD_CONFIG.to_string()));
     let enrollment = async {
         #[cfg(not(target_os = "linux"))]
         if flag("--paired-profile") {
@@ -470,6 +481,9 @@ async fn main() {
         .as_ref()
         .and_then(encrypted::EnrollmentSet::offline_history);
     if let Some(books) = enrollment {
+        if !flag("--no-timing-history") {
+            timing::history::start(&cloud_config_path, &state.store.xochitl_dir);
+        }
         let tablet = state.clone();
         let watching = watcher.is_some();
         tokio::spawn(async move {

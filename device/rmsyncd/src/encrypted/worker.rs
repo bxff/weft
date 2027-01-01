@@ -2,6 +2,7 @@
 //! transfer, an editor event and periodic repair can all wake this loop.
 //! None of those notifications alone implies the failed inputs changed.
 use super::*;
+use crate::timing::history::{Attempt, Operation, Stage};
 use std::sync::atomic::Ordering::Release;
 use tokio::time::Instant;
 
@@ -170,8 +171,10 @@ impl Worker {
             self.failure = None;
             return Ok(false);
         }
+        let mut timing = Attempt::new(Operation::Update, Stage::Queue);
         let input = {
             let _permit = relay::SCANS.acquire().await.unwrap();
+            timing.enter(Stage::Scan);
             tokio::task::block_in_place(|| Inputs::read(book, copy, self.pin.is_some()))
         };
         if self.failure.as_ref().is_some_and(|f| f.unchanged(&input)) {
@@ -180,6 +183,7 @@ impl Worker {
         let result = async {
             let mut observed = input.files.as_ref();
             if let Some(id) = &self.pin {
+                timing.enter(Stage::Join);
                 // Only the already-attached, marker-free path cannot
                 // have rewritten the native files during enrollment.
                 let joined = book.join_state(copy, id, false).await?;
@@ -190,7 +194,7 @@ impl Worker {
                     book.journal.lock().unwrap().progress(),
                 );
             }
-            book.update_with_phase(copy, observed, &mut self.phase)
+            book.update_with_phase(copy, observed, &mut self.phase, &mut timing)
                 .await
                 .map(drop)
         }
@@ -232,6 +236,7 @@ impl Worker {
                 ))
             }
         };
+        timing.finish(&result);
         result.map(|_| new_capture)
     }
 
@@ -257,7 +262,9 @@ impl Worker {
         // Tokio Notify keeps a permit for a wake during a failed attempt.
         if let Some(ref retry) = self.failure {
             let _waiting = crate::timing::DEFERRED.start();
-            let _ = tokio::time::timeout_at(retry.retry_at, signal.received.notified()).await;
+            let timing = Attempt::new(Operation::Deferred, Stage::Wait);
+            let wake = tokio::time::timeout_at(retry.retry_at, signal.received.notified()).await;
+            timing.waited(wake.is_ok());
         } else {
             signal.received.notified().await;
         }

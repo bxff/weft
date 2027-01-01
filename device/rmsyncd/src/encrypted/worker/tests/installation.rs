@@ -2,6 +2,7 @@
 //! WEFT_HISTORY_CASES=16 to exercise sixteen consecutive schedules.
 use super::*;
 use crate::dbus::tests::ReloadProbe;
+use crate::timing::history::tests::observe_update;
 use sha2::{Digest, Sha256};
 use weft_revisions::{codec, ink, Kind};
 
@@ -524,9 +525,15 @@ async fn failed_reload_retries_the_installed_page_after_restart() -> io::Result<
         .close()
         .await
         .unwrap();
-    let err = f.step(&mut Worker::default()).await.unwrap_err();
+    let (result, row) = observe_update(f.step(&mut Worker::default())).await;
+    let err = result.unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
     assert_eq!(err.to_string(), "Editor reload pending");
+    assert_eq!(row["outcome"], "blocked");
+    assert_eq!(
+        row["stagesUs"].as_array().unwrap().last().unwrap()[0],
+        "notify"
+    );
     assert!(fs::read(&page)? == f.projection);
     assert_eq!(fs::read(&index)?, tree(&f.projection));
     let stamps = || -> io::Result<_> {
@@ -592,9 +599,16 @@ async fn editor_lock_during_reload_does_not_repeat_the_signal() -> io::Result<()
         }
     };
     let mut worker = Worker::default();
-    delivery::EDIT_DURING_INSTALL
-        .scope(Box::new(hook), f.step(&mut worker))
-        .await?;
+    let (result, row) =
+        observe_update(delivery::EDIT_DURING_INSTALL.scope(Box::new(hook), f.step(&mut worker)))
+            .await;
+    result?;
+    assert_eq!(row["outcome"], "ok");
+    let stages = row["stagesUs"].as_array().unwrap();
+    assert!(stages.windows(3).any(|s| s[0][0] == "notify"
+        && s[1][0] == "confirm"
+        && s[2][0] == "receipt"
+        && s[1][1].as_u64().unwrap() >= 50_000));
     probe.expect(DOC, &[&format!("{DOC}/{PAGE}.rm")]).await;
     f.step(&mut worker).await?;
     probe.silent().await;

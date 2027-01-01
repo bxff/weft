@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(any(test, target_os = "linux"))]
+use crate::timing::history::Operation;
+use crate::timing::history::{Attempt, Stage};
 use crate::{
     native_capture::{
         directory, exchange_entries, hash_payload, remove_at, rename_new, MAX_ASSET_BYTES,
@@ -390,8 +393,12 @@ impl Notebook {
         local: Local<'_>,
         observed: Option<&Files>,
     ) -> io::Result<bool> {
-        self.update_with_phase(local, observed, &mut UpdatePhase::default())
-            .await
+        let mut timing = Attempt::new(Operation::StockUpdate, Stage::Check);
+        let result = self
+            .update_with_phase(local, observed, &mut UpdatePhase::default(), &mut timing)
+            .await;
+        timing.finish(&result);
+        result
     }
 
     pub(super) async fn update_with_phase(
@@ -399,7 +406,9 @@ impl Notebook {
         local: Local<'_>,
         mut observed: Option<&Files>,
         phase: &mut UpdatePhase,
+        timing: &mut Attempt,
     ) -> io::Result<bool> {
+        timing.enter(Stage::Check);
         *phase = UpdatePhase::Check;
         let mut installed = false;
         local.verify_document(&self.document)?;
@@ -422,14 +431,16 @@ impl Notebook {
                 }
             };
             if let Some(delivery) = pending {
+                timing.enter(Stage::Resume);
                 let (parent, source) = (delivery.parent.clone(), delivery.source.clone());
-                match self.install(local, delivery, true).await {
+                match self.install(local, delivery, true, timing).await {
                     Ok(updated) => installed |= updated,
                     Err(error) => {
                         if matches!(
                             error.kind(),
                             io::ErrorKind::Other | io::ErrorKind::InvalidData
                         ) {
+                            timing.enter(Stage::Archive);
                             tokio::task::block_in_place(|| {
                                 self.retain_divergence(local, &parent, &source)
                             })
@@ -448,7 +459,9 @@ impl Notebook {
             // file map or queue a second scan just to compare stamps.
             local.verify_document(&self.document)?;
         } else {
+            timing.enter(Stage::Queue);
             let _slot = relay::SCANS.acquire().await.unwrap();
+            timing.enter(Stage::Capture);
             if tokio::task::block_in_place(|| {
                 self.capture_observed(local, None, observed.cloned())
             })? {
@@ -456,13 +469,27 @@ impl Notebook {
             }
         }
         *phase = UpdatePhase::Install;
-        Ok(self.deliver(local, None).await? || installed)
+        timing.enter(Stage::Select);
+        Ok(self.deliver_timed(local, None, timing).await? || installed)
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     pub(super) async fn deliver(
         &mut self,
         local: Local<'_>,
         expected: Option<&str>,
+    ) -> io::Result<bool> {
+        let mut timing = Attempt::new(Operation::StockUpdate, Stage::Select);
+        let result = self.deliver_timed(local, expected, &mut timing).await;
+        timing.finish(&result);
+        result
+    }
+
+    async fn deliver_timed(
+        &mut self,
+        local: Local<'_>,
+        expected: Option<&str>,
+        timing: &mut Attempt,
     ) -> io::Result<bool> {
         if let Some(branch) = local.writer.filter(|_| local.deliver) {
             let next = {
@@ -491,7 +518,7 @@ impl Notebook {
                 next
             };
             if let Some(delivery) = next {
-                let installed = self.install(local, delivery, false).await?;
+                let installed = self.install(local, delivery, false, timing).await?;
                 local.wake.notify_one();
                 return Ok(installed);
             }
@@ -504,6 +531,7 @@ impl Notebook {
         local: Local<'_>,
         delivery: Delivery,
         resume: bool,
+        timing: &mut Attempt,
     ) -> io::Result<bool> {
         let state = local.state;
         let store = &state.store;
@@ -511,11 +539,13 @@ impl Notebook {
         store.check_quiet(doc)?;
         #[cfg(target_os = "linux")]
         store.check_editor_lock(doc)?;
+        timing.enter(Stage::Replay);
         let replay = crate::timing::REPLAY.start();
         let (mut changes, pages) =
             tokio::task::block_in_place(|| self.prepare(store, &delivery, resume))?;
         local.verify_document(&self.document)?;
         if delivery.committed {
+            timing.enter(Stage::Receipt);
             return self
                 .finish(local, &delivery, &changes, Vec::new())
                 .map(|_| !changes.is_empty());
@@ -533,6 +563,7 @@ impl Notebook {
             (false, Vec::new())
         };
         drop(replay);
+        timing.enter(Stage::Validate);
         let install = crate::timing::INSTALL.start();
         let check = |ack_only| {
             if self.kind.is_some() && store.hidden(doc)? {
@@ -541,6 +572,7 @@ impl Notebook {
             self.check(store, &changes, &delivery, &pages, ack_only)
         };
         if changes.is_empty() {
+            timing.enter(Stage::Receipt);
             if !resume && inventory(store, doc)? != self.stamps {
                 return Err(io::Error::other("Notebook changed before acknowledgement"));
             }
@@ -600,10 +632,12 @@ impl Notebook {
             }
             Ok(())
         };
+        timing.enter(Stage::PageLock);
         let mut guards = Vec::new();
         for page in affected {
             guards.push(store.page_lock(doc, page).await.lock_owned().await);
         }
+        timing.enter(Stage::Validate);
         let recoverable = resume
             && !cancel
             && originals.is_empty()
@@ -753,6 +787,7 @@ impl Notebook {
                     }
                     verify_session()?;
                 }
+                timing.enter(Stage::StageFiles);
                 let stage = || self.journal.lock().unwrap().stage_delivery(&delivery);
                 if let [c] = changes.as_slice() {
                     if private_only && c.prior.is_some()
@@ -776,6 +811,7 @@ impl Notebook {
                 #[cfg(test)]
                 exit_after("stage");
             }
+            timing.enter(Stage::Publish);
             for (link, (key, path, stamp)) in links {
                 let bytes = read_stamped(&path, &stamp)?;
                 atomic_write_checked(&link, &bytes, || {
@@ -903,6 +939,7 @@ impl Notebook {
             Ok((catalogue, false, None))
         })?;
         drop(guards);
+        timing.enter(Stage::Certify);
         // A proof can outlive the editor's quiet window. The checked
         // rename and reload must still refer to the same *whole* install.
         let verify_group = || {
@@ -994,6 +1031,7 @@ impl Notebook {
             for (path, stamp) in &certified {
                 crate::store::verify_installed_page_path(path, stamp)?;
             }
+            timing.enter(Stage::Notify);
             if !crate::dbus::trigger_reload(bus, doc, &paths).await {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -1003,6 +1041,7 @@ impl Notebook {
             #[cfg(test)]
             exit_after("reload");
         }
+        timing.enter(Stage::Confirm);
         drop((new_document, new_page_folder));
         let signalled = state.dbus.is_some() && !paths.is_empty();
         // The installed page is already durable. Let the reader take
@@ -1036,6 +1075,7 @@ impl Notebook {
                 return Err(invalid());
             }
         }
+        timing.enter(Stage::Receipt);
         if cancel {
             let [c] = changes.as_slice() else {
                 return Err(invalid());

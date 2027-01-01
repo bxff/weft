@@ -10,6 +10,7 @@ mod upgrade;
 mod window;
 use super::*;
 use crate::server::AppState;
+use crate::timing::history::{Attempt, Operation, Stage};
 use weft_revisions::directory::{decode, Book, Entry, Listing};
 use weft_revisions::relay::{Registration, StagedBook};
 
@@ -637,9 +638,12 @@ impl FailedRenewal {
         let book = entry.book.clone();
         let indexed = entry.indexed.clone();
         let root = root.to_owned();
+        let mut timing = Attempt::new(Operation::Download, Stage::Queue);
         relay::Download::start(move |slot| async move {
+            timing.enter(Stage::Exchange);
             let result = transfer.await;
             drop(slot);
+            timing.finish(&result);
             let failed = match (&result, book) {
                 (Err(_), Some(book)) => {
                     FailedOpen::stamp(&root.join(&book.library)).map(|stamp| Self {
@@ -2007,10 +2011,18 @@ impl Directory {
             .as_ref()
             .filter(|_| !self.opened.contains_key(doc))
         {
-            state.store.check_local_lock(doc)?;
-            if !crate::dbus::trigger_reload(bus, doc, &[format!("{doc}.metadata")]).await {
-                return Err(io::Error::other("Editor reload pending"));
+            let mut timing = Attempt::new(Operation::Folder, Stage::Check);
+            let result = async {
+                state.store.check_local_lock(doc)?;
+                timing.enter(Stage::Notify);
+                if !crate::dbus::trigger_reload(bus, doc, &[format!("{doc}.metadata")]).await {
+                    return Err(io::Error::other("Editor reload pending"));
+                }
+                Ok(())
             }
+            .await;
+            timing.finish(&result);
+            result?;
         }
         Ok(None)
     }

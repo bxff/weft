@@ -165,13 +165,28 @@ fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
 }
 
 pub(crate) fn regular_file(dir: &File, name: &OsStr, limit: u64) -> io::Result<File> {
+    open_regular(dir, name, limit, libc::O_RDONLY)
+}
+
+pub(crate) fn append_private(dir: &File, name: &OsStr, limit: u64) -> io::Result<File> {
+    let file = open_regular(
+        dir,
+        name,
+        limit,
+        libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT,
+    )?;
+    require_private(&file, "Private file required")?;
+    Ok(file)
+}
+
+fn open_regular(dir: &File, name: &OsStr, limit: u64, flags: libc::c_int) -> io::Result<File> {
     let mut components = Path::new(name).components();
     if !matches!(components.next(), Some(std::path::Component::Normal(part)) if part == name)
         || components.next().is_some()
     {
         return Err(invalid("invalid capture file name"));
     }
-    let file = open_at(dir, name, libc::O_RDONLY)?;
+    let file = open_at(dir, name, flags)?;
     let info = file.metadata()?;
     if !info.is_file() || info.nlink() != 1 || info.len() > limit {
         return Err(invalid("invalid, aliased or oversized capture file"));

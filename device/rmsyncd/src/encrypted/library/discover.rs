@@ -253,9 +253,12 @@ impl Pending {
             let mut remote = child.relay.take().ok_or_else(invalid)?;
             let log = child.journal.clone();
             let pin = listed.to_owned();
+            let mut timing = Attempt::new(Operation::Download, Stage::Queue);
             self.download = Some(relay::Download::start(move |slot| async move {
+                timing.enter(Stage::Exchange);
                 let result = remote.bootstrap(&log, &pin).await;
                 drop(slot);
+                timing.finish(&result);
                 if let Err(e) = result {
                     eprintln!("Encrypted registration pending: {}", e.kind());
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -320,11 +323,13 @@ impl Pending {
             deliver: false,
         };
         copy.verify()?;
+        let mut timing = Attempt::new(Operation::StockUpdate, Stage::Scan);
         let input = worker::Inputs::read(&book, copy, false);
         if let Some(failure) = self.stock_failure.as_ref().filter(|f| f.unchanged(&input)) {
             return Err(failure.kind.into());
         }
         book.stamps = std::mem::take(&mut self.stock_files);
+        timing.enter(Stage::Capture);
         let result = book.capture_observed(copy, None, input.files.clone());
         self.stock_files = book.stamps;
         self.stock_failure = match &result {
@@ -333,6 +338,9 @@ impl Pending {
             ),
             _ => None,
         };
+        if !matches!(result, Ok(false)) {
+            timing.finish(&result);
+        }
         if result? {
             signal.wake.notify_one();
         }

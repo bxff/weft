@@ -1,4 +1,5 @@
 use super::*;
+use crate::timing::history::{Attempt, Operation, Stage};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
@@ -509,6 +510,7 @@ async fn poll_batch(connection: &Connection, registry: &Registry, start: usize) 
         // Only overflow can have multiple chunks. Dispatch each answer
         // immediately, so a later failure cannot discard earlier hints.
         for (sent, reports) in sent.chunks(CHANGE_BATCH).zip(reports.chunks(CHANGE_BATCH)) {
+            let timing = Attempt::new(Operation::ChangeCheck, Stage::Watch);
             let result = if refresh || start == POLL_ONLY {
                 connection.changed(reports).await.map(|ids| (ids, false))
             } else {
@@ -524,6 +526,9 @@ async fn poll_batch(connection: &Connection, registry: &Registry, start: usize) 
                     }
                 }
             };
+            if !result.as_ref().is_ok_and(|(ids, _)| ids.is_empty()) {
+                timing.finish(&result);
+            }
             match result {
                 Ok((ids, watching)) => {
                     let ids = ids.into_iter().collect();
@@ -580,17 +585,24 @@ pub(super) async fn run(
         let before = signal.report_state();
         let progress;
         let transfer;
+        let mut timing;
         let result = {
             let priority = if signal.ready() {
                 Priority::Live
             } else {
                 initial
             };
+            let op = match priority {
+                Priority::Live => Operation::LiveExchange,
+                Priority::Backfill => Operation::BackfillExchange,
+            };
+            timing = Attempt::new(op, Stage::Queue);
             let _slot = priority.acquire().await;
             if signal.paused() {
                 continue;
             }
             transfer = signal.mark_transfer().await;
+            timing.enter(Stage::Exchange);
             let _timing = crate::timing::RELAY.start();
             let ready = {
                 let log = journal.lock().unwrap();
@@ -606,6 +618,7 @@ pub(super) async fn run(
                 continue;
             }
         };
+        timing.enter(Stage::Check);
         crate::timing::book_check(|| result.is_ok());
         *signal.refused.lock().unwrap() = result.as_ref().err().and_then(StorageLimit::from_error);
         let newly_ready = result.is_ok() && !signal.ready.swap(true, Ordering::AcqRel);
@@ -622,7 +635,11 @@ pub(super) async fn run(
         // A failed transfer can still have installed verified receipts. An
         // unchanged poll or offline retry must not replay a blocked install.
         if changed || newly_ready || advanced {
+            timing.enter(Stage::Wake);
             signal.received.notify_one();
+        }
+        if changed || newly_ready || advanced || result.is_err() {
+            timing.finish(&result);
         }
         active = match result {
             Ok(()) => signal.pending(&relay, &journal.lock().unwrap()),
@@ -631,7 +648,9 @@ pub(super) async fn run(
                 if e.kind() == io::ErrorKind::AlreadyExists {
                     if let (Some(root), Some(revised)) = (&root, revised) {
                         root.wake.notify_one();
-                        let _ = tokio::time::timeout(Duration::from_secs(5), revised).await;
+                        let retrying = Attempt::new(Operation::Retry, Stage::Wait);
+                        let wake = tokio::time::timeout(Duration::from_secs(5), revised).await;
+                        retrying.waited(wake.is_ok());
                         active = true;
                         continue;
                     }
@@ -651,7 +670,9 @@ pub(super) async fn run(
         // Even a successful exchange can leave the same work pending.
         // Keep the queue intact and let a fresh local save bypass backoff.
         if active && !advanced && !newly_ready {
-            let _ = tokio::time::timeout(retry, signal.wake.notified()).await;
+            let retrying = Attempt::new(Operation::Retry, Stage::Wait);
+            let wake = tokio::time::timeout(retry, signal.wake.notified()).await;
+            retrying.waited(wake.is_ok());
             retry = (retry * 2).min(Duration::from_secs(60));
         } else {
             retry = Duration::from_secs(5);

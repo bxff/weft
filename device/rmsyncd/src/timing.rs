@@ -1,5 +1,6 @@
-//! Opt-in process totals for the existing loopback health probe. No per-file
-//! labels, timestamps, payloads or identifiers leave the process.
+//! Opt-in process totals for the existing loopback health probe. Local
+//! history is separate. No timestamps or individual samples reach the probe.
+pub(crate) mod history;
 use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     time::Instant,

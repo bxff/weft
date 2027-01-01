@@ -132,6 +132,7 @@ fn local_timing_probe_is_opt_in_and_only_reports_aggregates() -> io::Result<()> 
         });
         let response = probe(addr)?;
         assert_eq!(response["daemon"], "rmsyncd");
+        assert!(!response.to_string().contains("stagesUs"));
         assert_eq!(response.get("syncTimings").is_some(), enabled);
         for key in ["indexMismatches", "bookChecks", "reloadReceipts"] {
             assert_eq!(response.get(key).is_some(), enabled);
@@ -159,6 +160,123 @@ fn local_timing_probe_is_opt_in_and_only_reports_aggregates() -> io::Result<()> 
                     assert!(totals[field].is_u64());
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn timing_history_survives_failed_capture_and_repair_without_export() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let native = root.join("store");
+    fs::create_dir_all(native.join(DOC))?;
+    let metadata = native.join(format!("{DOC}.metadata"));
+    fs::write(&metadata, b"{sentinel-secret")?;
+    fs::write(native.join(format!("{DOC}.content")), b"{}")?;
+    fs::write(native.join(DOC).join(format!("{PAGE}.rm")), SOURCE)?;
+    let profile = tempfile::NamedTempFile::new_in(&root)?;
+    let scope = "01".repeat(16);
+    let key = "02".repeat(32);
+    fs::write(
+        profile.path(),
+        serde_json::to_vec(&serde_json::json!({
+            "encrypted": [{"document":DOC,"library":scope,"key":key}]
+        }))?,
+    )?;
+    let exe = env!("CARGO_BIN_EXE_rmsyncd");
+    let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let start = |extra: &[&str]| {
+        Command::new(exe)
+            .args([
+                "--no-dbus",
+                "--port",
+                &addr.port().to_string(),
+                "--cloud-config",
+            ])
+            .arg(profile.path())
+            .arg("--xochitl-dir")
+            .arg(&native)
+            .args(extra)
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Daemon)
+    };
+    let home = root.join(format!("history-{scope}"));
+    let history = root.join("timings-v1");
+    let log = history.join("current.jsonl");
+    let daemon = start(&[])?;
+    wait(|| fs::metadata(&log).is_ok_and(|m| m.len() > 0));
+    assert_eq!(saves(&home).0, 0);
+    fs::write(&metadata, br#"{"visibleName":"sentinel-secret"}"#)?;
+    wait(|| {
+        saves(&home).0 != 0
+            && fs::read_to_string(&log).is_ok_and(|s| s.contains("\"outcome\":\"ok\""))
+    });
+    let health = probe(addr)?;
+    assert!(health.get("syncTimings").is_none());
+    assert!(!health.to_string().contains("stagesUs"));
+    drop(daemon);
+
+    let command = |op: &str| {
+        Command::new(exe)
+            .args([op, "--cloud-config"])
+            .arg(profile.path())
+            .output()
+    };
+    let read = command("--timing-history")?;
+    assert!(read.status.success() && read.stderr.is_empty());
+    let text = std::str::from_utf8(&read.stdout).unwrap();
+    let disk = fs::read_to_string(&log)?;
+    for secret in [
+        DOC,
+        PAGE,
+        &scope,
+        &key,
+        "sentinel-secret",
+        root.to_str().unwrap(),
+    ] {
+        assert!(!text.contains(secret) && !disk.contains(secret));
+    }
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    for success in [false, true] {
+        assert!(rows.iter().any(|row| row["operation"] == "update"
+            && (row["outcome"] == "ok") == success
+            && row["stagesUs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s[0] == "capture")));
+    }
+    assert!(!command("--clear-timing-history=1")?.status.success());
+    assert_eq!(command("--timing-history")?.stdout, read.stdout);
+    assert!(command("--clear-timing-history")?.status.success());
+    assert!(command("--timing-history")?.stdout.is_empty());
+    // Neither a disabled history nor a disk error can prevent native saves.
+    for disabled in [true, false] {
+        let before = saves(&home);
+        if !disabled {
+            fs::remove_file(&log)?;
+            fs::create_dir(&log)?;
+        }
+        fs::write(&metadata, format!(r#"{{"visibleName":"{disabled}"}}"#))?;
+        let daemon = start(if disabled {
+            &["--no-timing-history"]
+        } else {
+            &[]
+        })?;
+        wait(|| saves(&home).0 > before.0 && probe(addr).is_ok());
+        sleep(Duration::from_millis(300));
+        assert!(probe(addr).is_ok());
+        drop(daemon);
+        if disabled {
+            assert_eq!(fs::metadata(&log)?.len(), 0);
+        } else {
+            assert!(log.is_dir());
+            assert!(!command("--timing-history")?.status.success());
         }
     }
     Ok(())
