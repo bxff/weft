@@ -1,0 +1,45 @@
+# Supplemental reviewed owner-source feedback only. The existing hosted
+# ci/deploy/release workflows are deliberately unaffected. No candidate
+# checkout and no public self-hosted runner.
+name: Publish reviewed Air fast status
+on:
+  workflow_dispatch:
+    inputs:
+      manifest:
+        description: Canonical local report, base64 encoded
+        required: true
+        type: string
+      signature:
+        description: Dedicated reviewed SSH signature, base64 encoded
+        required: true
+        type: string
+concurrency:
+  group: weft-air-reviewed-fast-status
+  cancel-in-progress: false
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+jobs:
+  publish:
+    if: >-
+      github.repository == 'bxff/weft' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'bxff' &&
+      github.triggering_actor == 'bxff'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the reporter's fail-closed contract
+        run: python3 -B scripts/ci/test-verify-air-fast-status.py
+      - name: Verify admitted exact source and authenticated report
+        env:
+          AIR_MANIFEST_B64: ${{ inputs.manifest }}
+          AIR_SIGNATURE_B64: ${{ inputs.signature }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B scripts/ci/verify-air-fast-status.py
