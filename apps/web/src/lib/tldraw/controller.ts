@@ -279,7 +279,6 @@ function sameNativeLine(a: Line, b: Line): boolean {
         })
 }
 
-const EDIT_DEBOUNCE_MS = 180
 
 export class StudioController {
     private session!: OfflineSession
@@ -287,10 +286,14 @@ export class StudioController {
     private readonly fonts: ProjectionFontLoader
     /** tablet ink: itemRefKey -> tldraw shape id */
     private inkShapes = new Map<string, TLShapeId>()
-    private completedDrawUnsub: (() => void) | undefined
+    private completionUnsub: (() => void) | undefined
     private drawStagePending = false
     private drawSaveFailed = false
-    private debounce: ReturnType<typeof setTimeout> | null = null
+    private commitQueued = false
+    private drainAgain = false
+    private readonly heldInputs = new Set<string | number>()
+    private composing = false
+    private placing = 0
     /** Font-not-ready flush retry (see flush). Cancelled on dispose so it
      *  never fires on a disposed controller. */
     private retryTimer: ReturnType<typeof setTimeout> | null = null
@@ -491,32 +494,90 @@ export class StudioController {
                         this.pending.set(record.id, { kind: 'delete', version: this.shapeEditVersion(record.id), interrupted: prior })
                     }
                 }
+                if (this.pending.size) this.opts.notebook.pendingShapes?.(true)
                 this.schedule()
             },
             { scope: 'document', source: 'user' },
         )
-        const completeDraw = (info: TLEventInfo) => {
+        // SDK store listeners deliver changes on the next frame. A single
+        // microtask after the transaction can collect the same user history
+        // now, for commands from menus, keyboard, clipboard and future tools.
+        const after = (_: unknown, source: string) => {
+            if (source === 'user') this.schedule()
+        }
+        const hooks = editor.sideEffects
+        const changes = [
+            hooks.registerAfterCreateHandler('shape', after),
+            hooks.registerAfterChangeHandler('shape', (_, next, source) => after(next, source)),
+            hooks.registerAfterDeleteHandler('shape', after),
+            hooks.registerAfterCreateHandler('binding', after),
+            hooks.registerAfterChangeHandler('binding', (_, next, source) => after(next, source)),
+            hooks.registerAfterDeleteHandler('binding', after),
+        ]
+        const release = (code: string | number) => {
+            if (this.heldInputs.delete(code)) this.schedule()
+        }
+        const complete = (info: TLEventInfo) => {
             if (this.disposed) return
-            // The editor filters palm events before emitting a pointer release.
-            if ((info.name === 'pointer_up' || info.name === 'cancel' || info.name === 'complete') &&
-                !this.editor.inputs.getIsPointing()) notebook.pointerReleased?.()
-            if (info.type !== 'pointer' || info.name !== 'pointer_up' || info.button !== 0) return
-            if (this.editor.getCurrentToolId() === 'select') {
-                this.commitSelection()
+            if (info.type === 'keyboard') {
+                if (info.name === 'key_down' && info.code.startsWith('Arrow') && !editor.getEditingShapeId()) {
+                    this.heldInputs.add(info.code)
+                } else if (info.name === 'key_up') release(info.code)
                 return
             }
-            if (this.editor.getCurrentToolId() !== 'draw') return
-            // The post-event hook sees the settled draw. Process the SDK's
-            // deferred store listeners now rather than a frame after release.
-            this.editor.store._flushHistory()
-            if (!this.hasOnlyFreshCompletedDraws()) return
-            if (this.debounce) clearTimeout(this.debounce)
-            this.drawStagePending = true
-            this.opts.notebook.status('saving')
-            void this.flush(true).catch(() => {})
+            if (info.name !== 'pointer_up' && info.name !== 'cancel' && info.name !== 'complete') return
+            if (!editor.inputs.getIsPointing()) notebook.pointerReleased?.()
+            if (info.type === 'pointer' && info.button === 0 && editor.getCurrentToolId() === 'draw') {
+                editor.store._flushHistory()
+                if (this.hasOnlyFreshCompletedDraws() && !this.inputPending()) {
+                    this.drawStagePending = true
+                    notebook.status('saving')
+                    void this.flush(true).catch(() => {})
+                    return
+                }
+            }
+            this.schedule()
         }
-        this.editor.on('event', completeDraw)
-        this.completedDrawUnsub = () => this.editor.off('event', completeDraw)
+        // A menu can take focus between keydown and keyup. The release may
+        // then miss the canvas. Never turn a modifier release into a nudge end.
+        const root = editor.getContainer()
+        const win = root.ownerDocument.defaultView ?? window
+        // SDK tools own canvas input, including rejecting palms in pen
+        // mode. Only a UI control can scrub styles without SDK pointing.
+        const press = (e: PointerEvent) => {
+            if (e.button === 0 && e.target instanceof Element &&
+                e.target.closest('button, [role="radio"], [role="slider"]')) this.heldInputs.add(e.pointerId)
+        }
+        const lift = (e: PointerEvent) => release(e.pointerId)
+        const keyUp = (e: KeyboardEvent) => release(e.code)
+        const blur = () => {
+            if (!this.heldInputs.size) return
+            this.heldInputs.clear()
+            this.schedule()
+        }
+        const compositionStart = (e: CompositionEvent) => {
+            if (root.contains(e.target as Node)) this.composing = true
+        }
+        const compositionEnd = () => {
+            if (!this.composing) return
+            this.composing = false
+            this.schedule()
+        }
+        editor.on('event', complete)
+        const abort = new AbortController()
+        const capture = { capture: true, signal: abort.signal }
+        root.addEventListener('pointerdown', press, capture)
+        win.addEventListener('pointerup', lift, capture)
+        win.addEventListener('pointercancel', lift, capture)
+        win.addEventListener('keyup', keyUp, capture)
+        win.addEventListener('blur', blur, { signal: abort.signal })
+        win.addEventListener('compositionstart', compositionStart, capture)
+        win.addEventListener('compositionend', compositionEnd, capture)
+        this.completionUnsub = () => {
+            editor.off('event', complete)
+            for (const remove of changes) remove()
+            abort.abort()
+        }
         // The first offline text edit needs the font and its outline parser.
         await drawFont
         if (this.disposed || !notebook.current()) return false
@@ -601,7 +662,7 @@ export class StudioController {
             const key = itemRefKey(ref)
             const line = this.inkLineSources.get(key)
             const id = this.inkShapes.get(key)
-            // A local erase can still be waiting for the debounce or save.
+            // A local erase can still be queued for a local save.
             if (!line || !id || !this.editor.getShape(id)) return
             const { dx, dy } = this.inkShapeOff.get(key) ?? NO_ANCHOR
             before.push({
@@ -646,13 +707,12 @@ export class StudioController {
         this.anchorHistoryUnsub = null
         this.storeUnsub?.()
         this.storeUnsub = null
-        this.completedDrawUnsub?.()
-        this.completedDrawUnsub = undefined
+        this.completionUnsub?.()
+        this.completionUnsub = undefined
         this.stopPhotos?.()
         this.nativeImages.clear()
         this.onMetaChanged = null
         this.onLayersChanged = null
-        if (this.debounce) clearTimeout(this.debounce)
         if (this.retryTimer) clearTimeout(this.retryTimer)
         void this.session?.disposeAndDrainLocalWrites()
     }
@@ -906,7 +966,7 @@ export class StudioController {
         const toHide: TLShapeId[] = []
         for (const s of this.editor.getCurrentPageShapes()) {
             // an un-flushed local edit lives only in the editor until its
-            // debounce projects it: never wipe it. The device-text shape is
+            // controller projects it: never wipe it. The device-text shape is
             // owned by syncDeviceTextShape, not here.
             if (s.id === ('shape:device-text' as TLShapeId)) continue
             const inkKey = inkIdToKey.get(s.id)
@@ -999,7 +1059,7 @@ export class StudioController {
         // 2. overlay shapes restored as native tldraw shapes (text stays text).
         //    A shape with an un-flushed local edit is SKIPPED: the rebuild
         //    preserved it in the editor, and overwriting it with session state
-        //    would clobber the pending edit before the debounce projects it.
+        //    would clobber the pending edit before the controller projects it.
         const label = (type: TLShape['type']) => type === 'text' || type === 'geo' || type === 'note'
         const defs = readable
             .filter(shape => !this.deferOpacityWhilePending(shape.shapeId) &&
@@ -1875,28 +1935,28 @@ export class StudioController {
         edit.projection = 'content'
     }
 
-    // An accepted paste or a completed drag is a transaction boundary.
-    // Keep batching while pointing, editing text or drawing an unfinished path.
-    private commitSelection(): void {
-        if (this.disposed || this.editor.inputs.getIsPointing() || this.editor.getEditingShapeId()) return
-        this.editor.store._flushHistory()
-        if (!this.pending.size || [...this.pending.values()].some(edit =>
-            edit.kind === 'overlay' && edit.projection === 'drawing')) return
-        if (this.debounce) clearTimeout(this.debounce)
-        this.debounce = setTimeout(() => {
-            if (this.disposed) return
-            if (this.editor.inputs.getIsPointing() || this.editor.getEditingShapeId()) return this.schedule()
-            void this.flush().catch(() => {})
-        }, 0)
+    private inputPending(): boolean {
+        return this.composing || this.placing > 0 || this.heldInputs.size > 0 || this.editor.inputs.getIsPointing()
     }
 
     private schedule(): void {
-        if (this.debounce) clearTimeout(this.debounce)
-        // A previous save can still be visible during the debounce. Keep
-        // this separate from the journal status since an edit can be canceled.
-        if (this.pending.size) this.opts.notebook.pendingShapes?.(true)
-        // A burst of edits shares a single journal revision.
-        this.debounce = setTimeout(() => void this.flush().catch(() => {}), EDIT_DEBOUNCE_MS)
+        if (this.disposed || this.commitQueued || this.inputPending()) return
+        this.commitQueued = true
+        queueMicrotask(() => {
+            try {
+                if (this.disposed || this.inputPending()) return
+                this.editor.store._flushHistory()
+            } finally {
+                this.commitQueued = false
+            }
+            if (!this.pending.size && !this.pendingAnchorReflow) return
+            if ([...this.pending.values()].some(edit =>
+                edit.kind === 'overlay' && edit.projection === 'drawing')) return
+            // Every new edit is already in pending. One follow-up drain
+            // is enough, even when a slow local commit spans many inputs.
+            if (this.flushing) this.drainAgain = true
+            else void this.flush().catch(() => {})
+        })
     }
 
     private deferOpacityWhilePending(id: string): boolean {
@@ -1991,9 +2051,9 @@ export class StudioController {
         try {
             do {
                 this.editor.complete()
+                this.heldInputs.clear()
                 if (this.editor.getEditingShapeId()) this.editor.setEditingShape(null)
                 this.editor.store._flushHistory()
-                if (this.debounce) clearTimeout(this.debounce)
                 if (this.textCommands.length || this.deviceTextWork) await this.flushText()
                 if (this.deviceTextConflict && this.opts.notebook.current()) throw new Error('Copy your text draft before leaving')
                 await Promise.all([...this.pendingCommands])
@@ -2013,9 +2073,8 @@ export class StudioController {
                     }
                 }
                 const missingFont = this.missingProjectionFonts().size > 0
-                const gestureInProgress = [...this.pending.values()].some(edit =>
-                    edit.kind === 'overlay' ? edit.projection === 'drawing' :
-                        (edit.kind === 'ink' || edit.kind === 'image') && this.editor.inputs.getIsPointing())
+                const gestureInProgress = (this.pending.size > 0 && this.inputPending()) ||
+                    [...this.pending.values()].some(edit => edit.kind === 'overlay' && edit.projection === 'drawing')
                 if (missingFont || this.hasDeferredText || gestureInProgress) throw new Error('Some edits could not be projected yet')
                 const failure = this.saveFailure
                 await this.session.savePending()
@@ -2035,7 +2094,7 @@ export class StudioController {
         if (this.flushing) return this.flushing.then(
             () => this.flush(stageDraw),
             (error) => {
-                if (stageDraw && !this.disposed && this.pending.size > 0) this.schedule()
+                if (!this.disposed && this.pending.size > 0) this.schedule()
                 throw error
             },
         )
@@ -2048,6 +2107,10 @@ export class StudioController {
         const clear = () => {
             if (this.flushing !== work) return
             this.flushing = null
+            if (this.drainAgain) {
+                this.drainAgain = false
+                this.schedule()
+            }
             if (!this.disposed && !this.pending.size) this.opts.notebook.pendingShapes?.(false)
         }
         void work.then(() => {
@@ -2059,7 +2122,7 @@ export class StudioController {
     }
 
     private finishDrawStageIfDrained(): void {
-        // The pen fast path can hand the edits back to the normal debounce
+        // The pen fast path can hand the edits back to the next completed batch
         // if mixed work joins while a prior write commits. A resolved fast
         // path is not a durability signal. Only a successful drain is.
         if (this.disposed || !this.drawStagePending || this.drawSaveFailed ||
@@ -2080,13 +2143,11 @@ export class StudioController {
             if (this.disposed) return
             if (!stageDraw) this.editor.store._flushHistory()
         }
-        // Keep the group's overlay and a new image in the same write, even
-        // if a drag starts before the paste debounce has elapsed.
-        if (this.editor.inputs.getIsPointing() && [...this.pending].some(([id, edit]) =>
-            edit.kind === 'image' && typeof this.clipboardImage(this.editor.getShape(id)) === 'object')) {
-            this.schedule()
-            return
-        }
+        // Another gesture can begin while a previous write or font load
+        // finishes. Never detach a provisional pose, erase or grouped paste.
+        // Navigation completes the active tool before physical release.
+        if (this.pending.size && (this.composing || this.placing || this.heldInputs.size ||
+            (this.editor.inputs.getIsPointing() && !this.editor.isIn(this.editor.getCurrentTool().id + '.idle')))) return
         const ops: LocalOp[] = []
 
         // Detach the batch before any journal await. New gestures always
@@ -2098,7 +2159,6 @@ export class StudioController {
         const inkMoves = new Map<TLShapeId, InkGesture>()
         const ordered = new Set<TLShapeId>()
         let deleting = false
-        let moving = false
         for (const [id, edit] of batch) {
             if (edit.kind === 'delete') {
                 deleting = true
@@ -2111,10 +2171,7 @@ export class StudioController {
             } else if (this.editor.getShape(id)) {
                 // A move and its erase can share a save. Bake the restored
                 // pose into one replacement, just as for an ordinary move.
-                if (this.editor.inputs.getIsPointing()) {
-                    this.pending.set(id, edit)
-                    moving = true
-                } else if (edit.kind === 'restore') {
+                if (edit.kind === 'restore') {
                     const erased = this.erased.get(id)
                     if (erased) replacements.set(id, erased.placement)
                 } else if (edit.kind === 'ink') inkMoves.set(id, edit)
@@ -2125,7 +2182,6 @@ export class StudioController {
             }
             if (!this.pending.has(id) && this.orderedInk.delete(id) && edit.kind !== 'delete') ordered.add(id)
         }
-        if (moving) this.schedule() // pointer release may emit no store change
         const transforms = this.projectInkTransforms(ops, inkMoves, replacements)
         for (const id of this.projectionOrder(replacements)) ops.push(replacements.get(id)!)
         const detachedErase = deleting && this.inkShapes.size > 0 && this.eraseNative(batch, ops)
@@ -2290,7 +2346,6 @@ export class StudioController {
     private async prepareRootTextEdit(): Promise<void> {
         // Project edits against their original anchor offsets before
         // applying the text change that will reflow the scene.
-        if (this.debounce) clearTimeout(this.debounce)
         await this.ensureFont()
         if (this.disposed) return
         this.editor.store._flushHistory()
@@ -2960,12 +3015,15 @@ export class StudioController {
         let images: ClipboardImage[] = []
         let pageMark: string | undefined
         const pagePhotos: TLShapeId[] = []
+        let placing = false
         try {
             const prepared = input.type === 'tldraw' ? { type: 'diagram' as const, content: input.content }
                 : await prepareCanvasPaste(editor, input, !!notebook.sharedEditor)
             if (!ready()) return
             const selected = new Set(editor.getSelectedShapeIds())
             if (prepared.type === 'text') {
+                placing = true
+                this.placing++
                 editor.markHistoryStoppingPoint('paste')
                 await defaultHandleExternalTextContent(editor, { ...prepared, ...point && { point } })
             } else {
@@ -3016,6 +3074,8 @@ export class StudioController {
                         throw new CanvasPasteError('Select a visible layer to paste this page.')
                     pageMark = editor.markHistoryStoppingPoint('paste')
                 }
+                placing = true
+                this.placing++
                 if (images.length) {
                     editor.createAssets(images.map(image => image.asset))
                     for (const image of images) {
@@ -3044,11 +3104,6 @@ export class StudioController {
                 if (op?.type !== 'insert-image' || !imageCorners(op.vertices, [0, 1, 2, 2, 3, 0]))
                     throw new CanvasPasteError('A photo can’t be saved at this position. The page was not pasted.')
             }
-            // The text handler finishes creation and selection before returning.
-            // Multi-shape pastes can still finish an asset or drop a placement
-            // on their first frame. Capture those in the same undo unit.
-            if (prepared.type === 'text') this.commitSelection()
-            else requestAnimationFrame(() => { if (current()) this.commitSelection() })
             if ('notice' in prepared && prepared.notice) this.pasteNotice?.(prepared.notice)
         } catch (error) {
             if (!current()) return
@@ -3062,6 +3117,13 @@ export class StudioController {
                 : input.type === 'excalidraw'
                 ? 'Couldn’t paste this Excalidraw selection. Try copying simpler shapes or copy as PNG.'
                 : 'Couldn’t paste this content. Try pasting as plain text.')
+        } finally {
+            // The SDK can create shapes before their final translation onto
+            // the paper. Only publish once placement or rollback is complete.
+            if (placing) {
+                this.placing--
+                this.schedule()
+            }
         }
     }
 

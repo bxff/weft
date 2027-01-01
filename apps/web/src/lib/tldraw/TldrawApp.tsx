@@ -5,7 +5,7 @@ import { DeviceTextDraft } from './DeviceTextDraft'
 import { DetachedActions } from './DetachedActions'
 import { PagePasteDialog } from './PagePasteDialog'
 
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 import { createPortal } from 'react-dom'
 import { Eye, EyeOff } from 'lucide-react'
@@ -524,6 +524,16 @@ function PageChrome({ geo, visiblePdf, template }: { geo: PageGeometry; visibleP
 const CanvasPageContext = createContext<React.ComponentProps<typeof PageChrome> | null>(null)
 const InkControllerContext = createContext<StudioController | null>(null)
 
+// The SDK tracks held keys inside its shortcut registrations. Keep those
+// mounted while an unrelated template, save status or page notice updates.
+// The dock still runs under the SDK providers, including in focus mode.
+const NotebookChrome = createContext<React.ReactNode>(null)
+const NotebookCanvas = memo(function NotebookCanvas(props: React.ComponentProps<typeof Tldraw>) {
+    return <Tldraw {...props}>
+        <NotebookChrome.Consumer>{chrome => chrome}</NotebookChrome.Consumer>
+    </Tldraw>
+})
+
 function CanvasPageChrome() {
     const page = useContext(CanvasPageContext)
     const controller = useContext(InkControllerContext)
@@ -836,7 +846,11 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
                 support. */}
             <InkControllerContext.Provider value={controller}>
             <CanvasPageContext.Provider value={underlay}>
-                <Tldraw
+            <NotebookChrome.Provider value={<>
+                {!preview && !pageBlocked && <><WeftMainMenu />{dock}</>}
+                {preview && textNotice && <div className="wf-dock">{textNotice}</div>}
+            </>}>
+                <NotebookCanvas
                     licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
                     colorScheme="light"
                     user={lightUser}
@@ -850,12 +864,8 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
                     overrides={notebook.sharedEditor ? guestOverrides : uiOverrides}
                     acceptedImageMimeTypes={ACCEPTED_IMAGE_MIME_TYPES}
                     acceptedVideoMimeTypes={NO_VIDEO}
-                >
-                    {/* SDK layout slots unmount in focus mode. Notebook actions
-                        and save status stay accessible through our header. */}
-                    {!preview && !pageBlocked && <><WeftMainMenu />{dock}</>}
-                    {preview && textNotice && <div className="wf-dock">{textNotice}</div>}
-                </Tldraw>
+                />
+            </NotebookChrome.Provider>
             </CanvasPageContext.Provider>
             </InkControllerContext.Provider>
             </div>

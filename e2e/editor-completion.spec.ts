@@ -1,0 +1,408 @@
+import { expect, type Browser, type Page } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
+import { RmDocument } from '../packages/rm-format/src/index'
+import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
+import { directoryId, notebookAppend } from './v3'
+
+const name = 'Edit boundaries'
+const synced = (page: Page) => expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+const shape = (page: Page, type: string) => page.locator('.tl-shape:not(.tl-shape-background)[data-shape-type=' + type + ']')
+
+async function notebook(page: Page) {
+    const code = await createLibrary(page)
+    await createItem(page, name)
+    await openNotebook(page, name)
+    return code
+}
+
+// No browser storage or draft from the writer can satisfy a fresh signed read.
+async function readBack(browser: Browser, code: string, check: (peer: Page) => Promise<void>) {
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await openNotebook(peer, name)
+        await check(peer)
+    } finally { await peer.close() }
+}
+
+async function nativePage(page: Page) {
+    await page.getByTestId('main-menu.button').click()
+    await page.getByRole('menuitem', { name: 'File', exact: true }).hover()
+    const downloading = page.waitForEvent('download')
+    await page.getByText('Download .rm (reMarkable)').click()
+    return readFile(await (await downloading).path())
+}
+
+async function strokes(page: Page) {
+    const native = RmDocument.parse(await nativePage(page))
+    return [...native.tree().walk()].filter(([, item]) => item.kind === 'line').length
+}
+
+async function publish(page: Page, edit: () => Promise<unknown>) {
+    const directory = directoryId(page)
+    await Promise.all([page.waitForResponse(r => notebookAppend(r.request(), directory) && r.ok()), edit()])
+    await synced(page)
+}
+
+// Only defer the page's timeout callbacks. Real input, animation frames,
+// IndexedDB transactions and the signed relay keep running. A shorter idle
+// timer (even zero) cannot make a completed action pass this ordering check.
+async function observe(page: Page) {
+    const directory = directoryId(page)
+    const probe = await page.evaluateHandle(directory => {
+        const pending = new Map<number, () => void>()
+        const schedule = window.setTimeout.bind(window)
+        const state = {
+            starts: 0, commits: 0, hold: false,
+            release() {
+                state.hold = false
+                for (const [id, run] of pending) schedule(() => {
+                    if (pending.delete(id)) run()
+                }, 0)
+            },
+        }
+        const add = IDBObjectStore.prototype.add
+        IDBObjectStore.prototype.add = function (value, key) {
+            const request = add.call(this, value, key)
+            // The notebook outbox insertion and its signed edit are atomic.
+            // A remote read or directory touch must not count as a save.
+            if (typeof key === 'string' && key.startsWith('v3/send/') && !key.startsWith('v3/send/' + directory + '/')) {
+                state.starts++
+                this.transaction.addEventListener('complete', () => state.commits++)
+            }
+            return request
+        }
+        window.setTimeout = new Proxy(window.setTimeout, {
+            apply(target, receiver, args) {
+                const callback = args[0]
+                if (typeof callback !== 'function') return Reflect.apply(target, receiver, args)
+                let id: number
+                args[0] = function (this: unknown, ...values: unknown[]) {
+                    const run = () => Reflect.apply(callback, this, values)
+                    if (state.hold) pending.set(id, run)
+                    else run()
+                }
+                id = Reflect.apply(target, receiver, args)
+                return id
+            },
+        })
+        window.clearTimeout = new Proxy(window.clearTimeout, {
+            apply(target, receiver, args) {
+                pending.delete(Number(args[0]))
+                return Reflect.apply(target, receiver, args)
+            },
+        })
+        return state
+    }, directory)
+
+    let posts = 0, actions = 0
+    const accepted = new Set<string>()
+    page.on('request', r => { if (notebookAppend(r, directory)) posts++ })
+    page.on('response', r => {
+        if (!r.ok() || !notebookAppend(r.request(), directory)) return
+        for (const save of r.request().postDataJSON().saves) accepted.add(save.commitment)
+    })
+    const local = () => probe.evaluate(({ starts, commits }) => ({ starts, commits }))
+    const read = async () => ({ ...await local(), posts, accepted: accepted.size })
+    async function action(label: string, edit: () => Promise<unknown>) {
+        actions++
+        await probe.evaluate(state => { state.hold = true })
+        await publish(page, async () => {
+            try {
+                await edit()
+                await expect.configure({ soft: true }).poll(async () => (await local()).commits,
+                    { timeout: 2500, message: label + ' must commit before page timers resume' }).toBe(actions)
+            } finally { await probe.evaluate(state => state.release()) }
+        })
+        expect.soft(await read(), label + ' must publish exactly once').toEqual({
+            starts: actions, commits: actions, posts: actions, accepted: actions,
+        })
+    }
+    return { action, read }
+}
+
+async function stroke(page: Page, key: string, x: number, y: number) {
+    await page.keyboard.press(key)
+    await page.mouse.move(x - 70, y)
+    await page.mouse.down()
+    await page.mouse.move(x + 70, y, { steps: 12 })
+    await page.mouse.up()
+}
+
+async function frames(page: Page) {
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() =>
+        requestAnimationFrame(() => resolve()))))
+}
+
+test('completed highlighter, duplicate, delete, undo, redo and erase each commit without waiting for idle',
+    async ({ page, browser }) => {
+        const code = await notebook(page)
+        const box = (await canvas(page).boundingBox())!
+        const x = box.x + box.width / 2, y = box.y + 275
+        const highlight = shape(page, 'highlight')
+        const pen = shape(page, 'draw')
+        await publish(page, () => stroke(page, 'd', x, y + 120))
+        await expect(pen).toHaveCount(1)
+        const retained = await pen.getAttribute('data-shape-id')
+        const probe = await observe(page)
+        await probe.action('highlight', () => stroke(page, 'Shift+d', x, y))
+        await expect(highlight).toHaveCount(1)
+        const original = await highlight.getAttribute('data-shape-id')
+        expect(original).toBeTruthy()
+        await page.keyboard.press('v')
+        await page.mouse.click(x, y)
+        await probe.action('duplicate', () => page.keyboard.press('ControlOrMeta+d'))
+        await expect(highlight).toHaveCount(2)
+        const ids = () => highlight.evaluateAll(nodes => nodes.map(node => node.getAttribute('data-shape-id')).sort())
+        const both = await ids()
+        expect(new Set(both).size).toBe(2)
+        expect(both).toContain(original)
+        await probe.action('delete', () => page.keyboard.press('Delete'))
+        await expect.poll(ids).toEqual([original])
+        await probe.action('undo', () => page.keyboard.press('ControlOrMeta+z'))
+        await expect.poll(ids).toEqual(both)
+        await probe.action('redo', () => page.keyboard.press('ControlOrMeta+Shift+z'))
+        await expect.poll(ids).toEqual([original])
+        await page.keyboard.press('e')
+        await page.mouse.move(x, y - 55)
+        await probe.action('erase', async () => {
+            await page.mouse.down()
+            await page.mouse.move(x, y + 55, { steps: 7 })
+            await page.mouse.up()
+        })
+        await expect(highlight).toHaveCount(0)
+        await expect(pen).toHaveAttribute('data-shape-id', retained!)
+        await readBack(browser, code, async peer => {
+            await expect(peer.locator('.tl-shape:not(.tl-shape-background)')).toHaveCount(1)
+            await expect(peer.locator('.tl-shape[data-shape-type=draw]')).toHaveAttribute('data-shape-id', retained!)
+            expect(await strokes(peer)).toBe(1)
+        })
+    })
+
+test('paste without formatting and Cut each commit once before idle and restore one identity on Undo',
+    async ({ page, browser, browserName, context }) => {
+        test.skip(browserName !== 'chromium', 'Trusted clipboard permissions require Chromium')
+        await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+        const code = await notebook(page)
+        await canvas(page).click()
+        const text = page.locator('.tl-shape[data-shape-type=text]')
+        const payload = 'Hello 24'
+        await page.evaluate(async value => {
+            await navigator.clipboard.write([new ClipboardItem({
+                'text/plain': new Blob([value], { type: 'text/plain' }),
+                'text/html': new Blob(['<b>Other formatting</b>'], { type: 'text/html' }),
+            })])
+        }, payload)
+        const probe = await observe(page)
+        await probe.action('Paste and Match Style', async () => {
+            if (process.platform !== 'darwin') return page.keyboard.press('ControlOrMeta+Shift+v')
+            // Playwright omits the native editing command for ⇧⌘V on macOS.
+            // Match the trusted literal-paste driver in canvas-paste.spec.
+            const session = await page.context().newCDPSession(page)
+            try {
+                const key = { code: 'KeyV', key: 'V', modifiers: 12, windowsVirtualKeyCode: 86 }
+                await session.send('Input.dispatchKeyEvent', {
+                    ...key, type: 'rawKeyDown', commands: ['PasteAndMatchStyle'],
+                })
+                await session.send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' })
+            } finally { await session.detach() }
+        })
+        await expect(text).toHaveCount(1)
+        await expect(text).toHaveText(payload)
+        await expect(text.locator('strong')).toHaveCount(0)
+        const id = await text.getAttribute('data-shape-id')
+        expect(id).toBeTruthy()
+        const original = await strokes(page)
+        expect(original).toBeGreaterThan(0)
+        await page.keyboard.press('ControlOrMeta+a')
+        await probe.action('Cut', () => page.keyboard.press('ControlOrMeta+x'))
+        await expect(text).toHaveCount(0)
+        expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(payload)
+        expect(await strokes(page)).toBe(0)
+        await probe.action('Undo Cut', () => page.keyboard.press('ControlOrMeta+z'))
+        await expect(text).toHaveAttribute('data-shape-id', id!)
+        await expect(text).toHaveText(payload)
+        await readBack(browser, code, async peer => {
+            const received = peer.locator('.tl-shape[data-shape-type=text]')
+            await expect(received).toHaveCount(1)
+            await expect(received).toHaveAttribute('data-shape-id', id!)
+            await expect(received).toHaveText(payload)
+            await expect(received.locator('strong')).toHaveCount(0)
+            expect(await strokes(peer)).toBe(original)
+        })
+    })
+
+// In contrast to the completion check, let the real idle timeout run while
+// the button is down, long enough to reproduce the original five-POST burst.
+async function pause(page: Page) {
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() =>
+        requestAnimationFrame(() => setTimeout(resolve, 460)))))
+}
+
+test('four pauses in one drag publish only the released position', async ({ page, browser }) => {
+    const code = await notebook(page)
+    const box = (await canvas(page).boundingBox())!
+    const x = box.x + box.width / 2, y = box.y + 260
+    await publish(page, () => stroke(page, 'Shift+d', x, y))
+    const highlight = shape(page, 'highlight')
+    const id = await highlight.getAttribute('data-shape-id')
+    const before = (await highlight.boundingBox())!
+    const original = await nativePage(page)
+    async function moved(view: Page, dx: number, dy: number) {
+        const ink = shape(view, 'highlight')
+        await expect(ink).toHaveAttribute('data-shape-id', id!)
+        await expect.poll(async () => {
+            const after = (await ink.boundingBox())!
+            return Math.max(Math.abs(after.x - before.x - dx), Math.abs(after.y - before.y - dy),
+                Math.abs(after.width - before.width), Math.abs(after.height - before.height))
+        }).toBeLessThan(2)
+    }
+    await page.keyboard.press('v')
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.mouse.move(x, y)
+    await frames(page)
+    const probe = await observe(page)
+    await page.mouse.down()
+    for (const [dx, dy] of [[12, 7], [26, 14], [36, 21], [44, 28]] as const) {
+        await page.mouse.move(x + dx, y + dy, { steps: 4 })
+        await moved(page, dx, dy)
+        await pause(page)
+        expect.soft(await probe.read(), 'still dragging at ' + dx).toEqual({ starts: 0, commits: 0, posts: 0, accepted: 0 })
+    }
+    await probe.action('pointer release', async () => {
+        await page.mouse.move(x + 63, y + 39, { steps: 4 })
+        await moved(page, 63, 39)
+        expect.soft((await probe.read()).starts).toBe(0)
+        await page.mouse.up()
+    })
+    await pause(page)
+    expect(await probe.read()).toEqual({ starts: 1, commits: 1, posts: 1, accepted: 1 })
+    const final = await nativePage(page)
+    expect(final.equals(original)).toBe(false)
+    await readBack(browser, code, async peer => {
+        await moved(peer, 63, 39)
+        expect((await nativePage(peer)).equals(final)).toBe(true)
+    })
+})
+
+test('one blocked write drains one newer label while the editor is still focused', async ({ page, browser }) => {
+    const code = await notebook(page)
+    await publish(page, () => addText(page, 'Before'))
+    const label = shape(page, 'text')
+    const id = await label.getAttribute('data-shape-id')
+    const box = (await label.boundingBox())!
+    await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2)
+    const editing = label.locator('.ProseMirror')
+    await expect(editing).toBeFocused()
+    await page.keyboard.press('ControlOrMeta+a')
+    const probe = await observe(page)
+    // Wait *inside* the first real shared lock after trusted input. Holding an
+    // exclusive lock instead would make the writer's ifAvailable request fail.
+    const gate = await page.evaluateHandle(() => {
+        const original = navigator.locks.request
+        let release!: () => void
+        const pause = new Promise<void>(resolve => { release = resolve })
+        const state = { armed: false, held: false, release }
+        window.addEventListener('beforeinput', e => {
+            if (e.isTrusted && e instanceof InputEvent && e.data === 'A') state.armed = true
+        }, true)
+        navigator.locks.request = new Proxy(original, {
+            apply(target, locks, args) {
+                if (state.armed && args[0] === 'weft-key-change' && args[1]?.mode === 'shared') {
+                    navigator.locks.request = original
+                    const work = args[2]
+                    args[2] = async (lock: Lock | null) => {
+                        if (lock) {
+                            state.held = true
+                            await pause
+                        }
+                        return work(lock)
+                    }
+                }
+                return Reflect.apply(target, locks, args)
+            },
+        })
+        return state
+    })
+    const suffix = 'bcdefghi0123'
+    try {
+        await page.keyboard.insertText('A')
+        await expect.poll(() => gate.evaluate(g => g.held)).toBe(true)
+        await page.keyboard.type(suffix)
+        await expect(editing).toHaveText('A' + suffix)
+        expect(await probe.read()).toEqual({ starts: 0, commits: 0, posts: 0, accepted: 0 })
+    } finally { await gate.evaluate(g => g.release()) }
+    // The relay can accept both signed saves in a single POST or two.
+    await expect.poll(probe.read, { timeout: 8000 }).toMatchObject({ starts: 2, commits: 2, accepted: 2 })
+    await expect(editing).toBeFocused()
+    await page.keyboard.press('Escape')
+    await synced(page)
+    await pause(page)
+    expect(await probe.read()).toMatchObject({ starts: 2, commits: 2, accepted: 2 })
+    await readBack(browser, code, async peer => {
+        await expect(shape(peer, 'text')).toHaveAttribute('data-shape-id', id!)
+        await expect(shape(peer, 'text')).toHaveText('A' + suffix)
+    })
+})
+
+test('a held Redo cannot turn into Undo during a signed directory refresh', async ({ page, browser }) => {
+    const code = await notebook(page)
+    const box = (await canvas(page).boundingBox())!
+    await publish(page, () => stroke(page, 'd', box.x + box.width / 2, box.y + 280))
+    const ink = shape(page, 'draw')
+    const id = await ink.getAttribute('data-shape-id')
+    expect(id).toBeTruthy()
+    const peer = await browser.newPage()
+    try {
+        await login(peer)
+        await unlock(peer, code)
+        await page.bringToFront()
+        const probe = await page.evaluateHandle(() => {
+            const state = { changes: 0, keys: [] as string[] }
+            const post = BroadcastChannel.prototype.postMessage
+            BroadcastChannel.prototype.postMessage = function (message) {
+                const result = post.call(this, message)
+                if (message === 'directory' && this.name.startsWith('weft-cards/')) state.changes++
+                return result
+            }
+            window.addEventListener('keydown', e => {
+                if (e.isTrusted && e.code === 'KeyZ' && (e.metaKey || e.ctrlKey))
+                    state.keys.push([e.shiftKey, e.repeat].join('/'))
+            }, true)
+            return state
+        })
+        for (const refresh of [false, true]) {
+            await publish(page, () => page.keyboard.press('ControlOrMeta+z'))
+            await expect(ink).toHaveCount(0)
+            await probe.evaluate(p => { p.keys = [] })
+            await page.keyboard.down('ControlOrMeta')
+            await page.keyboard.down('Shift')
+            try {
+                await publish(page, () => page.keyboard.down('z'))
+                await expect(ink).toHaveAttribute('data-shape-id', id!)
+                if (refresh) {
+                    const before = await probe.evaluate(p => p.changes)
+                    await createItem(peer, 'New folder elsewhere', 'folder')
+                    await expect.poll(() => probe.evaluate(p => p.changes), { timeout: 10000 }).toBeGreaterThan(before)
+                    await synced(page)
+                }
+                await frames(page)
+                // Same physical Z. Releasing Shift first must not trigger the
+                // adjacent Undo shortcut on an OS auto-repeat.
+                await page.keyboard.up('Shift')
+                await page.keyboard.down('z')
+            } finally {
+                await page.keyboard.up('z')
+                await page.keyboard.up('ControlOrMeta')
+            }
+            expect(await probe.evaluate(p => p.keys)).toEqual(['true/false', 'false/true'])
+            await frames(page)
+            await expect(ink, refresh ? 'after directory update' : 'before directory update')
+                .toHaveAttribute('data-shape-id', id!)
+        }
+        await button(page, 'Close').click()
+        await openNotebook(page, name)
+        await expect(ink).toHaveAttribute('data-shape-id', id!)
+    } finally { await peer.close() }
+})
