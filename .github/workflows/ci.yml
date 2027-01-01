@@ -128,7 +128,7 @@ jobs:
         run: bunx tsc -p apps/web/mac/tsconfig.json
       - name: Smoke test the packed npm installer
         run: npm run test:package --workspace @bxff/weft
-      - run: bun test --timeout 180000 apps/cli
+      - run: bash scripts/test-cli-ci.sh --timeout 180000 apps/cli
       - run: bun test tools/weft-tablet/notebook.test.ts
 
   native:
@@ -280,7 +280,7 @@ jobs:
             wait "$pid" || status=1
           done
           exit "$status"
-      - run: bun test apps/cli/test/native-capture.test.ts apps/cli/test/manual-rollback.test.ts
+      - run: bash scripts/test-cli-ci.sh apps/cli/test/native-capture.test.ts apps/cli/test/manual-rollback*.test.ts
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
       - name: Verify sealed native generation retention
