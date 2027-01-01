@@ -419,3 +419,66 @@ async fn legacy_profile_keeps_its_reload_sequence_and_work_request() {
     );
     assert!(message.body().deserialize::<bool>().unwrap());
 }
+
+
+#[tokio::test]
+async fn legacy_execute_dispatches_reply_before_completion_signals() {
+    let Some((_daemon, address)) = private_bus().await else {
+        return;
+    };
+    let bus = start_on(Builder::address(address.as_str()).unwrap(), Profile::Legacy)
+        .await
+        .unwrap();
+    let client = Builder::address(address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let proxy = Proxy::new(&client, SERVICE, PATH, INTERFACE).await.unwrap();
+    let xml = describe(&client).await;
+    assert_signature(&xml, "method", "execute", "s(asasasb)");
+    // Introspection has a standard DTD; parse just the exact one method
+    // element so the assertion does not depend on DTD parser policy.
+    let body = xml.split_once("<method name=\"execute\">").unwrap().1.split_once("</method>").unwrap().0;
+    let element = format!("<method name=\"execute\">{body}</method>");
+    let description = roxmltree::Document::parse(&element).unwrap();
+    let execute = description.root_element();
+    let args: Vec<_> = execute.children().filter(|node| node.has_tag_name("arg")).collect();
+    assert_eq!(args.len(), 2, "execute must advertise exactly its two input args");
+    assert!(args.iter().all(|arg| arg.attribute("direction").unwrap_or("in") == "in"));
+    let mut expected_xml = String::new();
+    Synchronizer::default().introspect_to_writer(&mut expected_xml, 0);
+    let mut wrapped_xml = String::new();
+    LegacyResponseDispatch::default().introspect_to_writer(&mut wrapped_xml, 0);
+    assert_eq!(wrapped_xml, expected_xml, "Legacy generated introspection must remain exact");
+    // Register the bus match before invoking execute. Read actual reply and
+    // subsequent signal from one ordered message stream on the same client.
+    let mut signals = proxy.receive_all_signals().await.unwrap();
+    let invalid: zbus::Result<()> = proxy.call("execute", &("wrong",)).await;
+    assert!(invalid.is_err());
+    assert!(timeout(Duration::from_millis(150), signals.next()).await.is_err(), "invalid request triggered a signal");
+    let mut messages = zbus::MessageStream::from(&client);
+    let request: ExecuteRequest = (vec![DOC.into()], vec![], vec![], false);
+    let reply = client
+        .call_method(Some(SERVICE), PATH, Some(INTERFACE), "execute", &("/test", request))
+        .await
+        .unwrap();
+    let _: () = reply.body().deserialize().unwrap();
+    let serial = reply.header().reply_serial().unwrap();
+    let mut saw_reply = false;
+    loop {
+        let message = timeout(TIMEOUT, messages.next()).await.unwrap().unwrap().unwrap();
+        let header = message.header();
+        if header.reply_serial() == Some(serial) {
+            saw_reply = true;
+        }
+        if header.sender().map(|name| name.as_str())
+            == bus.connection().unique_name().map(|name| name.as_str())
+            && header.member().is_some_and(|member| member.as_str() == "isSyncingChanged")
+        {
+            assert!(saw_reply, "legacy signal arrived before execute method reply");
+            assert!(message.body().deserialize::<bool>().unwrap());
+            break;
+        }
+    }
+}
