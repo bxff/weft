@@ -3979,6 +3979,11 @@ export class Notebook {
             performance.mark('weft-trace:page.durable-publish-hint')
             try { void Promise.resolve(durablySaved(revision)).catch(() => {}) }
             catch { /* the regular committed callback still schedules sync */ }
+            // Give an idle foreground guard its already-queued microtask
+            // before the synchronous WASM reads below. Do not wait for
+            // publication, storage callbacks, or a new browser task.
+            await Promise.resolve()
+            performance.mark('weft-trace:page.durable-publish-yield-end')
         }
         // Replay can renumber native slots and update overlay references.
         // Reuse the round-trip checks only for byte-identical results.

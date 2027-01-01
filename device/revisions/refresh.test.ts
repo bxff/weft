@@ -935,9 +935,16 @@ test('conditional durable hint publishes before the committed page read without 
     const readEntered = Promise.withResolvers<void>(), readRelease = Promise.withResolvers<void>()
     const requestEntered = Promise.withResolvers<void>()
     let durable = '', publication: Promise<void> | undefined, returned = false, hadFresh = false
+    let guardStorageIssued = false, issuedBeforeRead = false
+    const getPair = f.disk.getPair.bind(f.disk)
+    const foregroundPair = spyOn(f.disk, 'getPair').mockImplementation((first, second) => {
+        if (durable && second === book.main.cache.holdKey) guardStorageIssued = true
+        return getPair(first, second)
+    })
     const read = book.read.bind(book)
     const blocked = spyOn(book, 'read').mockImplementation(async (version, key, signal) => {
         if (version === durable && key === page + '/overlay') {
+            issuedBeforeRead = guardStorageIssued
             readEntered.resolve()
             await readRelease.promise
         }
@@ -963,6 +970,7 @@ test('conditional durable hint publishes before the committed page read without 
         await Promise.race([readEntered.promise, task.then(() => { throw Error('Commit returned before blocked read') })])
         expect(durable).not.toBe('')
         expect(hadFresh).toBe(true)
+        expect(issuedBeforeRead).toBe(true)
         const [pending] = await book.main.cache.pending()
         expect(pending?.commitment).toBe(durable)
         expect(book.main.log.receipt(pending!.writer, BigInt(pending!.seq), pending!.commitment, pending!.signature)).toBe(true)
@@ -977,6 +985,7 @@ test('conditional durable hint publishes before the committed page read without 
     } finally {
         readRelease.resolve()
         blocked.mockRestore()
+        foregroundPair.mockRestore()
         f.intercept()
         controller.abort()
         await publication?.catch(() => {})
@@ -1058,6 +1067,33 @@ test('an optional durable hint cannot turn an accepted local save into a failed 
     expect(durable).toBe(result.revision)
     expect(await book.pending()).toEqual([result.revision])
     expect(await book.text(result.revision, page)).toBe('Still durable')
+})
+
+test('a rejected durable hint and changed foreground selection do not fail the pinned commit', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip } = f.active
+    const page = (await book.pages(tip))[0]!
+    const journal = await book.editorPage(page)
+    const access = new AbortController()
+    let durable = '', publication: Promise<void> | undefined
+    journal.durablySaved = revision => {
+        durable = revision
+        publication = f.library.publishEditor(f.active, revision, access.signal, true)
+        // Model a view/selection replacement before the queued guard runs.
+        access.abort()
+        void publication.catch(() => {})
+        return Promise.reject(Error('Optional scheduling rejected'))
+    }
+    f.requests.length = 0
+    const result = await journal.commit(journal.revision, [{
+        type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'Pinned committed page' }],
+    }])
+    await publication?.catch(() => {})
+    expect(result.revision).toBe(durable)
+    expect(await book.pending()).toEqual([durable])
+    expect(await book.text(result.revision, page)).toBe('Pinned committed page')
+    expect(f.requests).toEqual([])
 })
 
 test('a failed atomic local allocation emits no durable publication hint', async () => {
