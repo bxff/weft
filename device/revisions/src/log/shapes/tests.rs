@@ -207,7 +207,10 @@ fn a_live_native_placement_skips_the_prior_sheet_certificate() -> std::io::Resul
         j.receive(&third.save, &third.objects)?;
         assert!(j.pending_keys().is_empty());
         assert_eq!(SHEET_CHECKS.get(), 0, "{kind}");
+        assert!(j.log().checked_current_overlay(OVERLAY));
+        ink::LINE_PROJECTIONS.set(0);
         j.check_page("", AUTHOR)?;
+        assert_eq!(ink::LINE_PROJECTIONS.get(), 0, "{kind}");
         let shown: Value = serde_json::from_slice(&read(j.log(), OVERLAY)).unwrap();
         assert_eq!(shown["shapes"][0]["opacity"], 0.25);
         assert_eq!(shown["shapes"][1], next["shapes"][2]);
@@ -254,7 +257,7 @@ fn paper_replacement_discards_the_current_overlay_proof() -> std::io::Result<()>
 #[test]
 fn live_claims_do_not_release_an_invalid_arrow_or_missing_placement() -> std::io::Result<()> {
     let (mut base, seed, ink, overlay) = setup("a");
-    let more = page(&ink, &[], &[(17, None)]);
+    let more = page(&ink, &[], &[(17, None), (19, None)]);
     let advance = concurrent(&base, 3, 15, &ink, Some(&more), &overlay, None);
     accept(&mut base, &advance);
     let ink = more;
@@ -271,6 +274,10 @@ fn live_claims_do_not_release_an_invalid_arrow_or_missing_placement() -> std::io
         ("no-to-id", false, false),
         ("missing-target", false, true),
         ("live-target", true, true),
+        ("two-targets", true, true),
+        ("second-hole", false, true),
+        ("wrong-author", false, true),
+        ("malformed-link", false, true),
         ("missing-child", false, true),
         ("live-child", true, true),
     ] {
@@ -287,13 +294,13 @@ fn live_claims_do_not_release_an_invalid_arrow_or_missing_placement() -> std::io
             "dangling" => *links = json!([{"toId":"shape:elsewhere"}]),
             "non-array" => *links = json!({"toId":1}),
             "empty" => *links = json!([]),
-            "bad-link" => links[0]["toId"] = json!(42),
+            "bad-link" | "malformed-link" => links[0]["toId"] = json!(42),
             "bad-second" => *links = json!([{"toId":"shape:label"},{"toId":[]}]),
             "no-to-id" => *links = json!([{}]),
             _ => {}
         }
         if placement {
-            let clock = if valid { 16 } else { 88 };
+            let clock = if case.starts_with("missing") { 88 } else { 16 };
             let item = json!({"authorUuid":AUTHOR,"clock":clock});
             if case.ends_with("child") {
                 arrow["kind"] = "group".into();
@@ -301,6 +308,17 @@ fn live_claims_do_not_release_an_invalid_arrow_or_missing_placement() -> std::io
                 arrow["inkChildren"] = json!([{"shapeId":"shape:loose","index":"a2","item":item}]);
             } else {
                 arrow["inkTargets"] = json!([{"shapeId":"shape:loose","item":item}]);
+                if matches!(case, "two-targets" | "second-hole" | "wrong-author") {
+                    let author = if case == "wrong-author" {
+                        "22222222-2222-2222-2222-222222222222"
+                    } else {
+                        AUTHOR
+                    };
+                    let id = if case == "second-hole" { 18 } else { 19 };
+                    arrow["inkTargets"].as_array_mut().unwrap().push(json!({
+                        "shapeId":"shape:last","item":{"authorUuid":author,"clock":id}
+                    }));
+                }
             }
         }
         edited["shapes"].as_array_mut().unwrap().push(arrow);
@@ -323,15 +341,14 @@ fn live_claims_do_not_release_an_invalid_arrow_or_missing_placement() -> std::io
                 valid,
                 "{case}"
             );
-            assert_eq!(
-                j.log().checked_current_overlay(OVERLAY),
-                valid && !placement,
-                "{case}"
-            );
+            assert_eq!(j.log().checked_current_overlay(OVERLAY), valid, "{case}");
+            if placement {
+                assert!(!crate::overlay::checked_bound_overlay(&sheet, |_| true));
+            }
             assert_eq!(j.pending_keys().contains(INK), !valid, "{case}");
             ink::LINE_PROJECTIONS.set(0);
             assert_eq!(j.check_page("", AUTHOR).is_ok(), valid, "{case}");
-            if valid && !placement {
+            if valid {
                 assert_eq!(ink::LINE_PROJECTIONS.get(), 0, "{case}");
             }
             assert_eq!(native, read(&base, INK));
@@ -1452,6 +1469,8 @@ fn compact_retirements_preserve_gaps_authors_and_releases() {
 }
 
 mod motion;
+#[cfg(unix)]
+mod placements;
 
 #[cfg(unix)]
 #[test]

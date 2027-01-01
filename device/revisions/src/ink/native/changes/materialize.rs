@@ -419,8 +419,15 @@ fn emitted_runs(
         let item = &scene.items[&key];
         count += 1;
         require(key == item.links.id)?;
-        if !matches!(item.value, Value::Line(..)) || key.0 == 0 {
-            continue;
+        match item.value {
+            Value::Line(..) if key.0 != 0 => {}
+            Value::Line(..) | Value::Image(_) => {
+                // live_placements checks these parents too. A tree without
+                // a layer can lie outside emit's attachment walk.
+                attached.get(&item.parent)?;
+                continue;
+            }
+            _ => continue,
         }
         require(item.links.deleted == 0 && attached.get(&item.parent) == Some(&true))?;
         let id = portable(key)?;

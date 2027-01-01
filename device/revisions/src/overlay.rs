@@ -727,10 +727,15 @@ impl Shape {
     #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn copied_with(&self, added: &HashSet<Portable>) -> Option<()> {
         self.projections(|id| added.contains(&id))?;
+        self.placements(|id| added.contains(&id))
+    }
+
+    #[cfg(any(test, unix, target_arch = "wasm32"))]
+    fn placements(&self, mut check: impl FnMut(Portable) -> bool) -> Option<()> {
         for field in ["inkChildren", "inkTargets"] {
             if let Some(links) = self.data.get(field) {
                 for link in links.as_array()? {
-                    added.contains(&reference(&link["item"])?).then_some(())?;
+                    check(reference(&link["item"])?).then_some(())?;
                 }
             }
         }
@@ -1131,25 +1136,35 @@ pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) 
     reconcile_edit(current_ink, merged_ink, overlay, None)
 }
 
-/// Strict native ownership was already checked for the exact page. With
-/// every claim live, no shape can have moved. Validate the browser links
-/// but leave native placements to ordinary reconciliation.
+/// A reusable sheet check may not depend on the presence of a loose pen.
 #[cfg(unix)]
-pub(crate) fn checked_bound_overlay(
+pub(crate) fn checked_bound_overlay(overlay: &[u8], bound: impl FnMut(Portable) -> bool) -> bool {
+    checked_overlay_with_placements(overlay, bound, |_| false)
+}
+
+/// With strict ownership already checked, rebind_placements leaves every
+/// live target alone. A missing target still needs ordinary reconciliation.
+#[cfg(unix)]
+pub(crate) fn checked_overlay_with_placements(
     overlay: &[u8],
     mut bound: impl FnMut(Portable) -> bool,
+    mut live: impl FnMut(Portable) -> bool,
 ) -> bool {
     let Some(page) = Overlay::read(Some(overlay)) else {
         return false;
     };
     page.shapes
         .iter()
-        .all(|s| checked_bound_shape(s, &mut bound))
+        .all(|s| checked_bound_shape(s, &mut bound, &mut live))
 }
 
 #[cfg(unix)]
-fn checked_bound_shape(s: &Shape, bound: &mut impl FnMut(Portable) -> bool) -> bool {
-    !s.has_native_placements()
+fn checked_bound_shape(
+    s: &Shape,
+    bound: impl FnMut(Portable) -> bool,
+    live: impl FnMut(Portable) -> bool,
+) -> bool {
+    s.placements(live).is_some()
         && s.arrow_links(|_| Some(())).is_some()
         && s.projections(bound).is_some()
 }
@@ -1169,7 +1184,7 @@ pub(crate) fn checked_bound_row(
     let Some(page) = Overlay::read(Some(&bytes)) else {
         return false;
     };
-    matches!(page.shapes.as_slice(), [s] if s.id == id && checked_bound_shape(s, &mut bound))
+    matches!(page.shapes.as_slice(), [s] if s.id == id && checked_bound_shape(s, &mut bound, |_| false))
 }
 
 #[cfg(any(test, unix, target_arch = "wasm32"))]

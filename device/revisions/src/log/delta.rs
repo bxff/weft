@@ -547,16 +547,17 @@ fn fold_selected(
                 let ink = format!("{id}/ink");
                 let failed = log.inspect(&ink, source, |view| {
                     let page = view.display(log, |_| Err(UNREADABLE))?.ok_or(UNREADABLE)?;
-                    let exact_run = source.is_none()
-                        && log.cache.borrow().get(&ink).is_some_and(|row| {
-                            std::ptr::eq(&row.value, view)
-                                && (row.pen_run.is_some_and(|run| projection.covers_run(run))
-                                    || matches!(page, std::borrow::Cow::Borrowed(_))
-                                        && row
-                                            .emitted
-                                            .as_ref()
-                                            .is_some_and(|p| projection.covered_by(&p.runs)))
-                        });
+                    let cache = log.cache.borrow();
+                    let current = cache
+                        .get(&ink)
+                        .filter(|row| source.is_none() && std::ptr::eq(&row.value, view));
+                    let emitted = current
+                        .filter(|_| matches!(page, std::borrow::Cow::Borrowed(_)))
+                        .and_then(|row| row.emitted.as_ref());
+                    let exact_run = current
+                        .and_then(|row| row.pen_run)
+                        .is_some_and(|run| projection.covers_run(run))
+                        || emitted.is_some_and(|p| projection.covered_by(&p.runs));
                     match if exact_run {
                         Ok(())
                     } else {
@@ -571,14 +572,26 @@ fn fold_selected(
                                 proof.overlay_checked = projection.checked_simple_sheet();
                                 if !proof.overlay_checked {
                                     let mut checked = 0;
-                                    proof.overlay_checked = crate::overlay::checked_bound_overlay(
-                                        &projection.bytes,
-                                        |id| {
-                                            checked += 1;
-                                            projection.claims.contains_key(&id)
-                                        },
-                                    );
-                                    if proof.overlay_checked {
+                                    let mut placed = false;
+                                    let live = |id| {
+                                        placed = true;
+                                        emitted.is_some_and(|p| {
+                                            let at = p.runs.partition_point(|r| r.last < id);
+                                            p.runs.get(at).is_some_and(|r| r.first <= id)
+                                        })
+                                    };
+                                    proof.overlay_checked =
+                                        crate::overlay::checked_overlay_with_placements(
+                                            &projection.bytes,
+                                            |id| {
+                                                checked += 1;
+                                                projection.claims.contains_key(&id)
+                                            },
+                                            live,
+                                        );
+                                    // Placement membership belongs to this exact
+                                    // ink, never to the reusable drawing rows.
+                                    if proof.overlay_checked && !placed {
                                         // The exact canonical sheet was already
                                         // decoded for this current native page.
                                         // Do not make the next append decode it

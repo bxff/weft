@@ -107,6 +107,34 @@ mod emitted_runs {
     }
 
     #[test]
+    fn a_live_pen_cannot_certify_an_unchecked_image_or_system_pen_parent() {
+        for image in [false, true] {
+            let mut w = page(2);
+            if image {
+                w.data = photo();
+            } else {
+                stroke(&mut w, (0, 15), END, 0, false);
+            }
+            stroke(&mut w, (1, 16), END, 0, false);
+            let table = authors(&w.data).unwrap();
+            let mut scene = read(&w.data);
+            scene.items.get_mut(&(1, 16)).unwrap().parent = ROOT;
+            let valid = scene.write(&table, &table, 0).unwrap();
+            assert!(compare(None, &[&initial(&valid)]).1.is_some());
+
+            // Keep the tree and its root membership, but drop the layer
+            // used only by the non-ownable placement. Ownership alone
+            // still sees the valid root pen. Placement validation fails.
+            scene.order.retain(|r| *r != Record::Layer((0, 11)));
+            let raw = scene.write(&table, &table, 0).unwrap();
+            let (cp, runs) = compare(None, &[&initial(&raw)]);
+            assert_eq!(binding_lines(cp.page(), false).unwrap().len(), 1);
+            assert!(live_placements(cp.page()).is_none());
+            assert!(runs.is_none());
+        }
+    }
+
+    #[test]
     fn mako_paste_proves_old_anchored_pens_and_new_layer_pens_together() {
         let raw = include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
