@@ -731,3 +731,33 @@ test('a restored writer retries the paste once from pristine bytes and a no-op p
     expect(same.overlay).toEqual(read.overlay)
     expect(await book.main.cache.pending()).toEqual(pending)
 })
+
+test('exact previous ink round-trip skips only the redundant prior serialization', async () => {
+    const key = newNotebookKey(relay), disk = new MemoryStorage(), page = crypto.randomUUID()
+    const book = await notebook(key, disk)
+    const root = await book.stage(key.library, 'new', blankNotebook(crypto.randomUUID(), 'Notebook', '', page))
+    const journal = await book.editorPage(page)
+    let first = await journal.commit(root, [{ type: 'paste-ink', source: draw(RmDocument.empty(page), 10).line! }])
+    const state = book as unknown as { inkRoundTrip?: Uint8Array }
+    for (let i=2; !state.inkRoundTrip && i<=4; i++) first=await journal.commit(first.revision,[{type:'paste-ink',source:draw(RmDocument.empty(page),i*10).line!}])
+    const exact = state.inkRoundTrip
+    expect(exact).toEqual(first.doc.serialize())
+    let calls = 0
+    const priorSerialize = RmDocument.prototype.serialize
+    RmDocument.prototype.serialize = function (...args: Parameters<typeof priorSerialize>) {
+        calls++
+        return priorSerialize.apply(this, args)
+    }
+    try {
+        const same = await journal.commit(first.revision, [])
+        expect(same.revision).toBe(first.revision)
+        const fast = calls
+        calls = 0
+        state.inkRoundTrip = new Uint8Array([0])
+        const fallback = await journal.commit(first.revision, [])
+        expect(fallback.revision).toBe(first.revision)
+        expect(calls).toBe(fast + 1)
+        expect(fallback.doc.serialize()).toEqual(same.doc.serialize())
+        expect(fallback.overlay).toEqual(same.overlay)
+    } finally { RmDocument.prototype.serialize = priorSerialize }
+})

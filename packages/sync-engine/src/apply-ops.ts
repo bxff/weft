@@ -169,6 +169,9 @@ export interface ApplyOptions {
     /** Highest native clock already reserved for this writer and page lifetime. */
     clockFloor?: number
     pen?: Pen | undefined
+    /** Internal page writer observer. Called only after a proved pure
+     * fresh root draw batch; the old parsed rows have not been modified. */
+    freshDrawAppend?: (priorRows: readonly OverlayShape[]) => void
 }
 
 export type InkTransform = Extract<LocalOp, { type: 'transform-ink' }>['items'][number]
@@ -439,6 +442,20 @@ function applyLocalOps(
     opts: ApplyOptions,
     batch?: { parent: CrdtId; append: (lines: Line[], parent: CrdtId) => SceneLineItemBlock[] },
 ): ApplyResult {
+    // No per-row identity alone can prove immutability. Only the known
+    // fresh-root upsert path may return this observer proof, and it must
+    // avoid every native rebind, mixed edit or previously deleted lifetime.
+    const priorRows = opts.freshDrawAppend && ops.length > 1 &&
+        overlay.shapes.length > 0 && overlay.tombstones === undefined &&
+        overlay.shapes.every(s => s.kind === 'draw-native' && s.state === 'live' &&
+            s.parentId === undefined && s.inkChildren === undefined && s.inkTargets === undefined) &&
+        ops.every(op => op.type === 'upsert-shape' && op.shape.kind === 'draw-native' &&
+            op.shape.parentId === undefined && op.shape.inkChildren === undefined &&
+            op.shape.inkTargets === undefined && op.paint?.before === null &&
+            Number.isSafeInteger(op.paint.rank) && !op.expectedDetached && !op.onNewLayer &&
+            !op.layer && !op.inkChildren && !op.inkTargets && !op.exactProjection) &&
+        new Set(ops.map(op => (op as Extract<LocalOp, {type: 'upsert-shape'}>).shape.shapeId)).size === ops.length
+        ? overlay.shapes : undefined
     let batchRefs: RefResolver | undefined
     const result: ApplyResult = {}
     let newLayer: CrdtId | undefined
@@ -982,7 +999,7 @@ function applyLocalOps(
         }
     }
     if (shapes) overlay.shapes = [...shapes.values()]
-    paint.apply(doc, overlay, opts.authorUuid, shapes)
+    const appended = paint.apply(doc, overlay, opts.authorUuid, shapes) === true
     if (children.size || targets.size || result.nativeIds?.size) {
         const byId = new Map<string, ItemRef>()
         for (const [op, ref] of result.nativeIds ?? []) if (op.editorId) byId.set(op.editorId, ref)
@@ -1006,6 +1023,13 @@ function applyLocalOps(
                 return ref ? [{ shapeId, index, item: ref }] : []
             })
         }
+    }
+    if (priorRows && appended && !children.size && !targets.size && !result.nativeIds?.size &&
+        overlay.tombstones === undefined && overlay.shapes.length === priorRows.length + ops.length &&
+        priorRows.every((shape, i) => overlay.shapes[i] === shape) &&
+        ops.every((op, i) => op.type === 'upsert-shape' &&
+            overlay.shapes[priorRows.length + i]?.shapeId === op.shape.shapeId)) {
+        opts.freshDrawAppend?.(priorRows)
     }
     return result
 }

@@ -4,11 +4,15 @@ import { unsafeRestoreText } from './offline'
 import { BrowserStorage, inputTurn, LocalLog, notifyBrowser, type BrowserField } from './browser'
 import { BookImportError, importBook, inspectInk, type BookImport, type BookSource } from './import-book'
 import { RmDocument } from '../../packages/rm-format/src/index'
+import { nativeAppendBasis, verifiedNativeTail, type NativeAppendBasis } from './native-tail-roundtrip'
 import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
-import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
+import { type OverlayDocument, type OverlayShape } from '../../packages/sync-engine/src/types'
+import { parseOverlay, reparseAppendedOverlay, plainFreshAppend, encodeAppendedOverlay,
+    certifyAcceptedOverlay, matchesOverlayEncodeCertificate, type OverlayEncodeCertificate,
+    type AcceptedAppendProof } from './overlay-append'
 import init, { compiled_module, EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_asset_filename, valid_image, import_retired_erases } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 import { Stream, PreviewBudget, type PreviewAllowance, type ReplayProgress, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
@@ -284,15 +288,6 @@ function samePaper(a?: PageSource, b?: PageSource) {
 function extendedPage(doc: RmDocument, bytes: Uint8Array) {
     if (!doc.blocks.some(b => b.type === 'raw' && b.blockType === 5)) return bytes
     return import_retired_erases(bytes) ?? bytes
-}
-
-function parseOverlay(data?: Uint8Array): OverlayDocument {
-    if (!data) return { shapes: [] }
-    let overlay: unknown
-    try { overlay = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)) }
-    catch { throw Error('Invalid page overlay') }
-    if (!isPageOverlay(overlay)) throw Error('Invalid page overlay')
-    return overlay
 }
 
 const pageNameKey = (page: string) => 'page-' + page + '/name'
@@ -2825,6 +2820,10 @@ export class Notebook {
     private displayed: string | undefined
     private displayedRepair = 0
     private checkedMain: { tag: string; repair: number } | undefined
+    // One bounded, exact byte proof from a previously checked ink save.
+    // No parsed or mutable editor state is retained.
+    private inkRoundTrip?: Uint8Array
+    private overlayEncode?: OverlayEncodeCertificate<Stream>
     private author: string | undefined
     get editorAuthor(){ return this.author }
     private writes: Promise<unknown> = Promise.resolve()
@@ -3754,10 +3753,22 @@ export class Notebook {
         else this.requireParent(parent)
         const stream=this.active
         const inkOnly=typeof edit!=='string' && !edit.some(op=>op.type==='edit-root-text')
+        performance.mark('weft-trace:page.read-start')
         const [{key,before,doc:base},prior]=await Promise.all([
             this.nativePage(parent,page,inkOnly),this.read(parent,page+'/overlay')])
+        performance.mark('weft-trace:page.read-end')
         const shapes=page+'/overlay'
-        const raw=base.serialize()
+        // Capture the same accepted certificate for this transaction. A
+        // later accepted read may retain its exact prior row offsets.
+        const previousOverlayEncode = this.overlayEncode
+        const overlayEncodeEligible = matchesOverlayEncodeCertificate(previousOverlayEncode, stream, page, prior)
+        if (overlayEncodeEligible) performance.mark('weft-lab:overlay-encode-prior-eligible')
+        // An exact prior byte sequence already round-tripped under the
+        // same ink-only parser. Read the signed page normally; reuse that
+        // proof only when every byte matches, never on a revision or hash.
+        const checkedPrior = inkOnly && before && this.inkRoundTrip && sameBytes(before, this.inkRoundTrip)
+        if (checkedPrior) performance.mark('weft-trace:page.prior-roundtrip-reused')
+        const raw=checkedPrior ? before!.slice() : base.serialize()
         if(before && !sameBytes(before,raw)) throw Error('Unsupported native page')
         // A tldraw paste can have several placements of one file, along with
         // other canvas edits. Keep their bytes in the same local revision.
@@ -3780,6 +3791,7 @@ export class Notebook {
         let draft: { doc: RmDocument; overlay: OverlayDocument } | undefined = {
             doc: raw === originalPage ? base : parseTextPage(originalPage, inkOnly), overlay: parseOverlay(prior)
         }
+        performance.mark('weft-trace:page.draft-ready')
         type PreparedPage = {
             authorUuid: string
             clockFloor: number
@@ -3791,6 +3803,9 @@ export class Notebook {
             encoded: Uint8Array | undefined
             overlay: OverlayDocument
             bindings: ApplyResult
+            // Only a proved lexical append of deterministic fresh JSON
+            // can grant an encode certificate after the accepted read.
+            appendBase?: AcceptedAppendProof
         }
         let checked: PreparedPage | undefined
         let revision=parent
@@ -3802,6 +3817,8 @@ export class Notebook {
                 draft = undefined
                 let next: Uint8Array | undefined
                 let bindings: ApplyResult = {}
+                let appendBase: AcceptedAppendProof | undefined
+                let nativeAppend: { basis: NativeAppendBasis; added: number } | undefined
                 if (typeof edit === 'string') {
                     doc.reserveThrough(clockFloor)
                     editPageText(doc, doc, edit, authorUuid)
@@ -3817,23 +3834,94 @@ export class Notebook {
                             if (run.text !== undefined) checkText(run.text)
                         }
                     }
-                    const original = encode(overlay)
+                    // An added shape proves the overlay changed without
+                    // serializing the entire previously checked sheet.
+                    // If a stale draw or a rebase leaves the same count,
+                    // recover the exact normal canonical comparison.
+                    const oldOverlayEncodeStart = performance.now()
+                    const count = overlay.shapes.length
+                    const drawRun = edit.length > 0 &&
+                        edit.every(op => op.type === 'upsert-shape' && op.shape.kind === 'draw-native')
+                    const existing = drawRun && new Set(overlay.shapes.map(shape => shape.shapeId))
+                    const drawAppend = !!existing && edit.every(op =>
+                        op.type === 'upsert-shape' && !existing.has(op.shape.shapeId) &&
+                        !overlay.tombstones?.[op.shape.shapeId])
+                    const original = drawAppend ? undefined : encode(overlay)
+                    // The old native page was parsed normally and its exact
+                    // bytes already round-tripped above (or matched the
+                    // exact preceding accepted round-trip certificate).
+                    // Never use an imported/converted, empty or held page.
+                    const nativeBasis = drawAppend && edit.length > 1 && inkOnly && before && originalPage === raw
+                        ? nativeAppendBasis(doc, before, authorUuid) : undefined
+                    performance.measure('weft-lab:prepare.old-overlay-encode', { start: oldOverlayEncodeStart, duration: performance.now() - oldOverlayEncodeStart })
+                    const opsStart = performance.now()
+                    const appendProof: { prior?: readonly OverlayShape[] } = {}
                     bindings = applyOps(doc, overlay, edit, {
                         authorUuid, clockFloor, ...(author && author !== authorUuid && { plannedAuthor: author }),
+                        ...(drawAppend && prior && { freshDrawAppend: (rows: readonly OverlayShape[]) => { appendProof.prior = rows } }),
                     })
-                    const updated = encode(overlay)
-                    if (!sameBytes(original, updated)) next = updated
-                    overlay = parseOverlay(next ?? prior)
+                    const appendPrior = appendProof.prior
+                    // The observer is emitted only by actual PaintEdit
+                    // appendedBatch, after all local ops/link handling.
+                    // Do not infer a native suffix just from shape kinds.
+                    if (nativeBasis && appendPrior) nativeAppend = {
+                        basis: nativeBasis, added: overlay.shapes.length - appendPrior.length,
+                    }
+                    performance.measure('weft-lab:prepare.apply-ops', { start: opsStart, duration: performance.now() - opsStart })
+                    const updateEncodeStart = performance.now()
+                    // Keep a complete ordinary JSON edit, but a prior
+                    // accepted canonical certificate lets us encode only
+                    // the deterministic new rows. Never mint from prepare.
+                    const plainAppend = appendPrior && plainFreshAppend(appendPrior, overlay)
+                    const encodedTail = overlayEncodeEligible && plainAppend && appendPrior && prior
+                        ? encodeAppendedOverlay(prior, appendPrior, overlay) : undefined
+                    let updated = encodedTail ?? encode(overlay)
+                    performance.measure('weft-lab:prepare.updated-overlay-encode', { start: updateEncodeStart, duration: performance.now() - updateEncodeStart })
+                    const parseStart = performance.now()
+                    let appended = appendPrior && prior &&
+                        reparseAppendedOverlay(prior, updated, appendPrior, overlay)
+                    if (encodedTail && !appended) {
+                        // A new row failed the narrow proof. Use the exact
+                        // original full encode/parse of this same draft,
+                        // never re-apply ops or change reserved IDs.
+                        updated = encode(overlay)
+                    }
+                    if ((drawAppend && overlay.shapes.length !== count) ||
+                        !sameBytes(original ?? encode(parseOverlay(prior)), updated)) next = updated
+                    // Reuse parsed old rows only for a proved actual change.
+                    if (!next) appended = undefined
+                    if (appended && plainAppend && appendPrior) appendBase = {
+                        oldIds: appendPrior.map(row => row.shapeId),
+                        freshIds: appended.shapes.slice(appendPrior.length).map(row => row.shapeId),
+                    }
+                    overlay = appended || parseOverlay(next ?? prior)
+                    if (appended) performance.mark('weft-lab:overlay-reparse-tail')
+                    if (encodedTail && appended) performance.mark('weft-lab:overlay-encode-tail')
+                    performance.measure('weft-lab:prepare.overlay-reparse', { start: parseStart, duration: performance.now() - parseStart })
                 }
+                performance.mark('weft-trace:page.native-serialize-start')
                 const after = doc.serialize()
+                performance.mark('weft-trace:page.native-serialize-end')
                 return () => {
+                    performance.mark('weft-trace:page.native-roundtrip-start')
+                    const nativeParseStart = performance.now()
                     const saved = parseTextPage(after, inkOnly)
+                    performance.measure('weft-lab:prepare.native-full-parse', { start: nativeParseStart, duration: performance.now() - nativeParseStart })
                     if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
-                    if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
+                    const nativeCheckStart = performance.now()
+                    // Always retain the ordinary full parsed normalized
+                    // document. Only its reserialization check may use
+                    // the exact native prefix and newly decoded frames.
+                    const nativeTail = nativeAppend && before &&
+                        verifiedNativeTail(nativeAppend.basis, before, after, saved, nativeAppend.added)
+                    if (!nativeTail && !sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
+                    if (nativeTail) performance.mark('weft-lab:native-roundtrip-tail')
+                    performance.measure('weft-lab:prepare.native-roundtrip-check', { start: nativeCheckStart, duration: performance.now() - nativeCheckStart })
+                    performance.mark('weft-trace:page.native-roundtrip-end')
                     const changed=!sameBytes(originalPage,after)
                     if(!next&&!changed) throw noop
                     return { authorUuid, clockFloor, changed, next, clock: doc.maxClock(),
-                        bytes: after, doc: saved, overlay, encoded: next ?? prior, bindings }
+                        bytes: after, doc: saved, overlay, encoded: next ?? prior, bindings, appendBase }
                 }
             }
             let prepared: PreparedPage | undefined
@@ -3842,10 +3930,14 @@ export class Notebook {
                 // Applying and re-reading a dense page can each cost a frame.
                 // Separate those steps before starting the write transaction.
                 try {
+                    performance.mark('weft-trace:page.clock-start')
                     const hint = await stream.cache.draftClock(page)
+                    performance.mark('weft-trace:page.clock-end')
                     if (hint) {
                         const finish = prepare(hint.authorUuid, hint.clockFloor)
+                        performance.mark('weft-trace:page.yielding')
                         await inputTurn()
+                        performance.mark('weft-trace:page.resumed')
                         prepared = finish()
                     }
                 } catch {
@@ -3876,13 +3968,25 @@ export class Notebook {
         }
         // Replay can renumber native slots and update overlay references.
         // Reuse the round-trip checks only for byte-identical results.
+        performance.mark('weft-trace:page.committed-read-start')
         const [{ ink }, overlay] = await Promise.all([
             this.nativeBytes(revision, page), this.read(revision, shapes)])
-        return {
-            revision, ...checked?.bindings,
-            doc: checked && sameBytes(ink, checked.bytes) ? checked.doc : parseTextPage(ink, inkOnly),
-            overlay: checked && sameBytes(overlay ?? null, checked.encoded ?? null) ? checked.overlay : parseOverlay(overlay),
-        }
+        performance.mark('weft-trace:page.committed-read-end')
+        const sameInk = checked && sameBytes(ink, checked.bytes)
+        const saved = sameInk ? checked!.doc : parseTextPage(ink, inkOnly)
+        const sheet = checked && sameBytes(overlay ?? null, checked.encoded ?? null) ? checked.overlay : parseOverlay(overlay)
+        // Retain only a proved exact read after the complete normal edit
+        // validation, bounded to one page. A different byte sequence or
+        // parse mode always uses the original reserialization check.
+        this.inkRoundTrip = inkOnly && sameInk && ink.byteLength <= (2 << 20) ? ink.slice() : undefined
+        const certifyStart = performance.now()
+        this.overlayEncode = stream === this.active
+            ? certifyAcceptedOverlay(stream, page, overlay, checked?.next, prior, checked?.appendBase, sheet, previousOverlayEncode)
+            : undefined
+        performance.measure('weft-lab:prepare.overlay-accepted-certify', { start: certifyStart, duration: performance.now() - certifyStart })
+        if (this.overlayEncode) performance.mark('weft-lab:overlay-encode-prior-certified')
+        if (this.overlayEncode?.reordered) performance.mark('weft-lab:overlay-encode-prior-reordered')
+        return { revision, ...checked?.bindings, doc: saved, overlay: sheet }
     }
 
     async pageNames(tip: string, pages?: string[]) {

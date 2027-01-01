@@ -110,8 +110,59 @@ export class PaintEdit {
         return true
     }
 
+    // A fresh run explicitly placed at the end of a single plain layer
+    // already has the origins that the general placement pass would assign.
+    private appendedBatch(doc: RmDocument, overlay: OverlayDocument) {
+        if (this.native.length || this.groups.size || this.changes.size < 2 ||
+            this.fresh.size !== this.changes.size) return false
+        const ranks = new Map<string, number>()
+        for (const shape of overlay.shapes) {
+            const change = this.changes.get(shape.shapeId)
+            if (!change) continue
+            if (change.prior || !change.paint || change.paint.before !== null ||
+                !Number.isSafeInteger(change.paint.rank) || shape.kind !== 'draw-native' ||
+                shape.parentId || shape.state !== 'live' ||
+                shape.rendered.length !== 1 || shape.rendered[0]!.items.length !== 1) return false
+            ranks.set(itemRefKey(shape.rendered[0]!.items[0]!), change.paint.rank)
+        }
+        if (ranks.size !== this.fresh.size) return false
+        const first = this.fresh.values().next().value!
+        const parent = first.parentId
+        const refs = new RefResolver(doc)
+        let last = END_MARKER
+        let rank = -Infinity
+        let previousFresh: Mark | undefined
+        let count = 0
+        for (const block of doc.blocks) {
+            const fresh = this.fresh.has(block as Mark)
+            if (!fresh && previousFresh) return false // Fresh blocks must be a file suffix.
+            if (!('itemId' in block)) continue
+            if (!crdtIdEquals(block.parentId, parent)) {
+                if (fresh) return false
+                continue
+            }
+            if (!isEndMarker(block.rightId) || !crdtIdEquals(last, block.leftId) ||
+                block.deletedLength > 1) return false
+            last = block.itemId
+            if (!fresh) continue
+            if (block.type !== 'sceneLineItem' || !block.line || block.deletedLength) return false
+            const ref = refs.toRef(block.itemId)
+            const nextRank = ref && ranks.get(itemRefKey(ref))
+            if (nextRank === null || nextRank === undefined || nextRank <= rank ||
+                previousFresh && (previousFresh.itemId.part1 !== block.itemId.part1 ||
+                    previousFresh.itemId.part2 >= block.itemId.part2)) return false
+            rank = nextRank
+            previousFresh = block
+            count++
+        }
+        return count === this.fresh.size
+    }
+
     apply(doc: RmDocument, overlay: OverlayDocument, authorUuid: string, shapes?: ReadonlyMap<string, OverlayShape>) {
         if (!this.changes.size && !this.native.length && !this.groups.size || this.appended(doc, overlay)) return
+        // This return is distinct from all other shortcuts: the caller can
+        // reuse its previously parsed rows only for the proved fresh batch.
+        if (this.appendedBatch(doc, overlay)) return true
         shapes ??= new Map(overlay.shapes.map(shape => [shape.shapeId, shape]))
         if (this.groups.size) for (const shape of overlay.shapes) {
             if (!shape.parentId || shape.kind === 'group' || shape.state !== 'live' || this.changes.has(shape.shapeId)) continue

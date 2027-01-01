@@ -349,6 +349,7 @@ pub struct Log {
     // into checkpoints or used as proof of receipt.
     anchor: wire::DrawingCache,
     cache: std::cell::RefCell<BTreeMap<String, delta::CacheRow>>,
+    dense_opening: ink::DenseOpeningSlot,
     archive_cut: std::cell::RefCell<Option<delta::ArchiveCut>>,
     page_order: std::cell::OnceCell<std::sync::Arc<[String]>>,
     paper: std::cell::OnceCell<std::sync::Arc<paper::Scope>>,
@@ -389,6 +390,7 @@ impl Log {
             drawing: Default::default(),
             anchor: Default::default(),
             cache: Default::default(),
+            dense_opening: Default::default(),
             archive_cut: Default::default(),
         }
     }
@@ -604,22 +606,24 @@ impl Log {
             ),
             _ => return Err(INVALID),
         };
-        if changes.migration.is_none() {
-            self.follow_lines(&mut changes, observed)?;
-        }
+        let mut prepared_shapes = if changes.migration.is_none() {
+            self.follow_lines(&mut changes, observed)?
+        } else {
+            BTreeMap::new()
+        };
         let reading = self.reading_page(&changes, observed);
         let mut objects = changes.staged;
         let mut edits = changes.captured_ink;
         for (key, (before, after)) in changes.entries {
-            if let Some(mut change) = Change::capture(
-                self,
-                &key,
-                before.as_deref(),
-                after,
-                changes.force.contains(&key),
-                changes.held_ink.get(&key).copied(),
-                &mut objects,
-            )? {
+            let captured = if let Some(update) = prepared_shapes.remove(&key) {
+                (!update.empty() || before.is_none()).then_some(Change::Shapes(update))
+            } else {
+                Change::capture(
+                    self, &key, before.as_deref(), after,
+                    changes.force.contains(&key), changes.held_ink.get(&key).copied(), &mut objects,
+                )?
+            };
+            if let Some(mut change) = captured {
                 if let Change::Shapes(update) = &mut change {
                     if changes.migration.is_none() {
                         update.bind_recreations(self, &key, observed)?;
@@ -1237,7 +1241,15 @@ impl Log {
     ) -> R<Option<Vec<u8>>> {
         let selected = self.selected(version)?;
         // Even an unused caller's fetcher can reenter the log on drop.
-        self.inspect(key, selected.as_deref(), |v| v.bytes(self, &mut fetch))
+        let result = self.inspect(key, selected.as_deref(), |v| v.bytes(self, &mut fetch))?;
+        // A prepare's internal view can populate the same replay, but may
+        // not grant append eligibility. Only an actual current read does.
+        if selected.is_none() && key.ends_with("/overlay") {
+            if let Some(bytes) = result.as_deref() {
+                self.drawing.note_append_read(key, bytes);
+            }
+        }
+        Ok(result)
     }
 
     // Pure current projection cache fill. Do not display/copy bytes or

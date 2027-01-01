@@ -890,3 +890,37 @@ test('a local hold still fences an edit whose own replay is current', async () =
     expect(book.main.disagreement).toBe(true)
     expect(await book.pending()).toEqual([id])
 })
+
+test('foreground reads the already replayed epoch and outbox concurrently, but a later local hold still prevents upload', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const one = await book.saveText(tip, page, 'First local')
+    expect(book.main.hasFresh(one)).toBe(true)
+    const local = spyOn(book.main, 'local')
+    f.requests.length = 0
+    try {
+        await f.library.publishEditor(f.active, one, AbortSignal.timeout(5000))
+        expect(local).not.toHaveBeenCalled()
+    } finally { local.mockRestore() }
+    expect(f.requests).toEqual(['/api/encrypted/v3/' + library + '/append'])
+    await book.exchangeEditor()
+    expect(await book.pending()).toEqual([])
+    const two = await book.saveText(book.editorTip(), page, 'Second local')
+    expect(book.main.hasFresh(two)).toBe(true)
+    const pending = book.main.cache.pending.bind(book.main.cache)
+    const race = spyOn(book.main.cache, 'pending').mockImplementationOnce(async () => {
+        const rows = await pending()
+        await book.main.cache.hold()
+        return rows
+    })
+    f.requests.length = 0
+    try {
+        await expect(f.library.publishEditor(f.active, two, AbortSignal.timeout(5000))).rejects.toMatchObject({ status: 412 })
+    } finally { race.mockRestore() }
+    expect(f.requests).toEqual([])
+    expect(await book.pending()).toEqual([two])
+    expect(await f.disk.get(book.main.cache.holdKey)).not.toBeNull()
+})

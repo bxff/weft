@@ -11,6 +11,10 @@ thread_local! {
     pub(super) static ROW_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(unix)]
     pub(super) static SHEET_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(unix)]
+    pub(super) static DIRECT_FRESH_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(unix)]
+    pub(super) static COLD_FRESH_SHEETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static EDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -2457,6 +2461,96 @@ fn current_whole_sheet_check_certifies_first_append_without_reparse() {
 
 #[cfg(unix)]
 #[test]
+fn fresh_draw_row_proof_matches_normal_decoder_and_bounds_raw_props_depth() {
+    for case in ["simple", "unicode", "deep", "arrow"] {
+        let mut d = Drawing::default();
+        let old = suffix_row("shape:old", 14, "text");
+        let u = suffix_update("shape:old", &old);
+        suffix_add(&mut d, "shape:old", old, &u);
+        let prior = d.finish(None).unwrap();
+        let mut shape = suffix_row("shape:new", 15, if case == "arrow" { "arrow" } else { "draw-native" });
+        let props = match case {
+            "deep" => format!(r#"{{"layers":{}0{}}}"#, "[".repeat(70), "]".repeat(70)),
+            "unicode" => r#"{"literal":"\uD83D\uDD8A []}{", "z":-0.0}"#.to_owned(),
+            _ => r#"{"segments":[{"path":"AA=="}]}"#.to_owned(),
+        };
+        shape.props = serde_json::value::RawValue::from_string(props).unwrap();
+        shape.validate().unwrap();
+        let u = suffix_update("shape:new", &shape);
+        suffix_add(&mut d, "shape:new", shape, &u);
+        DIRECT_FRESH_ROWS.set(0);
+        let actual = Projection::updated_by(prior, &d, true, |id| id == "shape:new").unwrap();
+        let normal = d.finish(None).unwrap();
+        assert_eq!(actual.bytes, normal.bytes, "{case}");
+        assert_eq!(actual.claims, normal.claims, "{case}");
+        assert_eq!(actual.layers, normal.layers, "{case}");
+        assert!(crate::overlay::checked_bound_overlay(&actual.bytes, |id| actual.claims.contains_key(&id)));
+        assert_eq!(DIRECT_FRESH_ROWS.get(), usize::from(matches!(case, "simple" | "unicode")), "{case}");
+    }
+}
+
+
+#[cfg(unix)]
+#[test]
+fn signed_fresh_draw_append_uses_direct_proof_and_matches_cold_replay() {
+    let (mut book, seed, ink, initial) = setup("a");
+    let current = page(&ink, &[], &[(17, None)]);
+    let advance = concurrent(&book, 2, 15, &ink, Some(&current), &initial, None);
+    accept(&mut book, &advance);
+    let after = page(&current, &[], &[(18, None), (19, None)]);
+    let mut next = suffix_claim(&suffix_claim(&initial, "shape:z", 18), "shape:a", 19);
+    for row in &mut next["shapes"].as_array_mut().unwrap()[1..] {
+        row["kind"] = json!("draw-native");
+    }
+    let edit = concurrent(&book, 3, 20, &current, Some(&after), &initial, Some(&next));
+    assert!(book.pending().is_empty());
+    assert!(book.checked_current_overlay(OVERLAY));
+    DIRECT_FRESH_ROWS.set(0);
+    accept(&mut book, &edit);
+    assert!(book.pending().is_empty());
+    assert_eq!(DIRECT_FRESH_ROWS.get(), 2);
+    let actual = (read(&book, INK), read(&book, OVERLAY), book.state_hash().unwrap());
+    let mut cold = log();
+    for packet in [&seed, &advance, &edit] {
+        accept(&mut cold, packet);
+    }
+    assert_eq!(actual, (read(&cold, INK), read(&cold, OVERLAY), cold.state_hash().unwrap()));
+}
+
+
+#[cfg(unix)]
+#[test]
+fn cold_fresh_draw_sheet_proof_is_exact_and_cleared_by_style_edit() {
+    let mut d = Drawing::default();
+    for n in 0..50 {
+        let id = format!("shape:{n}");
+        let shape = suffix_row(&id, 14 + n, "draw-native");
+        let update = suffix_update(&id, &shape);
+        suffix_add(&mut d, &id, shape, &update);
+    }
+    COLD_FRESH_SHEETS.set(0);
+    let flat = d.finish(None).unwrap();
+    assert!(flat.checked_simple_sheet());
+    assert_eq!(COLD_FRESH_SHEETS.get(), 1);
+    assert!(crate::overlay::checked_bound_overlay(&flat.bytes, |id| flat.claims.contains_key(&id)));
+    let id = "shape:0";
+    let old = d.bindings[id].current.clone();
+    let mut next = old.clone();
+    next.data["opacity"] = json!(0.25);
+    next.data["opacityVersion"] = json!({"actor":"web","ts":21});
+    next.validate().unwrap();
+    let before = suffix_update(id, &old).edits.remove(id).unwrap().1;
+    let after = suffix_update(id, &next).edits.remove(id).unwrap().1;
+    d.edit(id, &before, &after, false, Some(old), Some(next)).unwrap();
+    assert!(!d.bindings[id].fresh_draw);
+    let changed = d.finish(None).unwrap();
+    assert!(!changed.checked_simple_sheet());
+    assert!(!changed.append_certified);
+    assert!(crate::overlay::checked_bound_overlay(&changed.bytes, |id| changed.claims.contains_key(&id)));
+}
+
+#[cfg(unix)]
+#[test]
 fn whole_sheet_certificate_refuses_inexact_cache_identity() {
     let mut d = Drawing::default();
     let id = "shape:old";
@@ -2815,4 +2909,201 @@ fn receipt_overlap_warms_exact_bound_overlay_against_serial_and_reopened_log() -
         assert_eq!(reopened.read("", OVERLAY)?.as_deref(), Some(expected_overlay.as_slice()));
     }
     Ok(())
+}
+
+#[test]
+fn lazy_shape_capture_matches_canonical_reference_on_dense_and_adversarial_rows() {
+    let make = |n: usize| {
+        let rows=(0..n).map(|i| {
+            let mut row=drawing("x",&[14],10)["shapes"][0].take();
+            row["shapeId"]=json!(format!("shape:{i:04}"));
+            row["rendered"][0]["items"][0]["clock"]=json!(100+i);
+            row["x"]=json!(i as f64/3.0);
+            row
+        }).collect::<Vec<_>>();
+        json!({"shapes":rows,"tombstones":{"past":{"actor":"web","ts":8}}})
+    };
+    let before=make(748).to_string();
+    let mut next=make(770);
+    // A one-row edit, removal, recreation, and changes to the raw props.
+    for i in [0,47,371,747] {
+        next["shapes"][i]["x"]=json!(-0.0);
+        next["shapes"][i]["version"]=json!({"actor":"web","ts":12});
+    }
+    next["shapes"][19]["props"]=json!({"text":"replaced"});
+    next["shapes"].as_array_mut().unwrap().remove(21);
+    next["tombstones"]["shape:0021"]=json!({"actor":"web","ts":13});
+    for force in [false,true] {
+        for raw in [next.to_string(),before.clone()] {
+            let old=Update::capture_reference(Some(before.as_bytes()),raw.as_bytes(),force);
+            let new=Update::capture_parsed(Some(before.as_bytes()),raw.as_bytes(),force);
+            assert!(old.is_ok() && old==new);
+        }
+    }
+    assert!(!exact_json(&json!(-0.0),&json!(0.0)));
+    assert!(!exact_json(&json!(1),&json!(1.0)));
+    let mut bad=next.clone();
+    bad["shapes"][1]["rendered"][0]["items"][0]["clock"]=bad["shapes"][0]["rendered"][0]["items"][0]["clock"].clone();
+    assert!(Update::capture_parsed(Some(before.as_bytes()),bad.to_string().as_bytes(),false).is_err());
+}
+
+// Opt-in microbenchmark. Both paths parse the same full synthetic overlay
+// and must produce exactly the same canonical signed edit object.
+#[test]
+#[ignore]
+fn dense_lazy_shape_capture_microbenchmark() {
+    let make = |n:usize| {
+        let rows=(0..n).map(|i|{
+            let mut row=drawing("x",&[14],10)["shapes"][0].take();
+            row["shapeId"]=json!(format!("shape:{i:04}"));
+            row["rendered"][0]["items"][0]["clock"]=json!(100+i);
+            row["x"]=json!(i as f64 /3.0);
+            row
+        }).collect::<Vec<_>>();
+        json!({"shapes":rows}).to_string()
+    };
+    let mut results=vec![];
+    for i in 0..16 {
+        let old=make(748+i*22);
+        let new=make(770+i*22);
+        let run=|optimized:bool|{
+            let start=std::time::Instant::now();
+            let edit=if optimized {Update::capture_parsed(Some(old.as_bytes()),new.as_bytes(),false)}
+                else {Update::capture_reference(Some(old.as_bytes()),new.as_bytes(),false)}.unwrap();
+            let time=start.elapsed().as_nanos();
+            (std::hint::black_box(edit),time)
+        };
+        // Warm each exactly once, then alternate the paired order.
+        let _=run(false);let _=run(true);
+        let ((a,at),(b,bt))=if i%2==0 {let a=run(false);let b=run(true);(a,b)}
+            else {let b=run(true);let a=run(false);(a,b)};
+        assert!(a==b && a.edits.len()==22);
+        results.push(json!({"prior":748+i*22,"reference_ns":at,"candidate_ns":bt,"exact":true}));
+    }
+    println!("WEFT_CAPTURE_BENCH {}",json!(results));
+}
+
+#[test]
+fn validated_overlay_reuse_is_bound_to_exact_current_bytes() -> R<()> {
+    let (log, _, _, _) = setup("abc");
+    let observed=log.index.have.clone();
+    let old=read(&log,INK);
+    let current=read(&log,OVERLAY);
+    let new=page(&old,&[],&[(17,None)]);
+    let mut sheet:Value=serde_json::from_slice(&current).unwrap();
+    let mut added=drawing("x",&[17],11)["shapes"][0].clone();
+    added["shapeId"]="shape:fresh".into();
+    sheet["shapes"].as_array_mut().unwrap().push(added);
+    let next=serde_json::to_vec(&sheet).unwrap();
+    let mut batch=Batch::default();
+    put(&mut batch,INK,Some(&old),&new);
+    put(&mut batch,OVERLAY,Some(&current),&next);
+    let captured=log.follow_lines(&mut batch,&observed)?;
+    assert_eq!(captured.len(),1);
+    assert!(captured[OVERLAY]==Update::capture(Some(&current),&next,false)?);
+    // A different predecessor byte spelling must not reuse this result.
+    let mut altered=current.clone();altered.push(b' ');
+    let mut stale=Batch::default();
+    put(&mut stale,INK,Some(&old),&new);
+    put(&mut stale,OVERLAY,Some(&altered),&next);
+    assert!(log.follow_lines(&mut stale,&observed)?.is_empty());
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[test]
+fn checked_append_prior_requires_exact_replay_and_unedited_rows() {
+    let mut drawing = Drawing::default();
+    let id = "shape:old";
+    let row = suffix_row(id, 14, "draw-native");
+    let update = suffix_update(id, &row);
+    suffix_add(&mut drawing, id, row, &update);
+    let flat = drawing.finish(None).unwrap();
+    assert!(flat.append_certified);
+    let old_run = ink::PenRun { first: ([0x11; 16], 14), last: ([0x11; 16], 14), parent: ([0; 16], 11) };
+    let next_run = ink::PenRun { last: ([0x11; 16], 15), ..old_run };
+    let mut next = Overlay::read(Some(&flat.bytes)).unwrap();
+    next.shapes.push(suffix_row("shape:new", 15, "draw-native"));
+    let mut edited = flat.bytes.strip_suffix(b"]}").unwrap().to_vec();
+    edited.push(b',');
+    edited.extend_from_slice(&serde_json::to_vec(&next.shapes[1]).unwrap());
+    edited.extend_from_slice(b"]}");
+    let cache = Cache::default();
+    cache.keep(Replay { key: OVERLAY.into(), drawing, flat: Some(flat.clone()), ..Default::default() });
+    let path = Path::new();
+    let checked = |key, path: &Path, prior: &[u8]| cache.checked_fresh_append(
+        key, path, None, prior, &edited, old_run, next_run);
+    // Internal materialization alone is insufficient, even with all
+    // other predicates exact. Only the public current read can qualify.
+    assert!(checked(OVERLAY, &path, &flat.bytes).is_none());
+    cache.note_append_read(OVERLAY, &flat.bytes);
+    let proof = checked(OVERLAY, &path, &flat.bytes).unwrap();
+    assert!(proof.used_raw_prefix());
+    assert!(Update::capture_fresh_append(proof).unwrap() ==
+        Update::capture(Some(&flat.bytes), &edited, false).unwrap());
+
+    let proof_for = |bytes: &[u8]| cache.checked_fresh_append(
+        OVERLAY, &path, None, &flat.bytes, bytes, old_run, next_run);
+    let mut spacing = edited.clone();
+    spacing.insert(0, b' ');
+    assert!(!proof_for(&spacing).unwrap().used_raw_prefix());
+    let mut reordered = next.shapes.clone();
+    reordered.swap(0, 1);
+    let reordered = Overlay { shapes: reordered, tombstones: BTreeMap::new() };
+    assert!(!proof_for(&serde_json::to_vec(&reordered).unwrap()).unwrap().used_raw_prefix());
+
+    let make_tail = |rows: &[Shape]| {
+        let mut bytes = flat.bytes.strip_suffix(b"]}").unwrap().to_vec();
+        for row in rows {
+            bytes.push(b',');
+            bytes.extend_from_slice(&serde_json::to_vec(row).unwrap());
+        }
+        bytes.extend_from_slice(b"]}");
+        bytes
+    };
+    for bad in [
+        suffix_row("shape:old", 15, "draw-native"), // old ID, distinct valid new claim
+        suffix_row("shape:new", 14, "draw-native"), // old claim
+        suffix_row("shape:new", 16, "draw-native"), // beyond new suffix
+        suffix_row("shape:new", 15, "text"), // wrong kind
+    ] {
+        assert!(proof_for(&make_tail(&[bad])).is_none());
+    }
+    let new = suffix_row("shape:new", 15, "draw-native");
+    let other = suffix_row("shape:other", 15, "draw-native");
+    assert!(proof_for(&make_tail(&[new.clone(), new.clone()])).is_none());
+    assert!(proof_for(&make_tail(&[new.clone(), other])).is_none());
+    let mut foreign = new.clone();
+    foreign.data["rendered"][0]["items"][0]["authorUuid"] = json!("22222222-2222-2222-2222-222222222222");
+    assert!(proof_for(&make_tail(&[foreign])).is_none());
+    let mut wrong_layer = new.clone();
+    wrong_layer.data["layer"] = json!({"authorUuid":null,"clock":12});
+    assert!(proof_for(&make_tail(&[wrong_layer])).is_none());
+    let mut malformed = edited.strip_suffix(b"]}").unwrap().to_vec();
+    malformed.extend_from_slice(b",]}");
+    assert!(proof_for(&malformed).is_none());
+    let mut tombstones = edited.strip_suffix(b"}").unwrap().to_vec();
+    tombstones.extend_from_slice(br#","tombstones":{"gone":{"ts":3,"actor":"web"}}}"#);
+    assert!(proof_for(&tombstones).is_none());
+    let mut trailing = edited.clone();
+    trailing.extend_from_slice(b"null]}");
+    assert!(proof_for(&trailing).is_none());
+    assert!(checked("wrong/overlay", &path, &flat.bytes).is_none());
+    let mut changed_bytes = flat.bytes.clone();
+    changed_bytes.push(b' ');
+    assert!(checked(OVERLAY, &path, &changed_bytes).is_none());
+    // A stale rank cannot qualify even if its materialization bytes match.
+    cache.0.lock().unwrap().as_mut().unwrap().ranks.push(Rank {
+        clock: (1, 0), stream: "main".into(), writer: "test".into(), seq: 1,
+    });
+    assert!(checked(OVERLAY, &path, &flat.bytes).is_none());
+    cache.0.lock().unwrap().as_mut().unwrap().ranks.clear();
+    let mut changed = Overlay::read(Some(&flat.bytes)).unwrap();
+    changed.shapes[0].data["opacity"] = json!(0.5);
+    changed.shapes.push(suffix_row("shape:new", 15, "draw-native"));
+    assert!(cache.checked_fresh_append(OVERLAY, &path, None, &flat.bytes,
+        &serde_json::to_vec(&changed).unwrap(), old_run, next_run).is_none());
+    cache.evict_for_append_test();
+    assert!(checked(OVERLAY, &path, &flat.bytes).is_none());
 }

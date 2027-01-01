@@ -1877,6 +1877,27 @@ export class StudioController {
 
     // An accepted paste or a completed drag is a transaction boundary.
     // Keep batching while pointing, editing text or drawing an unfinished path.
+    // Only the exact fresh, fully placed root selection may use the existing
+    // completed-pen fast path. Any mixed or previously pending write falls
+    // back to the established first-frame transaction boundary.
+    private commitCompletedDrawPaste(count: number, previous: ReadonlySet<TLShapeId>): boolean {
+        if (this.disposed || this.flushing || this.drawStagePending || this.editor.inputs.getIsPointing() ||
+            this.editor.getEditingShapeId()) return false
+        const selected = this.editor.getSelectedShapes()
+        if (selected.length !== count || selected.some(shape => previous.has(shape.id) ||
+            shape.parentId !== this.editor.getCurrentPageId() || shape.type !== 'draw' ||
+            !(shape as TLDrawShape).props.isComplete || shape.meta.rmBrush)) return false
+        this.editor.store._flushHistory()
+        if (!this.hasOnlyFreshCompletedDraws() || this.pending.size !== count ||
+            selected.some(shape => { const edit = this.pending.get(shape.id); return edit?.kind !== 'overlay' || edit.projection === 'drawing' })) return false
+        if (this.debounce) clearTimeout(this.debounce)
+        this.drawStagePending = true
+        this.opts.notebook.status('saving')
+        performance.mark('weft-lab:paste.completed-draw-fastpath')
+        void this.flush(true).catch(() => {})
+        return true
+    }
+
     private commitSelection(): void {
         if (this.disposed || this.editor.inputs.getIsPointing() || this.editor.getEditingShapeId()) return
         this.editor.store._flushHistory()
@@ -2131,6 +2152,11 @@ export class StudioController {
         const detachedErase = deleting && this.inkShapes.size > 0 && this.eraseNative(batch, ops)
         const projected: string[] = []
         let orders: Map<string, OverlayShape> | undefined
+        // This projection loop is synchronous against one selected overlay.
+        // Resolve old rows once for a multi-shape paste, not once per shape.
+        const projectionPriors = overlay.size > 4
+            ? new Map(this.session.currentOverlay.shapes.map(shape => [shape.shapeId, shape]))
+            : undefined
         for (const shapeId of this.projectionOrder(overlay)) {
             const shape = this.editor.getShape(shapeId)
             // A tablet detach can arrive between capture and projection.
@@ -2148,7 +2174,7 @@ export class StudioController {
                 continue
             }
             const op = this.projectionReady(shape)
-                ? this.projectShape(shape, orderVersion, opacity, version, edit.layer)
+                ? this.projectShape(shape, orderVersion, opacity, version, edit.layer, projectionPriors)
                 : RETRY_TEXT_PROJECTION
             if (op === RETRY_TEXT_PROJECTION) {
                 edit.projection = 'deferred'
@@ -2960,6 +2986,7 @@ export class StudioController {
         let images: ClipboardImage[] = []
         let pageMark: string | undefined
         const pagePhotos: TLShapeId[] = []
+        let completedDrawPaste = 0
         try {
             const prepared = input.type === 'tldraw' ? { type: 'diagram' as const, content: input.content }
                 : await prepareCanvasPaste(editor, input, !!notebook.sharedEditor)
@@ -2992,6 +3019,15 @@ export class StudioController {
                     images = batch.images
                 } else {
                     content = clipboardDrawing(editor.store, prepared.content)
+                    // The pinned SDK synchronously creates and positions independent
+                    // root draw records. Images, bindings and incomplete/native
+                    // shapes keep the established first-frame path.
+                    if (content.shapes.length && !content.assets.length && !content.bindings?.length &&
+                        !content.users?.length && content.rootShapeIds.length === content.shapes.length &&
+                        content.shapes.every(shape => shape.type === 'draw' && isPageId(shape.parentId) &&
+                            (shape as TLDrawShape).props.isComplete && !shape.meta.rmBrush)) {
+                        completedDrawPaste = content.shapes.length
+                    }
                     if (!content.shapes.every(shape => shape.type === 'image' || canPasteShape(shape))) {
                         throw Error('Unsupported shape')
                     }
@@ -3048,7 +3084,9 @@ export class StudioController {
             // Multi-shape pastes can still finish an asset or drop a placement
             // on their first frame. Capture those in the same undo unit.
             if (prepared.type === 'text') this.commitSelection()
-            else requestAnimationFrame(() => { if (current()) this.commitSelection() })
+            else if (!completedDrawPaste || !this.commitCompletedDrawPaste(completedDrawPaste, selected)) {
+                requestAnimationFrame(() => { if (current()) this.commitSelection() })
+            }
             if ('notice' in prepared && prepared.notice) this.pasteNotice?.(prepared.notice)
         } catch (error) {
             if (!current()) return
@@ -3573,10 +3611,15 @@ export class StudioController {
         opacityWrite?: { opacity: number; opacityVersion: OpVersion },
         version = this.shapeEditVersion(shape.id),
         target = this.activeLayer,
+        projectionPriors?: ReadonlyMap<string, OverlayShape>,
     ): LocalOp | null | typeof RETRY_TEXT_PROJECTION {
         const kind = shape.type === 'draw' ? 'draw-native' : shape.type as OverlayShape['kind']
-        const prior = this.session.currentOverlay.shapes.find(record => record.shapeId === shape.id && record.kind === kind)
-        const page = isPageId(shape.parentId) ? undefined : this.editor.getShapePageTransform(shape)
+        const candidate = projectionPriors
+            ? projectionPriors.get(shape.id)
+            : this.session.currentOverlay.shapes.find(record => record.shapeId === shape.id && record.kind === kind)
+        const prior = candidate?.kind === kind ? candidate : undefined
+        const transform = this.editor.getShapePageTransform(shape)
+        const page = isPageId(shape.parentId) ? undefined : transform
         const base: Omit<OverlayShape, 'rendered' | 'state'> = {
             shapeId: shape.id,
             kind,
@@ -3589,7 +3632,7 @@ export class StudioController {
                 { parentId: shape.parentId }),
             ...opacityWrite,
             ...(orderVersion && { browserIndex: shape.index, browserIndexVersion: orderVersion }),
-            renderRevision: hashOf(shape, this.editor),
+            renderRevision: hashOf(shape, this.editor, transform),
             version,
         }
         // Capture both writers before a rebase. A replica applying this edit
@@ -3611,7 +3654,7 @@ export class StudioController {
         const existing = prior || this.session.currentOverlay.tombstones?.[shape.id]
         const layer = this.overlayLayers.get(shape.id) ?? prior?.layer ?? (existing ? undefined : target)
         if (shape.type === 'group') return { type: 'upsert-shape', shape: base, parts: [], inkChildren: inkChildren! }
-        const projector = new ShapeInkProjector(this.editor.getShapePageTransform(shape),
+        const projector = new ShapeInkProjector(transform,
             () => this.editor.getShapeGeometry(shape), { editor: this.editor, fonts: this.fonts })
         const parts = projector.project(shape)
         if (!Array.isArray(parts)) return parts
@@ -3682,12 +3725,12 @@ function browserOverlayProps(shape: OverlayShape): unknown {
         : shape.props
 }
 
-function hashOf(shape: TLShape, editor: Editor): string {
+function hashOf(shape: TLShape, editor: Editor, transform?: ReturnType<Editor['getShapePageTransform']>): string {
     // the PAGE transform, not just local x/y: a child of a moved FRAME keeps
     // its frame-local coords, and a props-only hash made the content-
     // idempotence guard skip its re-projection (frame contents stopped
     // following on the tablet)
-    const t = editor.getShapePageTransform(shape)
+    const t = transform ?? editor.getShapePageTransform(shape)
     const saved = shape.type === 'arrow' ? arrowRecordProps(editor, shape) : shape.props
     return projectionRevision(shape.type, t, saved)
 }

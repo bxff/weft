@@ -253,19 +253,32 @@ impl Journal {
     /// Compare against the exact prior file during installation. The journal
     /// may hold a different physical spelling, a missing page, or a pin from
     /// an earlier install. In all those cases use the normal physical read.
+    fn checked_prior_ink_digest(&self, parent: &str, key: &str) -> Option<[u8; 32]> {
+        let view = self.view(parent)?;
+        let page = key.strip_suffix("/ink")?;
+        if view.files.contains_key(key) {
+            return None;
+        }
+        self.checked_ink
+            .borrow()
+            .iter()
+            .find(|row| row.tag == view.basis.tag && row.page == page)
+            .map(|proof| proof.digest)
+    }
+
+    // Capture already checked the private root before collecting inputs.
+    // Reuse only the exact certified *physical* predecessor. A different
+    // spelling, prior lifetime, missing proof, or pen edit must be read
+    // and validated through the existing full path.
+    pub(super) fn unchanged_checked_ink(&self, parent: &str, key: &str, bytes: &[u8]) -> bool {
+        self.checked_prior_ink_digest(parent, key)
+            .is_some_and(|digest| <[u8; 32]>::from(Sha256::digest(bytes)) == digest)
+    }
+
     pub fn prior_ink_digest(&self, parent: &str, key: &str) -> io::Result<Option<String>> {
         self.check_root()?;
-        if let (Some(view), Some(page)) = (self.view(parent), key.strip_suffix("/ink")) {
-            if !view.files.contains_key(key) {
-                if let Some(proof) = self
-                    .checked_ink
-                    .borrow()
-                    .iter()
-                    .find(|row| row.tag == view.basis.tag && row.page == page)
-                {
-                    return Ok(Some(hex::encode(proof.digest)));
-                }
-            }
+        if let Some(proof) = self.checked_prior_ink_digest(parent, key) {
+            return Ok(Some(hex::encode(proof)));
         }
         Ok(self
             .read(parent, key)?
@@ -1133,12 +1146,26 @@ fn checked_ink_is_bound_to_the_exact_selection_and_physical_copy() -> io::Result
     assert_eq!(next.parent, before);
     assert_ne!(log.read(&next.source, &key)?.map(hash), original);
     assert_eq!(log.checked_ink.borrow().len(), 2);
+    let previous_bytes = log.read(&before, &key)?.unwrap();
+    let next_bytes = log.read(&next.source, &key)?.unwrap();
+    assert!(log.unchanged_checked_ink(&before, &key, &previous_bytes));
+    assert!(!log.unchanged_checked_ink(&before, &key, &next_bytes));
+    assert!(!log.unchanged_checked_ink(&before, "another/ink", &previous_bytes));
     assert_eq!(log.prior_ink_digest(&before, &key)?, original);
+    let progress = log.progress();
+    let checked_inputs = std::cell::Cell::new(false);
+    let checked_commit = std::cell::Cell::new(false);
+    log.capture_observed(&writer, [Ok((key.clone(), previous_bytes.clone()))],
+        || { checked_inputs.set(true); Ok(()) },
+        || { checked_commit.set(true); Ok(()) })?;
+    assert!(checked_inputs.get() && checked_commit.get());
+    assert_eq!(log.progress(), progress); // no edit, no receipt advancement
     assert_eq!(log.prior_ink_digest(&before, "another/ink")?, None);
 
     // A held (absent) physical page overrides even a matching logical digest.
     let view = &mut log.state.copies.get_mut(&writer).unwrap().view;
     view.files.insert(key.clone(), Value::Missing);
+    assert!(!log.unchanged_checked_ink(&before, &key, &previous_bytes));
     assert_eq!(log.prior_ink_digest(&before, &key)?, None);
     log.state
         .copies
@@ -1151,6 +1178,7 @@ fn checked_ink_is_bound_to_the_exact_selection_and_physical_copy() -> io::Result
     drop(log);
     let log = open()?;
     assert!(log.checked_ink.borrow().is_empty());
+    assert!(!log.unchanged_checked_ink(&before, &key, &previous_bytes));
     assert_eq!(log.prior_ink_digest(&before, &key)?, original);
     Ok(())
 }

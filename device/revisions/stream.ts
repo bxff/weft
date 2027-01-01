@@ -384,7 +384,10 @@ export class Stream {
         const { budget } = this.connection
         const lifetime = init.signal ? AbortSignal.any([this.signal, init.signal]) : this.signal
         const signal = budget?.request(lifetime) ?? lifetime
+        const append = target.pathname.endsWith('/append')
+        if (append) performance.mark('weft-trace:request.auth-start')
         const token = await this.connection.token(signal)
+        if (append) performance.mark('weft-trace:request.auth-end')
         if (!token) throw Error('Notebook is locked')
         const headers = new Headers(init.headers)
         headers.set('authorization', 'Bearer ' + token)
@@ -395,6 +398,7 @@ export class Stream {
         // Retry it only through ordinary sync with a fresh policy check.
         if (onceIf && !await onceIf()) throw stale()
         signal.throwIfAborted()
+        if (append) performance.mark('weft-trace:request.fetch')
         let response = await send()
         const wait = Number(response.headers.get('retry-after'))
         if (!budget && !onceIf && response.status === 429 && wait > 0 && wait <= 3) {
@@ -1082,11 +1086,29 @@ export class Stream {
         try {
             await this.guard(async () => {
                 if (this.last !== candidate.parent || signal.aborted || !directory()) return
-                await this.local()
+                // The common fresh append already replayed against the
+                // exact local epoch. Read the same epoch/hold check and
+                // verified outbox concurrently. If anything moved, or a
+                // replay is in progress, run the original ordered path.
+                let before = this.epoch
+                let pending: Save[] | undefined
+                if (before && !this.loading) {
+                    const [[epoch, held], rows] = await Promise.all([
+                        this.store.getPair(this.epochKey, this.cache.holdKey),
+                        this.cache.pending().catch(() => undefined),
+                    ])
+                    if (!held && sameBytes(before, epoch) && this.epoch === before && !this.loading) {
+                        pending = rows
+                        if (rows) performance.mark('weft-trace:foreground.parallel-read')
+                    }
+                }
+                if (!pending) {
+                    await this.local()
+                    before = this.epoch
+                    pending = await this.cache.pending()
+                }
                 // A local editor replay can advance this.epoch during an
                 // authentication prompt. Pin the outbox we actually read.
-                const before = this.epoch
-                const pending = await this.cache.pending()
                 const save = pending[0]
                 const selection = directory()
                 if (!selection || signal.aborted || pending.length !== 1 || !save || save.commitment !== commitment ||
@@ -1256,8 +1278,11 @@ export class Stream {
         delivery: 'outbox' | 'conditional', active?: () => boolean, known?: Uint8Array) {
         if (this.connection.guest === 'view') throw Error('Read-only link')
         return this.cache.append(a => {
+            performance.mark('weft-trace:allocate.build-start')
             const { batch, ...report } = build(a)
+            performance.mark('weft-trace:allocate.build-end')
             const outgoing = this.log.prepare(string({ ...a, generation: this.generation, now: Date.now(), kind }), batch, basis)
+            performance.mark('weft-trace:allocate.sealed')
             return { ...unpack(outgoing), ...report }
         }, () => !this.signal.aborted && (!active || active()), delivery, known)
     }
@@ -1271,8 +1296,11 @@ export class Stream {
             this.last.tag === this.log.tag() ? this.last : undefined
         delete this.fresh
         const known = parent && this.epoch
+        performance.mark('weft-trace:append.allocate-start')
         const sealed = await this.allocate(build, kind, basis, 'outbox', active, known ?? undefined)
+        performance.mark('weft-trace:append.allocate-end')
         const accepted = await this.accept(sealed.save, sealed.objects)
+        performance.mark('weft-trace:append.local-replay-end')
         // This advances only local replay. The outbox, hold, directory
         // and relay receipt checks are still necessary.
         if (accepted && sealed.localEpoch && this.epoch === known) this.epoch = sealed.localEpoch

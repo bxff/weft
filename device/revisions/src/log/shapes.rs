@@ -3,7 +3,7 @@
 //! order can be edited independently, but never cross a deletion.
 use super::*;
 use crate::ink::Portable;
-use crate::overlay::{version, Overlay, Shape};
+use crate::overlay::{exact_json, version, FreshAppend, Overlay, Shape};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -60,6 +60,37 @@ fn records(bytes: Option<&[u8]>) -> R<BTreeMap<String, Record>> {
     Ok(out)
 }
 
+#[derive(Default)]
+struct ParsedRecord { shape: Option<Shape>, deleted: Option<Value> }
+impl ParsedRecord {
+    fn exactly_same(&self, other: &Self) -> bool {
+        let shape = match (&self.shape,&other.shape) {
+            (None,None) => true,
+            (Some(a),Some(b)) => a.id == b.id && a.props.get() == b.props.get() && exact_json(&a.data,&b.data),
+            _=>false,
+        };
+        shape && match (&self.deleted,&other.deleted) {
+            (None,None) => true, (Some(a),Some(b)) => exact_json(a,b), _=>false,
+        }
+    }
+    fn encode(self) -> R<Record> {
+        Ok(Record {
+            shape:self.shape.map(|s|serde_json::to_string(&s).map_err(|_| INVALID)).transpose()?,
+            deleted:self.deleted.map(|v|v.to_string()),
+        })
+    }
+}
+fn parsed_records(bytes: Option<&[u8]>) -> R<BTreeMap<String,ParsedRecord>> {
+    // Never bypass full sheet validation, including duplicate native claims.
+    Ok(records_from_validated(Overlay::read(bytes).ok_or(INVALID)?))
+}
+fn records_from_validated(page: Overlay) -> BTreeMap<String,ParsedRecord> {
+    let mut out=BTreeMap::<String,ParsedRecord>::new();
+    for s in page.shapes { let id=s.id.clone(); out.entry(id).or_default().shape=Some(s); }
+    for (id,tombstone) in page.tombstones { out.entry(id).or_default().deleted=Some(tombstone); }
+    out
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Update {
     edits: BTreeMap<String, (Record, Record)>,
@@ -68,6 +99,54 @@ pub(super) struct Update {
 
 impl Update {
     pub fn capture(before: Option<&[u8]>, after: &[u8], force: bool) -> R<Self> {
+        let result = Self::capture_parsed(before,after,force);
+        #[cfg(test)]
+        assert!(result == Self::capture_reference(before,after,force),
+            "lazy row serialization changed canonical signed record edits");
+        result
+    }
+
+    fn capture_parsed(before: Option<&[u8]>, after: &[u8], force: bool) -> R<Self> {
+        Self::capture_records(parsed_records(before)?, parsed_records(Some(after))?, force)
+    }
+
+    pub(super) fn capture_validated(old: Overlay, next: Overlay) -> R<Self> {
+        Self::capture_records(records_from_validated(old),records_from_validated(next),false)
+    }
+
+    // Only the opaque proof from complete fresh-append reconciliation can
+    // enter here. Every old row has already been compared canonically and
+    // retained, every new row is globally unique and all old/new claims
+    // are valid. Build the signed map solely from fresh validated rows.
+    pub(super) fn capture_fresh_append(append: FreshAppend) -> R<Self> {
+        let mut edits = BTreeMap::new();
+        for shape in append.into_rows() {
+            let id = shape.id.clone();
+            let value = ParsedRecord { shape: Some(shape), deleted: None }.encode()?;
+            if edits.insert(id, (Record::default(), value)).is_some() {
+                return Err(INVALID);
+            }
+        }
+        let out = Self { edits, force: false };
+        out.validate()?;
+        Ok(out)
+    }
+
+    fn capture_records(old:BTreeMap<String,ParsedRecord>,mut next:BTreeMap<String,ParsedRecord>,force:bool) -> R<Self> {
+        let mut edits=BTreeMap::new();
+        for (id,prior) in old {
+            let value=next.remove(&id).unwrap_or_default();
+            if !force && prior.exactly_same(&value) { continue; }
+            let (prior,value)=(prior.encode()?,value.encode()?);
+            // A conservative mismatch in the fast test still uses canonical equality.
+            if force || prior != value { edits.insert(id,(prior,value)); }
+        }
+        for (id,value) in next { edits.insert(id,(Record::default(),value.encode()?)); }
+        let out=Self{edits,force};out.validate()?;Ok(out)
+    }
+
+    #[cfg(test)]
+    fn capture_reference(before: Option<&[u8]>, after: &[u8], force: bool) -> R<Self> {
         let old = records(before)?;
         let mut next = records(Some(after))?;
         let mut edits = BTreeMap::new();
@@ -177,6 +256,9 @@ impl Update {
 pub(super) struct Projection {
     pub bytes: Vec<u8>,
     pub claims: BTreeMap<Portable, usize>,
+    // Set only by ordinary full projection of untouched fresh rows. A
+    // partial projection update must never carry it over.
+    append_certified: bool,
     // Offsets originate only from this projection's own canonical serializer.
     // Each update keeps the certified slices for unchanged bindings. Only
     // changed rows need decoding once the original sheet has been checked.
@@ -504,6 +586,9 @@ fn claims(shape: &Shape) -> R<Vec<Portable>> {
 
 struct Binding {
     current: Shape,
+    // Remains true only for untouched new validated assignments. Any
+    // merge, style edit, deletion/recreation or forced restore clears it.
+    fresh_draw: bool,
     // Keep only concurrent renders until the next edit based on the
     // materialized object. A native linked move can outrank a browser edit,
     // or a competing redraw can erase a prefix the other writer reused.
@@ -512,7 +597,6 @@ struct Binding {
 
 // The fast path is restricted to rows without native placements. The ordinary
 // serializer, binding recovery and historical selection handle all other cases.
-#[cfg(unix)]
 impl Binding {
     fn simple(&self) -> bool {
         let data = &self.current.data;
@@ -524,7 +608,6 @@ impl Binding {
     }
 }
 
-#[cfg(unix)]
 fn plain(value: &Value, depth: u8) -> bool {
     match value {
         Value::Object(fields) => {
@@ -619,6 +702,15 @@ fn sheet<'a>(
     Some((bytes.0, spans))
 }
 
+// The Shape is the exact, already validated plain draw-native record;
+// only the serializer's shallow spelling needs this conservative depth bound.
+#[cfg(unix)]
+fn direct_fresh_draw(shape: &Shape, raw: &[u8]) -> bool {
+    shape.data["kind"] == "draw-native"
+        && shape.data["state"] == "live"
+        && raw.iter().filter(|&&b| b == b'{' || b == b'[').take(65).count() <= 64
+}
+
 #[cfg(unix)]
 impl Projection {
     pub(super) fn checked_simple_sheet(&self) -> bool {
@@ -642,9 +734,22 @@ impl Projection {
     // binding must come from the resolved drawing, not the wire record
     // (a stale edit may be ignored, merged or superseded). The caller
     // still proves native ownership against the selected page.
-    fn updated(mut old: Self, drawing: &Drawing, update: &Update) -> Option<Self> {
+    fn updated(old: Self, drawing: &Drawing, update: &Update) -> Option<Self> {
+        if update.force || update.edits.is_empty() {
+            return None;
+        }
+        Self::updated_by(old, drawing, false, |id| update.edits.contains_key(id))
+    }
+
+    fn updated_by(
+        mut old: Self,
+        drawing: &Drawing,
+        fresh_validated: bool,
+        touched: impl Fn(&str) -> bool,
+    ) -> Option<Self> {
+        old.append_certified = false;
         let n = drawing.bindings.len();
-        if update.force || update.edits.is_empty() || n > MAX_ROWS {
+        if n > MAX_ROWS {
             return None;
         }
         let ranges = old.rows.take()?;
@@ -674,7 +779,7 @@ impl Projection {
         let mut rows = Vec::with_capacity(n);
         old.layers.reserve(n);
         for (at, (id, b)) in drawing.bindings.iter().enumerate() {
-            if update.edits.contains_key(id) {
+            if touched(id) {
                 if !b.simple() || b.current.id != *id {
                     return None;
                 }
@@ -711,13 +816,47 @@ impl Projection {
         }
         let (bytes, ranges) = sheet(rows.into_iter(), &drawing.tombstones, old.bytes.len())?;
         let mut checked = 0;
-        for (at, id) in drawing.bindings.keys().enumerate() {
-            if update.edits.contains_key(id)
-                && !crate::overlay::checked_bound_row(&bytes[ranges[at].clone()], id, |p| {
-                    checked += 1;
-                    old.claims.get(&p) == Some(&at)
-                })
-            {
+        for (at, (id, binding)) in drawing.bindings.iter().enumerate() {
+            if !touched(id) {
+                continue;
+            }
+            let raw = &bytes[ranges[at].clone()];
+            let shape = &binding.current;
+            // This branch is reached only for entirely new rows already
+            // parsed, normalized and validated by Update::receive. They
+            // cannot have inherited presentation or geometry. Binding::simple
+            // above also excludes serde's reserved keys and native placements.
+            // The serializer generated this exact row from that Shape. Bound
+            // the maximum possible JSON nesting (including raw props) far
+            // below the overlay decoder's depth limit. Non-draw rows, deeply
+            // nested values and all ordinary updates retain the full decoder.
+            let direct = fresh_validated && direct_fresh_draw(shape, raw);
+            #[cfg(test)] let previous_checked = checked;
+            let mut owner = |p| {
+                checked += 1;
+                old.claims.get(&p) == Some(&at)
+            };
+            let ok = if direct {
+                #[cfg(test)]
+                tests::DIRECT_FRESH_ROWS.set(tests::DIRECT_FRESH_ROWS.get() + 1);
+                let result = shape.projections(&mut owner).is_some();
+                // The exact existing full row decoder is an independent
+                // test oracle, including JSON syntax, nesting and ownership.
+                #[cfg(test)]
+                {
+                    let mut count = 0;
+                    let expected = crate::overlay::checked_bound_row(raw, id, |p| {
+                        count += 1;
+                        old.claims.get(&p) == Some(&at)
+                    });
+                    assert_eq!(result, expected);
+                    assert_eq!(count, checked - previous_checked);
+                }
+                result
+            } else {
+                crate::overlay::checked_bound_row(raw, id, owner)
+            };
+            if !ok {
                 return None;
             }
         }
@@ -790,6 +929,9 @@ pub(super) struct Replay {
     ranks: Vec<Rank>,
     drawing: Drawing,
     flat: Option<Projection>,
+    // Only a public current read grants this. Ordinary internal prepare
+    // views may materialize Replay but cannot qualify a later prepare.
+    append_read: bool,
 }
 
 const MAX_REPLAY: usize = 4096;
@@ -857,6 +999,7 @@ impl Cache {
         }
         let mut replay = slot.take()?;
         replay.flat = None;
+        replay.append_read = false;
         replay.ranks.push(at.clone());
         Some(replay)
     }
@@ -872,6 +1015,60 @@ impl Cache {
             replay.flat = replay.drawing.finish(None).ok();
             self.keep(replay);
         }
+    }
+
+    pub(super) fn note_append_read(&self, key: &str, bytes: &[u8]) {
+        let mut slot = self.0.lock().unwrap();
+        if let Some(replay) = slot.as_mut().filter(|r| r.key == key) {
+            replay.append_read = replay.flat.as_ref()
+                .is_some_and(|flat| flat.append_certified && flat.bytes == bytes);
+        }
+    }
+
+    // Read-only use of an already materialized one-hot drawing. The
+    // caller resolves the paper selection before taking this mutex;
+    // do not invoke any Log/view methods while the lock is held.
+    pub(super) fn checked_fresh_append(
+        &self,
+        key: &str,
+        path: &Path,
+        have: Option<&[Have]>,
+        prior: &[u8],
+        edited: &[u8],
+        old_run: ink::PenRun,
+        next_run: ink::PenRun,
+    ) -> Option<FreshAppend> {
+        let slot = self.0.lock().unwrap();
+        let replay = slot.as_ref()?;
+        let flat = replay.flat.as_ref()?;
+        if replay.key != key
+            || !replay.append_read
+            || !flat.append_certified
+            || flat.bytes != prior
+            || old_run.first.0 != old_run.last.0
+            || !flat.covers_run(old_run)
+            || !replay.ranks.iter().eq(path.iter()
+                .filter(|(_, located)| located.visible(have))
+                .map(|(rank, _)| rank))
+        {
+            return None;
+        }
+        if let Some(raw) = crate::overlay::reconcile_raw_prefix_fresh_append(
+            prior, edited, old_run, next_run,
+            |id| replay.drawing.bindings.contains_key(id),
+        ) {
+            return Some(raw);
+        }
+        crate::overlay::reconcile_checked_fresh_append(
+            prior,
+            replay.drawing.bindings.values().map(|b| &b.current),
+            edited, old_run, next_run,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn evict_for_append_test(&self) {
+        self.0.lock().unwrap().take();
     }
 
     fn collect(&self, key: &str, path: &Path, have: Option<&[Have]>) -> R<Replay> {
@@ -892,6 +1089,7 @@ impl Cache {
         let mut suffix = visible().skip(replay.ranks.len()).peekable();
         while let Some((at, located)) = suffix.next() {
             let _prior = replay.flat.take();
+            replay.append_read = false;
             replay.ranks.push(at.clone());
             match &located.data {
                 Change::Remove => replay.drawing = Drawing::default(),
@@ -901,6 +1099,21 @@ impl Cache {
                         flat.invalidate(&replay.drawing, update);
                         flat
                     });
+                    // A new bound drawing row with no prior assignment or
+                    // tombstone is validated by the ordinary Record::read
+                    // below. This does not advance the overlay cache before
+                    // receive or shift projection work to signature checking.
+                    #[cfg(unix)]
+                    let fresh_validated = prior.is_some()
+                        && !update.force
+                        && !update.edits.is_empty()
+                        && update.edits.iter().all(|(id, (before, after))| {
+                            *before == Record::default()
+                                && after.deleted.is_none()
+                                && after.shape.is_some()
+                                && !replay.drawing.bindings.contains_key(id)
+                                && !replay.drawing.tombstones.contains_key(id)
+                        });
                     for (id, (prior, next)) in &update.edits {
                         replay.drawing.edit(
                             id,
@@ -915,7 +1128,11 @@ impl Cache {
                     // every intermediate save in a backlog.
                     #[cfg(unix)]
                     if let Some(p) = prior {
-                        replay.flat = Projection::updated(p, &replay.drawing, update);
+                        replay.flat = if fresh_validated {
+                            Projection::updated_by(p, &replay.drawing, true, |id| update.edits.contains_key(id))
+                        } else {
+                            Projection::updated(p, &replay.drawing, update)
+                        };
                     }
                 }
                 _ => return Err(INVALID),
@@ -1016,6 +1233,12 @@ impl Drawing {
             }
             return Ok(());
         }
+        let fresh_draw = !force
+            && *prior == Record::default()
+            && next.deleted.is_none()
+            && before.is_none()
+            && !self.bindings.contains_key(id)
+            && !self.tombstones.contains_key(id);
         if let Some(deleted) = next.deletion()? {
             self.tombstones.insert(id.into(), deleted);
         } else {
@@ -1043,6 +1266,7 @@ impl Drawing {
                     // Presentation-only edits cannot replace geometry or
                     // reattach an independently erased label.
                     style(&mut old.current, &shape, Some(base), true);
+                    old.fresh_draw = false;
                     self.bindings.insert(id.into(), old);
                     return Ok(());
                 }
@@ -1061,6 +1285,7 @@ impl Drawing {
             id.into(),
             Binding {
                 current: shape,
+                fresh_draw,
                 alternatives,
             },
         );
@@ -1099,11 +1324,35 @@ impl Drawing {
         let mut origins = None;
         #[cfg(unix)]
         let mut simple = true;
+        #[cfg(unix)]
+        let mut fresh = true;
+        let mut append_certified = page.is_none()
+            && self.tombstones.is_empty()
+            && self.obsolete.0.is_empty()
+            && self.bindings.len() <= 32768;
         for (id, binding) in &self.bindings {
             let mut shape = Cow::Borrowed(&binding.current);
+            // Share the existing plain-row check where the Unix serializer
+            // needs it. The data tree is shallow and cannot shadow fields;
+            // bound raw props nesting independently, without serializing it.
+            #[cfg(unix)]
+            let need_simple = simple || append_certified;
+            #[cfg(not(unix))]
+            let need_simple = append_certified;
+            let row_simple = need_simple && binding.simple()
+                && binding.current.id.as_str() == id.as_str();
             #[cfg(unix)]
             if simple {
-                simple = binding.simple() && binding.current.id.as_str() == id.as_str();
+                simple = row_simple;
+                fresh &= binding.fresh_draw;
+            }
+            if append_certified {
+                append_certified = row_simple && binding.fresh_draw
+                    && shape.data["kind"] == "draw-native"
+                    && shape.data["state"] == "live"
+                    && shape.data.get("parentId").is_none()
+                    && shape.props.get().bytes()
+                        .filter(|&b| b == b'{' || b == b'[').take(65).count() <= 64;
             }
             let affected = |s: &Shape| s.projections(|p| !erased.contains(&p)).is_none();
             if !binding.alternatives.is_empty() && affected(&shape) {
@@ -1169,12 +1418,37 @@ impl Drawing {
         };
         #[cfg(not(unix))]
         let bytes = encode()?;
+        // Every row here is a directly validated fresh draw, with an
+        // exact serializer range and globally unique ownership established
+        // above. This is only a structural certificate; the caller still
+        // proves native ownership against the current page normally.
+        #[cfg(unix)]
+        let checked_rows = simple && fresh && tombstones.is_empty()
+            && ranges.as_ref().is_some_and(|spans| {
+                spans.len() == rows.len()
+                    && rows.iter().zip(spans).all(|(shape, span)| {
+                        direct_fresh_draw(shape, &bytes[span.clone()])
+                    })
+            });
+        #[cfg(all(test, unix))]
+        if checked_rows {
+            tests::COLD_FRESH_SHEETS.set(tests::COLD_FRESH_SHEETS.get() + 1);
+            {
+                let mut count = 0;
+                assert!(crate::overlay::checked_bound_overlay(&bytes, |id| {
+                    count += 1;
+                    owners.contains_key(&id)
+                }));
+                assert_eq!(count, owners.len());
+            }
+        }
         Ok(Projection {
+            append_certified: append_certified && !owners.is_empty(),
             bytes,
             #[cfg(unix)]
             rows: ranges,
             #[cfg(unix)]
-            checked_rows: false,
+            checked_rows,
             claims: owners,
             layers,
             obsolete,
@@ -1238,3 +1512,5 @@ pub(super) fn project(
 
 #[cfg(test)]
 mod tests;
+
+// Private measurement entry point. Not part of any saved candidate patch.

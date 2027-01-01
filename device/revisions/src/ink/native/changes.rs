@@ -1332,13 +1332,88 @@ pub(crate) struct PenRun {
     pub parent: Portable,
 }
 
+// One bounded pure opening proof per Log. It names the exact immutable
+// initial contribution (not a hash or just a clock); never serialized and
+// never authorizes a suffix on its own.
+#[derive(Clone, Copy)]
+struct OpeningProof {
+    prefix: usize,
+    remaining: usize,
+    last: Key,
+    parent: Key,
+    run: Option<PenRun>,
+}
+struct DenseOpeningCache {
+    input: NativeChange,
+    proof: OpeningProof,
+}
+
+// Like the expanded drawing cache, retain only the last hot opening on
+// each worker. Other books can evict it without affecting signed state.
+type OpeningSlot = std::sync::Mutex<Option<DenseOpeningCache>>;
+struct LastOpening(std::sync::Weak<OpeningSlot>);
+
+impl Drop for LastOpening {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.upgrade() {
+            let previous = slot.lock().unwrap().take();
+            drop(previous);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DenseOpeningSlot(std::sync::Arc<OpeningSlot>);
+
+impl DenseOpeningSlot {
+    fn lookup(&self, input: &NativeChange) -> Option<OpeningProof> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|row| row.input == *input)
+            .map(|row| row.proof)
+    }
+
+    fn store(&self, input: &NativeChange, proof: OpeningProof) {
+        use std::sync::{Arc, Weak};
+        thread_local! {
+            static LAST: std::cell::RefCell<LastOpening> =
+                const { std::cell::RefCell::new(LastOpening(Weak::new())) };
+        }
+        LAST.with(|slot| {
+            let weak = Arc::downgrade(&self.0);
+            let mut last = slot.borrow_mut();
+            if !Weak::ptr_eq(&last.0, &weak) {
+                *last = LastOpening(weak);
+            }
+        });
+        *self.0.lock().unwrap() = Some(DenseOpeningCache {
+            input: input.clone(),
+            proof,
+        });
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn append_pens<'a>(
+    rows: impl Iterator<Item = Option<(&'a NativeChange, &'a std::cell::Cell<bool>)>>,
+) -> Option<(NativeCheckpoint, Option<PenRun>)> {
+    append_pens_cached(rows, None)
+}
+
+pub(crate) fn append_pens_cached<'a>(
     mut rows: impl Iterator<Item = Option<(&'a NativeChange, &'a std::cell::Cell<bool>)>>,
+    cached: Option<&DenseOpeningSlot>,
 ) -> Option<(NativeCheckpoint, Option<PenRun>)> {
     let (a, _) = rows.next()??;
     let (b, opening_checked) = rows.next()??;
     let opening = a.records.bytes.len().checked_add(b.records.bytes.len())?;
     require(a.initial && !b.initial && b.rules == RULES)?;
+    // An imported or first browser save may already contain a dense page.
+    // Establish its exact native opening normally, then run the same
+    // conservative suffix proof on the following edit and all later rows.
+    let dense_initial = a.records.bytes.len() > 64 << 10;
     let plain = |e: &Evidence| {
         *e == Evidence {
             clock: e.clock,
@@ -1351,8 +1426,10 @@ pub(crate) fn append_pens<'a>(
     // proved chain on that same layer may extend this temporary opening.
     let mut continuation = None;
     let first;
-    let start = if opening <= 64 << 10 {
-        b
+    let start = if dense_initial {
+        None
+    } else if opening <= 64 << 10 {
+        Some(b)
     } else {
         let raw = &b.records.bytes;
         require(raw.len() <= MAX_BYTES && plain(&b.records.evidence))?;
@@ -1389,9 +1466,18 @@ pub(crate) fn append_pens<'a>(
                 },
             },
         };
-        &first
+        Some(&first)
     };
-    let mut cp = apply_borrowed(None, &[a, start])?;
+    let cached_proof = dense_initial.then(|| cached?.lookup(a)).flatten();
+    let mut cp = if cached_proof.is_some() {
+        // The stored proof exists only if the normal engine returned this
+        // precise canonical byte sequence and evidence without conversion.
+        NativeCheckpoint { rules: CheckpointRules::Original, view: a.records.clone(), conversions: Vec::new() }
+    } else if let Some(start) = start {
+        apply_borrowed(None, &[a, start])?
+    } else {
+        apply_borrowed(None, &[a])?
+    };
     require(
         cp.rules == CheckpointRules::Original
             && cp.conversions.is_empty()
@@ -1399,60 +1485,70 @@ pub(crate) fn append_pens<'a>(
     )?;
     let table = authors(cp.page())?;
     let slots = Slots::new(&table, &table)?;
-    let mut body = cp.page().strip_prefix(HEADER)?;
-    require(read_block(&mut body)?.header[3] == 9 && read_block(&mut body)?.header[3] == 0)?;
-    let prefix = cp.page().len() - body.len();
-    let page = Page::view(cp.page(), &slots, &table)?;
-    require(
-        page.text.is_none()
-            && page.images.is_empty()
-            && !page.opaque_bytes()
-            && page.unbound.is_empty(),
-    )?;
-    let mut remaining = MAX_RECORDS.checked_sub(page.order.len() + page.layers.len() * 3)?;
-    let (&last, final_pen) = page.items.last()?;
-    let parent = final_pen.parent;
-    require(last.0 != 0 && last.1 == cp.max_clock() && parent.0 == 0 && parent != ROOT)?;
-    let mut prior = END;
-    let mut first = None;
-    let mut contiguous = true;
-    for (&id, row) in &page.items {
-        if matches!(row.value, Value::Group(_)) && row.parent == ROOT {
-            contiguous &= id.0 == 0;
-            continue;
-        }
-        contiguous &= id.0 == last.0 && (prior == END || id.1 == prior.1 + 1);
-        first.get_or_insert(id.1);
+    let OpeningProof {prefix,mut remaining,last,parent,run} = if let Some(proof)=cached_proof {
+        proof
+    } else {
+        let mut body = cp.page().strip_prefix(HEADER)?;
+        require(read_block(&mut body)?.header[3] == 9 && read_block(&mut body)?.header[3] == 0)?;
+        let prefix = cp.page().len() - body.len();
+        let page = Page::view(cp.page(), &slots, &table)?;
         require(
-            row.parent == parent
-                && row.links.left == prior
-                && row.links.right == END
-                && row.links.id.1 > prior.1
-                && matches!(row.value, Value::Line(_, time, None) if time == id),
+            page.text.is_none()
+                && page.images.is_empty()
+                && !page.opaque_bytes()
+                && page.unbound.is_empty(),
         )?;
-        prior = id;
-    }
-    require(prior == last)?;
-    // Optional exact ownership proof. Nonzero layer/tree/membership clocks
-    // could otherwise collide with subsequent pens. Never reject an append
-    // merely because this stronger proof is unavailable.
-    let run = (contiguous
-        && parent.0 == 0
-        && page
-            .layers
-            .keys()
-            .chain(page.trees.keys())
-            .all(|id| id.0 == 0)
-        && page.layers.values().all(|node| node.target(0x7c).is_none())
-        && page
-            .attached([parent])
-            .is_some_and(|a| a.get(&parent) == Some(&true)))
-    .then(|| PenRun {
-        first: (uuid(table[&last.0]), first.unwrap()),
-        last: (uuid(table[&last.0]), last.1),
-        parent: (SYSTEM, parent.1),
-    });
-    drop(page);
+        let remaining = MAX_RECORDS.checked_sub(page.order.len() + page.layers.len() * 3)?;
+        let (&last, final_pen) = page.items.last()?;
+        let parent = final_pen.parent;
+        require(last.0 != 0 && last.1 == cp.max_clock() && parent.0 == 0 && parent != ROOT)?;
+        let mut prior = END;
+        let mut first = None;
+        let mut contiguous = true;
+        for (&id, row) in &page.items {
+            if matches!(row.value, Value::Group(_)) && row.parent == ROOT {
+                contiguous &= id.0 == 0;
+                continue;
+            }
+            contiguous &= id.0 == last.0 && (prior == END || id.1 == prior.1 + 1);
+            first.get_or_insert(id.1);
+            require(
+                row.parent == parent
+                    && row.links.left == prior
+                    && row.links.right == END
+                    && row.links.id.1 > prior.1
+                    && matches!(row.value, Value::Line(_, time, None) if time == id),
+            )?;
+            prior = id;
+        }
+        require(prior == last)?;
+        // Optional exact ownership proof. Nonzero layer/tree/membership clocks
+        // could otherwise collide with subsequent pens. Never reject an append
+        // merely because this stronger proof is unavailable.
+        let run = (contiguous
+            && parent.0 == 0
+            && page
+                .layers
+                .keys()
+                .chain(page.trees.keys())
+                .all(|id| id.0 == 0)
+            && page.layers.values().all(|node| node.target(0x7c).is_none())
+            && page
+                .attached([parent])
+                .is_some_and(|a| a.get(&parent) == Some(&true)))
+        .then(|| PenRun {
+            first: (uuid(table[&last.0]), first.unwrap()),
+            last: (uuid(table[&last.0]), last.1),
+            parent: (SYSTEM, parent.1),
+        });
+        drop(page);
+        let proof=OpeningProof {prefix,remaining,last,parent,run};
+        if dense_initial && a.records.bytes.len() <= 2 << 20 && cp.view == a.records {
+            if let Some(cache)=cached { cache.store(a,proof); }
+        }
+        proof
+    };
+    let mut prior=last;
     // Check later edges against the claimed end before rebuilding a large
     // opening. The opening must still prove that exact end below.
     let continuation = if let Some((tail, names, id, layer, exact)) = continuation {
@@ -1466,11 +1562,11 @@ pub(crate) fn append_pens<'a>(
     } else {
         None
     };
-    let mut budget = MAX_INPUT - opening;
+    let mut budget = MAX_INPUT.checked_sub(if dense_initial { a.records.bytes.len() } else { opening })?;
     let mut canonical = Writer::default();
     let mut spans = Vec::new();
     let mut size = cp.page().len();
-    for source in rows {
+    for source in dense_initial.then_some(Some((b,opening_checked))).into_iter().chain(rows) {
         let (edit, checked) = source?;
         let records = &edit.records;
         let clock = records.evidence.clock;
@@ -1543,6 +1639,39 @@ pub(crate) fn append_pens<'a>(
             r
         }),
     ))
+}
+
+impl NativeCheckpoint {
+    /// Extend the ownership proof of an exact, cached current plain page.
+    /// The ordinary materializer has already checked this checkpoint and
+    /// its input budgets; this deliberately only proves a preserved raw
+    /// prefix and an exact canonical suffix of fresh, adjacent pens.
+    pub(crate) fn extended_pen_run(&self, before: &[u8], old: PenRun) -> Option<PenRun> {
+        let clock = self.max_clock();
+        require(
+            self.rules == CheckpointRules::Original
+                && self.conversions.is_empty()
+                && self.view.evidence == (Evidence { clock, ..Default::default() })
+                && old.first.0 == old.last.0
+                && old.first.1 <= old.last.1
+                && old.parent.0 == SYSTEM
+                && old.parent.1 > ROOT.1
+                && clock > old.last.1
+                && clock < LIMIT
+                && self.page().len() <= MAX_BYTES,
+        )?;
+        let suffix = self.page().strip_prefix(before)?;
+        require(!suffix.is_empty())?;
+        let table = authors(before)?;
+        let (&slot, _) = table.iter().find(|(_, name)| uuid(**name) == old.last.0)?;
+        require(slot != 0)?;
+        let slots = Slots::new(&table, &table)?;
+        let mut cursor = (slot, old.last.1);
+        let mut encoded = Writer::default();
+        append_run(suffix, &slots, (0, old.parent.1), clock, &mut cursor, &mut encoded)?;
+        require(encoded.data == suffix && slots.1.get() <= clock)?;
+        Some(PenRun { last: (old.last.0, clock), ..old })
+    }
 }
 
 fn append_run(

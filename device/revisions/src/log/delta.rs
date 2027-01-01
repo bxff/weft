@@ -1005,13 +1005,13 @@ fn fold_selected(
                 }
                 // Only directly selected native rows can carry this parse proof.
                 let mut rows = active();
-                ink::append_pens(edits.iter().map(|edit| {
+                ink::append_pens_cached(edits.iter().map(|edit| {
                     let row = rows.next()?.1;
                     let Change::Native(signed) = &row.data else {
                         return None;
                     };
                     std::ptr::eq(*edit, signed).then_some((signed, &row.checked_pen))
-                }))
+                }), Some(&log.dense_opening))
             };
             let Some((page, run)) = appended().or_else(|| {
                 ink::apply_borrowed(initial.as_deref(), &edits).map(|page| (page, None))
