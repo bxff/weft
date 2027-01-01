@@ -87,6 +87,45 @@ weft-tablet screenshot - > current-view.png
 
 `status` checks authenticated SSH once and writes one JSON object to stdout. Its exit status is nonzero when SSH is unavailable. `orientation` prints the clockwise rotation of the native portrait frame. A capture sent to stdout contains only PNG bytes. SSH errors and wake progress go to stderr. Take a fresh capture after navigation or a physical rotation so the coordinates refer to the current view.
 
+
+## Experimental native Qt UI controls
+
+For agent-driven testing on a Paper Pro, the optional
+[paperpro-qemu semantic inspector](https://github.com/bxff/paperpro-qemu/tree/5150ed77b4d7d8cf25676c0555c83f915a012cf3/ui-inspector)
+can expose actual native Qt labels, roles, enabled state and control IDs.
+Use a locally reviewed checkout (Python 3) and a deliberately enabled
+loopback-only Qt debug endpoint on the awake test tablet. Developer Mode by
+itself does not enable Qt debugging; do not enable it automatically or expose
+the privileged Qt endpoint over a network.
+
+Establish the authenticated loopback forward to the **same** verified SSH
+alias used for input, in a separate terminal. Example with an explicitly
+configured test-only Qt listener on tablet port 3768:
+
+```sh
+ssh -a -x -NT -o BatchMode=yes -o StrictHostKeyChecking=yes \\
+  -o ExitOnForwardFailure=yes -L 127.0.0.1:3768:127.0.0.1:3768 weft-tablet
+```
+
+Then use the native inspector through the host command:
+
+```sh
+INSPECTOR=/absolute/path/to/paperpro-qemu/ui-inspector/weft_backend.py
+weft-tablet --host weft-tablet ui "$INSPECTOR" 3768 snapshot --text --save snapshot.json
+weft-tablet --host weft-tablet ui "$INSPECTOR" 3768 click --snapshot snapshot.json --id ID
+weft-tablet --host weft-tablet ui "$INSPECTOR" 3768 actions --spec actions.json --artifacts new-run
+weft-tablet --host weft-tablet ui "$INSPECTOR" 3768 interactive --artifacts new-session
+```
+
+Use IDs from the actual snapshot and refresh after every action. The adapter
+rejects stale targets and input on a sleeping or rotated display. This is an
+experimental host integration, not a firmware modification or a new tablet
+service. It does not enable Developer Mode, set up a debugger, wake the screen,
+download or install code. Close the forward and remove any temporary debug
+profile when done. Physical-device calibration and opt-in debug lifecycle
+remain to be validated. Semantic snapshots and screenshots can contain
+private notebook data; keep them local.
+
 ## Build
 
 From this directory with stable Rust and the same `cargo-zigbuild` toolchain used for Weft's tablet daemon:

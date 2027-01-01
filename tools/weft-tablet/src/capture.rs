@@ -1,5 +1,5 @@
 use anyhow::{bail, Result};
-use std::io;
+use std::{io, path::Path};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Model {
@@ -24,7 +24,7 @@ struct Region<'a> {
 #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
 pub fn capture(model: Model, degrees: u32) -> Result<()> {
     use anyhow::Context;
-    use std::{fs, os::unix::fs::FileExt, path::Path};
+    use std::{fs, os::unix::fs::FileExt, process::Command};
 
     let format = match model {
         Model::PaperPro => Format {
@@ -57,14 +57,36 @@ pub fn capture(model: Model, degrees: u32) -> Result<()> {
     };
     let size = format.width * format.height * format.bytes;
     let mut failure = anyhow::anyhow!("no Xochitl display process found");
+    let main_pid = || {
+        Command::new("systemctl")
+            .args(["show", "-p", "MainPID", "--value", "xochitl.service"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|out| out.trim().parse::<u32>().ok())
+            .filter(|pid| *pid != 0)
+    };
+    let supervised_pid = main_pid();
     for entry in fs::read_dir("/proc")?.flatten() {
         let dir = entry.path();
-        if !fs::read_link(dir.join("exe")).is_ok_and(|path| path == Path::new("/usr/bin/xochitl")) {
+        let Ok(exe) = fs::read_link(dir.join("exe")) else { continue };
+        let pid = dir.file_name().and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<u32>().ok());
+        let supervised = pid.is_some() && pid == supervised_pid;
+        if exe != Path::new("/usr/bin/xochitl") && !(supervised && is_stock_loader(&exe)) {
             continue;
         }
         let read_frame = || {
             let maps = fs::read_to_string(dir.join("maps"))?;
             let regions: Vec<_> = maps.lines().filter_map(parse_region).collect();
+            let wrapped = exe != Path::new("/usr/bin/xochitl");
+            if wrapped {
+                let cmdline = fs::read(dir.join("cmdline"))?;
+                anyhow::ensure!(display_process_matches(&exe, supervised, &cmdline, &regions),
+                    "supervised process is not the stock Xochitl editor");
+                anyhow::ensure!(main_pid() == pid, "Xochitl restarted before capture");
+            }
             // Open read-only. Capture neither attaches to nor signals Xochitl.
             let mem = fs::File::open(dir.join("mem"))?;
             let address = frame_address(model, &regions, format, |offset, bytes| {
@@ -73,6 +95,9 @@ pub fn capture(model: Model, degrees: u32) -> Result<()> {
             let mut bytes = vec![0; size];
             mem.read_exact_at(&mut bytes, address)
                 .context("read display buffer")?;
+            if wrapped {
+                anyhow::ensure!(main_pid() == pid, "Xochitl restarted during capture");
+            }
             Ok(bytes)
         };
         let bytes = match read_frame() {
@@ -95,6 +120,21 @@ pub fn capture(model: Model, degrees: u32) -> Result<()> {
         return Ok(());
     }
     Err(failure)
+}
+
+// Development-mode Qt debugging may explicitly execute the stock loader.
+// Never scan arbitrary loader processes: the supervised main PID must map
+// the real executable and list its exact path as an argument.
+fn is_stock_loader(exe: &Path) -> bool {
+    matches!(exe.to_str(), Some("/lib/ld-linux-aarch64.so.1" | "/usr/lib/ld-linux-aarch64.so.1"))
+}
+
+fn display_process_matches(exe: &Path, supervised: bool, cmdline: &[u8], regions: &[Region<'_>]) -> bool {
+    exe == Path::new("/usr/bin/xochitl")
+        || (supervised
+            && is_stock_loader(exe)
+            && cmdline.split(|byte| *byte == 0).any(|arg| arg == b"/usr/bin/xochitl")
+            && regions.iter().any(|region| region.path == "/usr/bin/xochitl" && region.perms.starts_with("r-x")))
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
@@ -278,6 +318,19 @@ fn pixels(format: Format, source: &[u8], degrees: u32) -> (usize, usize, Vec<u8>
 mod tests {
     use super::*;
     use crate::geometry::{tablet_point, Point};
+
+    #[test]
+    fn loader_capture_requires_supervised_exact_editor_identity() {
+        let loader = Path::new("/usr/lib/ld-linux-aarch64.so.1");
+        let args = b"/lib/ld-linux-aarch64.so.1\0--preload\0/tmp/helper.so\0/usr/bin/xochitl\0--system\0";
+        let regions = [Region { start: 1, end: 2, path: "/usr/bin/xochitl", perms: "r-xp" }];
+        assert!(display_process_matches(loader, true, args, &regions));
+        assert!(!display_process_matches(loader, false, args, &regions));
+        assert!(!display_process_matches(loader, true, b"/usr/bin/other\0", &regions));
+        assert!(!display_process_matches(loader, true, args, &[]));
+        assert!(!display_process_matches(Path::new("/usr/bin/other"), true, args, &regions));
+        assert!(display_process_matches(Path::new("/usr/bin/xochitl"), false, b"", &[]));
+    }
 
     #[test]
     fn finds_only_opaque_paper_pro_frames() {
