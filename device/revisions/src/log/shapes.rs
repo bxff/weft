@@ -106,7 +106,13 @@ impl Update {
     // When a new redraw carries that stamp forward, record the actual
     // signed predecessor. Otherwise a merge sees an unknown lifetime
     // and discards the new strokes as stale.
-    pub(super) fn bind_recreations(&mut self, log: &Log, key: &str, observed: &[Have]) -> R<()> {
+    pub(super) fn bind_recreations(
+        &mut self,
+        log: &Log,
+        key: &str,
+        observed: &[Have],
+        before: Option<&[u8]>,
+    ) -> R<()> {
         let recreation = |(old, next): &(Record, Record)| {
             old.shape.is_none()
                 && old.deleted.is_some()
@@ -121,8 +127,25 @@ impl Update {
         };
         let main = missing(observed, &log.archived)?;
         let source = Some(main.as_slice());
-        let Ok(delta::Cached::File(delta::File::Inline(view))) = log.view(key, source) else {
-            return Ok(());
+        // A displayed deletion may be derived. Only reuse the exact current
+        // display, never its records as evidence of the signed predecessor.
+        let current = before.filter(|bytes| {
+            log.fork.is_none()
+                && log.archived.is_empty()
+                && log.waiting.is_empty()
+                && observed == log.index.have
+                && matches!(
+                    log.cache.borrow().get(key).map(|row| &row.value),
+                    Some(delta::Cached::File(delta::File::Inline(sheet))) if sheet == *bytes
+                )
+        });
+        let view = if let Some(sheet) = current {
+            Cow::Borrowed(sheet)
+        } else {
+            let Ok(delta::Cached::File(delta::File::Inline(sheet))) = log.view(key, source) else {
+                return Ok(());
+            };
+            Cow::Owned(sheet)
         };
         let paper = log.paper_scope(source)?;
         let raw = fold(log, key, path, paper.for_key(key).or(source), source)?;

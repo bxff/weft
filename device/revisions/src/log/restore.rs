@@ -219,7 +219,7 @@ impl Log {
                     if update.empty() {
                         unchanged.push(overlay);
                     } else {
-                        update.bind_recreations(self, &overlay, observed)?;
+                        update.bind_recreations(self, &overlay, observed, Some(&current))?;
                         batch.captured_ink.insert(overlay, Change::Shapes(update));
                     }
                 }

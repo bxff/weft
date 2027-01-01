@@ -624,7 +624,8 @@ impl Log {
             )? {
                 if let Change::Shapes(update) = &mut change {
                     if changes.migration.is_none() {
-                        update.bind_recreations(self, &key, observed)?;
+                        let prior = before.as_deref().filter(|_| changes.named_draft.is_none());
+                        update.bind_recreations(self, &key, observed, prior)?;
                     }
                 }
                 if let Change::Fields(update) = &mut change {

@@ -6,6 +6,7 @@ use crate::Journal;
 use serde_json::{json, Value};
 
 mod paired;
+mod recreations;
 
 const MAKO: &[u8] = include_bytes!("../../../../../fixtures/mako-p1.rm");
 const SHEET: &str = "11111111-1111-4111-8111-111111111111/overlay";

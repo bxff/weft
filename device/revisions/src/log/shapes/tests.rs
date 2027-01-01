@@ -1471,6 +1471,7 @@ fn compact_retirements_preserve_gaps_authors_and_releases() {
 mod motion;
 #[cfg(unix)]
 mod placements;
+mod recreations;
 
 #[cfg(unix)]
 #[test]
