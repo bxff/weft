@@ -122,8 +122,14 @@ async fn display_state() -> Result<&'static str> {
 
 async fn log_line(pattern: &str) -> Result<String> {
     let script = format!(
-        r#"pid=$(pidof xochitl) || exit 1
-journalctl -b -r "_PID=$pid" -o cat --no-pager --quiet | awk '{pattern}'"#
+        // The service owns the running editor, even when an optional
+        // developer-mode Qt helper launches it through the dynamic loader.
+        // Query the exact current main PID rather than guessing by comm/name.
+        r#"pid=$(systemctl show -p MainPID --value xochitl.service) || exit 1
+case "$pid" in ''|0|*[!0-9]*) exit 1;; esac
+line=$(journalctl -b -r "_PID=$pid" -o cat --no-pager --quiet | awk '{pattern}') || exit 1
+test "$(systemctl show -p MainPID --value xochitl.service)" = "$pid" || exit 1
+printf '%s\n' "$line""#
     );
     let out = process::output(
         process::command("sh").args(["-c", &script]),
