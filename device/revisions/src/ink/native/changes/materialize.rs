@@ -387,8 +387,16 @@ impl<'a> Context<'a> {
         let attached = scene.attached(scene.layers.keys().copied())?;
         let raw = scene.write(table, table, 0)?;
         if let Some((out, joined)) = runs {
-            *out = emitted_runs(&scene, table, &attached, raw.len())
-                .map(|pens| Emission::new(&scene, evidence, table, &raw, pens, joined));
+            *out = emitted_runs(&scene, table, &attached, raw.len()).map(|pens| {
+                Emission::new(
+                    &scene,
+                    evidence,
+                    table,
+                    &raw,
+                    pens,
+                    joined.then_some(&attached),
+                )
+            });
         }
         Some(raw)
     }

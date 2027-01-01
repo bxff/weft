@@ -16,7 +16,9 @@ pub(crate) struct Emission {
 struct Tail {
     parent: Key,
     last: Key,
-    run: usize,
+    // The allocation frontier and the physical left origin can differ.
+    clock: u64,
+    first: Portable,
     prefix: usize,
     offset: usize,
     remaining: usize,
@@ -30,15 +32,26 @@ struct Tail {
 /// earlier pen run is not evidence that its old owner survived this edit.
 pub(crate) struct PenEdit<'a> {
     earlier: &'a [PenRun],
+    parent: Portable,
     retired: Vec<Portable>,
     last: Portable,
     clock: u64,
 }
 
 impl PenEdit<'_> {
-    pub(crate) fn kept(&self, id: Portable) -> bool {
+    fn prior(&self, id: Portable) -> Option<&PenRun> {
         let at = self.earlier.partition_point(|r| r.last < id);
-        self.earlier.get(at).is_some_and(|r| r.first <= id) && !self.retired(id)
+        self.earlier
+            .get(at)
+            .filter(|r| r.first <= id && !self.retired(id))
+    }
+
+    pub(crate) fn kept(&self, id: Portable) -> bool {
+        id.0 == self.last.0 && self.prior(id).is_some_and(|r| r.parent == self.parent)
+    }
+
+    pub(crate) fn placed(&self, id: Portable) -> bool {
+        self.prior(id).is_some()
     }
 
     pub(crate) fn added(&self, id: Portable) -> bool {
@@ -144,10 +157,15 @@ impl Tail {
     // The cursor counts allocated IDs, even if the newest stroke was
     // erased. Keep holes out of both the proof and future browser claims.
     fn update_runs(&self, page: &NativeCheckpoint, runs: &mut Vec<PenRun>) -> Option<()> {
-        let mut r = runs[self.run];
+        let mut r = PenRun {
+            first: self.first,
+            last: self.first,
+            parent: (SYSTEM, self.parent.1),
+        };
         let limit = (page.page().len() / (8 * size_of::<PenRun>())).max(64);
+        let start = runs.partition_point(|p| p.first < r.first);
         let end = runs.partition_point(|p| p.first <= (r.first.0, self.last.1));
-        let mut remaining = limit.checked_sub(runs.len() - (end - self.run))?;
+        let mut remaining = limit.checked_sub(runs.len() - (end - start))?;
         let erases = match (&page.rules, self.fresh) {
             (CheckpointRules::Moves(groups), Some((floor, _))) => {
                 let all = groups.first()?.plain.as_deref().unwrap_or_default();
@@ -157,9 +175,9 @@ impl Tail {
             }
             _ => &[],
         };
-        if erases.is_empty() {
-            require(remaining > 0 && end == self.run + 1)?;
-            runs[self.run].last.1 = self.last.1;
+        if erases.is_empty() && end == start + 1 {
+            require(remaining > 0)?;
+            runs[start].last.1 = self.last.1;
             return Some(());
         }
         let mut new = Vec::new();
@@ -176,7 +194,7 @@ impl Tail {
             r.last.1 = self.last.1;
             new.push(r);
         }
-        runs.splice(self.run..end, new);
+        runs.splice(start..end, new);
         if runs.capacity() > limit {
             runs.shrink_to_fit();
         }
@@ -206,6 +224,7 @@ impl Tail {
         table: &Table,
         raw: &[u8],
         runs: &[PenRun],
+        attached: &HashMap<Key, bool>,
     ) -> Option<Self> {
         // A new live descendant can revive an erased membership. Signed
         // move witnesses can also name clocks outside the encoded page.
@@ -218,44 +237,72 @@ impl Tail {
                     .all(|&((_, origin), (_, winner))| origin <= clock && winner <= clock),
         )?;
 
-        // emit groups all items by their direct parent, in native sequence
-        // order. A layer can end well before the end of the file.
-        let (index, last) =
-            page.order
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(i, rec)| match *rec {
-                    Record::Item(id) if id.1 == clock && id.0 != 0 => Some((i, id)),
-                    _ => None,
-                })?;
-        let pen = page.items.get(&last)?;
-        let parent = pen.parent;
+        // File order decides the left origin. Allocation follows the whole
+        // page clock, which can belong to text or a mark in the middle.
+        // The writer groups items by direct parent; take only the final
+        // physical record of each group, never the last *visible* pen.
+        let mut previous = None;
+        let mut high = false;
+        let mut candidate = None;
+        for (index, record) in page.order.iter().enumerate().rev() {
+            let Record::Item(id) = *record else { continue };
+            let item = &page.items[&id];
+            let end = previous.replace(item.parent) != Some(item.parent);
+            let origin = match item.value {
+                Value::Line(_, stamp, None) => stamp == id,
+                Value::Image(image) => image.origin().is_none(),
+                _ => false,
+            };
+            if !origin || id.0 == 0 || item.links.deleted != 0 {
+                continue;
+            }
+            high |= id.1 == clock;
+            if end
+                && item.parent.0 == 0
+                && item.parent != ROOT
+                && item.links.right == END
+                && candidate.is_none_or(|(_, old): (usize, Key)| id.1 > old.1)
+            {
+                candidate = Some((index, id));
+            }
+        }
+        // A hidden witness, dangling reference or compact erase above the
+        // last insertion cannot stand in for an observed allocation.
         require(
-            parent.0 == 0
-                && parent != ROOT
-                && pen.links.right == END
-                && matches!(pen.value, Value::Line(_, time, None) if time == last)
-                && !page.order[index + 1..]
-                    .iter()
-                    .any(|rec| matches!(rec, Record::Item(id) if page.items[id].parent == parent)),
+            high || page
+                .text
+                .as_ref()
+                .is_some_and(|text| text.uses_clock(clock)),
         )?;
-        let id = (uuid(*table.get(&last.0)?), clock);
-        let run = runs.partition_point(|r| r.last < id);
-        require(runs.get(run)?.last == id && runs[run].parent == (SYSTEM, parent.1))?;
-        // Re-observing a file must not borrow a hidden move or a text
-        // layout from the checkpoint. Only ordinary pens on the unanchored
-        // parent can prove their display from this interval alone.
+        let (index, last) = candidate?;
+        let pen = &page.items[&last];
+        let parent = pen.parent;
+        let author = uuid(*table.get(&last.0)?);
+        let layer = (SYSTEM, parent.1);
+        let id = (author, clock);
+        // An image alone need not be on an attached layer.
+        require(attached.get(&parent) == Some(&true))?;
+        let first = if last.1 == clock && matches!(pen.value, Value::Line(..)) {
+            let run = runs.get(runs.partition_point(|r| r.last < id))?;
+            require(run.last == id && run.parent == layer)?;
+            run.first
+        } else {
+            (author, clock.checked_add(1)?)
+        };
+        // Earlier confirmed projections can span more than one run after
+        // an erase. Accept only ordinary strokes of this author and parent.
         let plain = page
             .layers
             .get(&parent)
             .is_some_and(|layer| layer.target(0x7c).is_none())
-            && (runs[run].first.1..=clock).all(|n| {
-                let id = (last.0, n);
-                matches!(page.items.get(&id).map(|item|item.value),
-                    Some(Value::Line(_, time, None)) if time == id)
+            && page.items.iter().all(|(&id, item)| {
+                id.0 != last.0
+                    || item.parent != parent
+                    || match item.value {
+                        Value::Line(_, stamp, origin) => stamp == id && origin.is_none(),
+                        _ => true,
+                    }
             });
-
         // Read frame lengths only, once. Confirm the actual boundary in
         // the encoding, including any counters, root text and registries.
         let mut body = raw.strip_prefix(HEADER)?;
@@ -279,7 +326,8 @@ impl Tail {
         Some(Self {
             parent,
             last,
-            run,
+            first,
+            clock,
             prefix,
             offset: raw.len() - body.len(),
             remaining: MAX_RECORDS.checked_sub(page.record_count())?,
@@ -296,13 +344,10 @@ impl Emission {
         table: &Table,
         raw: &[u8],
         runs: Vec<PenRun>,
-        joined: bool,
+        joined: Option<&HashMap<Key, bool>>,
     ) -> Self {
-        let tail = if joined {
-            Tail::capture(page, evidence, table, raw, &runs)
-        } else {
-            None
-        };
+        let tail =
+            joined.and_then(|attached| Tail::capture(page, evidence, table, raw, &runs, attached));
         Self { tail, runs }
     }
 
@@ -324,7 +369,7 @@ impl Emission {
         let prefix = before.get(..tail.prefix)?;
         let table = authors(prefix)?;
         let slots = Slots::new(&table, &table)?;
-        let last = (self.runs[tail.run].last.0, tail.last.1);
+        let last = (tail.first.0, tail.clock);
         let mut retired = Vec::new();
         let mut out = Writer::default();
         let (left, right) = before.split_at_checked(tail.offset)?;
@@ -361,7 +406,14 @@ impl Emission {
         require(clock < LIMIT && clock - last.1 <= tail.remaining as u64)?;
         let start = out.data.len();
         let mut prior = tail.last;
-        append_run(data, &slots, tail.parent, clock, &mut prior, &mut out)?;
+        append_run(
+            data,
+            &slots,
+            tail.parent,
+            tail.clock..clock,
+            &mut prior,
+            &mut out,
+        )?;
         require(
             !out.data.is_empty()
                 && &out.data[start..] == data
@@ -378,11 +430,11 @@ impl Emission {
                 },
             },
         };
-        let end = self.runs.partition_point(|p| p.first <= last);
         Some((
             edit,
             PenEdit {
-                earlier: &self.runs[tail.run..end],
+                earlier: &self.runs,
+                parent: (SYSTEM, tail.parent.1),
                 retired,
                 last,
                 clock,
@@ -411,7 +463,7 @@ impl Emission {
         require(
             edit.rules == RULES
                 && !edit.initial
-                && clock >= tail.last.1
+                && clock >= tail.clock
                 && clock < LIMIT
                 && records.evidence
                     == Evidence {
@@ -419,7 +471,7 @@ impl Emission {
                         ..Default::default()
                     },
         )?;
-        let added = usize::try_from(clock - tail.last.1).ok()?;
+        let added = usize::try_from(clock - tail.clock).ok()?;
         tail.remaining = tail.remaining.checked_sub(added)?;
         let prefix = &page.page()[..tail.prefix];
         let mut data = records.bytes.strip_prefix(prefix)?;
@@ -428,7 +480,14 @@ impl Emission {
         let slots = Slots::new(&table, &table)?;
         tail.retire(&mut page, &slots, &mut data)?;
         let mut out = Writer::default();
-        append_run(data, &slots, tail.parent, clock, &mut tail.last, &mut out)?;
+        append_run(
+            data,
+            &slots,
+            tail.parent,
+            tail.clock..clock,
+            &mut tail.last,
+            &mut out,
+        )?;
         require(out.data == data)?;
         // The new clocks follow every old ID, origin and erase range.
         // Each has its predecessor as left origin and no right origin.
@@ -436,6 +495,7 @@ impl Emission {
         // last item and leaves the following parents byte-for-byte intact.
         page.view.bytes.splice(tail.offset..tail.offset, out.data);
         tail.offset += data.len();
+        tail.clock = clock;
         page.view.evidence.clock = clock;
         tail.update_runs(&page, &mut self.runs)?;
         #[cfg(test)]

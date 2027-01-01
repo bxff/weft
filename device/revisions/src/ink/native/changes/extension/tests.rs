@@ -2,6 +2,8 @@ use super::*;
 use crate::codec::{encode_page, Fields};
 use crate::ink::native::tests::{read, stroke};
 
+mod boundaries;
+mod frontier;
 mod retire;
 
 fn rewrite(raw: &[u8], change: impl FnOnce(&mut Page<'_>)) -> Vec<u8> {

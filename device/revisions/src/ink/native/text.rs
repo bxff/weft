@@ -821,6 +821,16 @@ impl<'a> Text<'a> {
         })
     }
 
+    pub(super) fn uses_clock(&self, clock: u64) -> bool {
+        self.shell.stamp.is_some_and(|id| id.1 == clock)
+            || self.styles.values().any(|style| style.stamp.1 == clock)
+            || self
+                .runs
+                .0
+                .values()
+                .any(|run| run.links.deleted == 0 && run.end() - 1 == clock)
+    }
+
     pub(super) fn spans(&self) -> impl Iterator<Item = (Key, u64)> + '_ {
         self.runs.0.iter().map(|(&id, r)| (id, r.end()))
     }

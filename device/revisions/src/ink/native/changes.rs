@@ -1522,7 +1522,14 @@ pub(crate) fn append_pens<'a>(
             continue;
         }
         canonical.data.clear();
-        append_run(data, &slots, parent, clock, &mut prior, &mut canonical)?;
+        append_run(
+            data,
+            &slots,
+            parent,
+            prior.1..clock,
+            &mut prior,
+            &mut canonical,
+        )?;
         require(canonical.data == bytes)?;
         checked.set(true);
     }
@@ -1543,7 +1550,7 @@ pub(crate) fn append_pens<'a>(
         } else {
             let start = out.data.len();
             let mut cursor = last;
-            append_run(tail, &map, parent, clock, &mut cursor, &mut out)?;
+            append_run(tail, &map, parent, cursor.1..clock, &mut cursor, &mut out)?;
             if exact && out.data[start..] == *tail {
                 opening_checked.set(true);
             }
@@ -1570,17 +1577,19 @@ fn append_run(
     mut data: &[u8],
     slots: &Slots,
     parent: Key,
-    clock: u64,
+    clocks: std::ops::Range<u64>,
     prior: &mut Key,
     out: &mut Writer,
 ) -> Option<()> {
+    let mut clock = clocks.start;
     while !data.is_empty() {
         let block = read_block(&mut data)?;
         require(block.header[3] == 5 && block.extension.is_empty())?;
         let (item, missing) = Item::read(block.header, block.payload, slots)?;
-        let next = (prior.0, prior.1 + 1);
+        clock = clock.checked_add(1)?;
+        let next = (prior.0, clock);
         require(
-            next.1 <= clock
+            clock <= clocks.end
                 && item.parent == parent
                 && item.links.left == *prior
                 && item.links.right == END
@@ -1592,7 +1601,7 @@ fn append_run(
         require(out.data.len() <= MAX_BYTES)?;
         *prior = next;
     }
-    require(prior.1 == clock)
+    require(clock == clocks.end)
 }
 
 fn apply<'a>(

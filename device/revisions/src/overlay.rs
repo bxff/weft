@@ -1247,12 +1247,12 @@ pub(super) fn pen_sheet(
         erased.then_some(())
     };
     for shape in &next.shapes {
-        if shape.has_native_placements() {
-            return None;
-        }
         shape.arrow_links(|_| Some(()))?;
         if let Some(source) = existing.remove(&shape.id) {
             if source.data == shape.data && source.props.get() == shape.props.get() {
+                // Unchanged native bindings can point into a different
+                // layer. A live target requires identity, not ownership.
+                shape.placements(|id| pens.placed(id))?;
                 shape.projections(|id| pens.kept(id))?;
                 continue;
             }
@@ -1260,6 +1260,9 @@ pub(super) fn pen_sheet(
                 return None;
             }
             fully_erased(source)?;
+        }
+        if shape.has_native_placements() {
+            return None;
         }
         shape.projections(|id| pens.added(id))?;
     }

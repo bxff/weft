@@ -1885,7 +1885,7 @@ fn photo_png() -> Vec<u8> {
     hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082").unwrap()
 }
 
-fn photo() -> Vec<u8> {
+pub(super) fn photo() -> Vec<u8> {
     let mut w = page(2);
     // Registration and placement from a browser photo insert.
     w.data.extend(hex::decode(concat!(
