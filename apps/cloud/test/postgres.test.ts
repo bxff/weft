@@ -84,5 +84,9 @@ test("fixture databases stay independent and cluster-level tests can request a s
     expect(await second.sql`SELECT 1 FROM pg_tables WHERE tablename='private_fixture_state'`).toHaveLength(0);
     await using own = await testDatabase({ isolatedCluster: true });
     expect(new URL(own.url).searchParams.get("host")).not.toBe(secondUrl.searchParams.get("host"));
+    const role = "fixture_" + crypto.randomUUID().replaceAll("-", "");
+    await own.sql`CREATE ROLE ${own.sql(role)}`;
+    expect(await own.sql`SELECT 1 FROM pg_roles WHERE rolname=${role}`).toHaveLength(1);
+    expect(await second.sql`SELECT 1 FROM pg_roles WHERE rolname=${role}`).toHaveLength(0);
   } finally { await second.close(); }
 });
