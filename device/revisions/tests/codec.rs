@@ -83,6 +83,10 @@ fn all_body_tags_follow_the_native_gate_and_failure_is_atomic() {
                         weft_revisions::ink::framed_for(&input, Some(reader)),
                         reader.supports(kind, min),
                     );
+                    assert_eq!(
+                        weft_revisions::ink::tablet_page_compatible(&input, reader),
+                        Some(reader.supports(kind, min)),
+                    );
                 }
                 decisions.update([u8::from(expected)]);
                 assert_eq!(

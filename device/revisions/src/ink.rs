@@ -30,25 +30,32 @@ pub fn framed(page: &[u8]) -> bool {
 /// Capture needs only complete frames. Installation must also respect
 /// the destination reader's minimum versions, including the prelude.
 pub fn framed_for(page: &[u8], reader: Option<crate::codec::Reader>) -> bool {
-    let Some(mut data) = page.strip_prefix(HEADER) else {
-        return false;
-    };
-    let mut leading = true;
-    while let Some(frame) = read_frame(&mut data) {
-        if let Some(reader) = reader {
-            if !reader.accepts_header(frame.header, leading) {
-                return false;
-            }
-            leading &= crate::codec::prelude_frame(frame.header[3], frame.header[1]);
-        }
-        if data.is_empty() {
-            return true;
-        }
-    }
-    false
+    matches!(frame_info(page, reader), Some((true, _)))
 }
 
-pub use native::tablet_text_compatible;
+// An unsupported header does not prove that the rest of the file is framed.
+// Keep scanning to distinguish damaged input from a newer reader requirement.
+fn frame_info(page: &[u8], reader: Option<crate::codec::Reader>) -> Option<(bool, usize)> {
+    let mut data = page.strip_prefix(HEADER)?;
+    let mut leading = true;
+    let mut supported = true;
+    let mut text = 0;
+    loop {
+        let frame = read_frame(&mut data)?;
+        if let Some(reader) = reader {
+            supported &= reader.accepts_header(frame.header, leading);
+            leading &= crate::codec::prelude_frame(frame.header[3], frame.header[1]);
+        }
+        if frame.header[3] == 7 {
+            text += frame.payload.len();
+        }
+        if data.is_empty() {
+            return Some((supported, text));
+        }
+    }
+}
+
+pub use native::{tablet_page_compatible, tablet_text_compatible};
 
 fn pen_payload(data: &mut &[u8], version: u8, native: bool) -> Option<()> {
     *data = data.strip_prefix(&[3, 0x14])?;

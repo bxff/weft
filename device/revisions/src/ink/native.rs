@@ -33,7 +33,7 @@ use images::{Placement, Registry};
 use indexmap::{IndexMap, IndexSet};
 use scene::acyclic;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-pub use text::tablet_text_compatible;
+pub use text::{tablet_page_compatible, tablet_text_compatible};
 use text::Text;
 
 type Slot = u16;

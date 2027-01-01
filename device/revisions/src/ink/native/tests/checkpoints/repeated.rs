@@ -19,6 +19,25 @@ fn many(roots: &[&[u8]]) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn tablet_page_checks_native_text_at_the_decoder_boundary() {
+    use crate::codec::Reader::PaperPro329;
+    assert!(tablet_text_compatible(HEADER));
+    assert_eq!(tablet_page_compatible(HEADER, PaperPro329), None);
+    // Adjacent clocks can concatenate two individually small text frames.
+    let first = single(&"a".repeat(4096));
+    for (n, tail, safe) in [(4095, "é", false), (4096, "é", true), (4096, "\u{feff}", false)] {
+        let suffix = "b".repeat(n) + tail;
+        let second = root(&[(4136, (2, 4135), END, 0, &suffix)], 500., None);
+        let whole = single(&("a".repeat(4096) + &suffix));
+        for ink in [many(&[&first, &second]), many(&[&whole])] {
+            assert!(crate::ink::framed_for(&ink, Some(PaperPro329)));
+            assert_eq!(tablet_text_compatible(&ink), safe);
+            assert_eq!(tablet_page_compatible(&ink, PaperPro329), Some(safe));
+        }
+    }
+}
+
 fn screen(roots: &[&[u8]]) -> String {
     let bytes = many(roots);
     let document = checkpoint(&bytes);

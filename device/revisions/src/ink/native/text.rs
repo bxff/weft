@@ -10,18 +10,17 @@ pub(super) use order::TextOrder;
 /// even when the reader would later partition a long run at an insertion.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn tablet_text_compatible(page: &[u8]) -> bool {
-    let Some(mut data) = page.strip_prefix(HEADER) else {
-        return false;
-    };
-    let mut size = 0;
-    while !data.is_empty() {
-        let Some(frame) = crate::codec::read_frame(&mut data) else {
-            return false;
-        };
-        if frame.header[3] == 7 {
-            size += frame.payload.len();
-        }
-    }
+    page == HEADER || crate::ink::frame_info(page, None).is_some_and(|(_, n)| safe_text(page, n))
+}
+
+/// None means incomplete framing. A complete page can still be unsafe for
+/// the destination reader because of its minimum versions or text splits.
+pub fn tablet_page_compatible(page: &[u8], reader: crate::codec::Reader) -> Option<bool> {
+    let (supported, size) = crate::ink::frame_info(page, Some(reader))?;
+    Some(supported && safe_text(page, size))
+}
+
+fn safe_text(page: &[u8], size: usize) -> bool {
     size <= crate::codec::TEXT_BUFFER
         || projected_literals(page).unwrap_or_else(|| crate::codec::tablet_text_compatible(page))
 }

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use weft_revisions::catalogue::{document_order, metadata_parent, valid_image, PageChanges};
 use weft_revisions::{
     codec::Reader,
-    ink::{framed, framed_for},
+    ink::{framed, tablet_page_compatible},
     journal::OriginalInk,
     Delivery,
 };
@@ -113,10 +113,31 @@ pub(super) fn checked_item<'a>(key: &'a str, bytes: &[u8]) -> io::Result<Target<
         .filter(|(p, _)| uuid(p))
         .ok_or_else(invalid)?;
     match file {
-        "ink" if framed(bytes) => Ok(Target::Ink(page)),
+        // Capture handles ink separately. Both first restores and later
+        // deliveries must check the destination reader before publication.
+        "ink" => match tablet_page_compatible(bytes, *TARGET_READER) {
+            Some(true) => Ok(Target::Ink(page)),
+            Some(false) => Err(io::Error::new(io::ErrorKind::Unsupported, READER_UPDATE)),
+            None => Err(invalid()),
+        },
         _ if valid_image(file, bytes) => Ok(Target::Asset(page, file)),
         _ => Err(invalid()),
     }
+}
+
+#[test]
+fn native_reader_requires_complete_framing_even_after_an_unsupported_header() {
+    let key = "12345678-1234-4234-8234-123456789abc/ink";
+    let mut page = weft_revisions::codec::HEADER.to_vec();
+    assert!(matches!(checked_item(key, &page), Err(e) if e.kind() == invalid().kind()));
+    // A migration record is readable in the prelude, but not again in the body.
+    let migration = [0, 0, 0, 0, 0, 1, 1, 0];
+    page.extend(migration);
+    assert!(matches!(checked_item(key, &page), Ok(Target::Ink(_))));
+    page.extend(migration);
+    assert!(matches!(checked_item(key, &page), Err(e) if reader_update(&e)));
+    page.push(0);
+    assert!(matches!(checked_item(key, &page), Err(e) if e.kind() == invalid().kind()));
 }
 
 pub(super) fn native_file<'a>(
@@ -127,14 +148,6 @@ pub(super) fn native_file<'a>(
 ) -> io::Result<(Target<'a>, PathBuf)> {
     let item = checked_item(key, bytes)?;
     let path = match item {
-        // Both first restores and subsequent paired or standalone
-        // deliveries check the complete target set before publishing it.
-        Target::Ink(_)
-            if !framed_for(bytes, Some(*TARGET_READER))
-                || !weft_revisions::ink::tablet_text_compatible(bytes) =>
-        {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, READER_UPDATE));
-        }
         Target::Ink(page) => store.page_path(doc, page),
         _ => store.xochitl_dir.join(doc).join(key),
     };
