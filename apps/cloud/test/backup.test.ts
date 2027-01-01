@@ -75,7 +75,7 @@ test("archive authentication rejects truncation, renaming, corruption and key mi
 });
 
 test("a live DB is not recovery evidence, and a damaged copy never replaces the last good receipt", async () => {
-  await using db=await testDatabase();
+  await using db=await testDatabase({ isolatedCluster: process.env.WEFT_TEST_REUSE_PG === "1" });
   const dir=mkdtempSync("/tmp/weft-evidence-");
   const store=await CloudStore.open(db.url);
   try {

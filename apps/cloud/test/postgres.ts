@@ -9,7 +9,7 @@ const bin = process.env.WEFT_TEST_PG_BIN || (existsSync(join(local, "postgres"))
 let cluster: ReturnType<typeof start> | undefined;
 
 /** Each test process owns one cluster. Each caller gets a fresh, disposable database. */
-function start() {
+function start(keepAlive = false) {
   const dir = mkdtempSync("/tmp/weft-pg-");
   const data = join(dir, "data");
   const command = (program: string, ...args: string[]) => {
@@ -47,20 +47,32 @@ function start() {
   };
   process.once("exit", stop);
   const address = (name: string) => `postgres://weft_trial@localhost/${name}?host=${encodeURIComponent(dir)}`;
-  return { address, stop, refs: 0, admin: postgres(address("postgres"), 2) };
+  return { address, stop, keepAlive, refs: 0, admin: undefined as ReturnType<typeof postgres> | undefined };
 }
 
-export async function testDatabase() {
-  const current = cluster ??= start();
-  const { address, admin } = current;
+export async function testDatabase(options: { isolatedCluster?: boolean } = {}) {
+  // Cluster-level tests use a distinct postmaster, even in the fast fixture
+  // mode. Each caller still gets a freshly created and independently dropped
+  // database; there is never a reused database or production connection.
+  const current = options.isolatedCluster ? start()
+    : cluster ??= start(process.env.WEFT_TEST_REUSE_PG === "1");
+  const { address } = current;
+  const admin = current.admin ??= postgres(address("postgres"), 2);
   current.refs++;
-  // Bun test doesn't emit process "exit" and afterAll may run while a
-  // workspace-level beforeAll still uses its fixture. Track DBs directly.
+  // Bun test doesn't reliably emit process "exit". The existing detached
+  // guard owns cleanup of this exact postmaster if the test worker exits.
+  // Close idle SQL handles so a retained test-only cluster cannot keep the
+  // test process alive. It is never shared across worker processes.
   const release = async () => {
     if (--current.refs) return;
-    cluster = undefined;
+    current.admin = undefined;
+    if (current.keepAlive) {
+      await admin.close({ timeout: 1 });
+      return;
+    }
+    if (current === cluster) cluster = undefined;
     process.off("exit", current.stop);
-    try { await current.admin.close({ timeout: 1 }); } finally { current.stop(); }
+    try { await admin.close({ timeout: 1 }); } finally { current.stop(); }
   };
   const name = "test_" + crypto.randomUUID().replaceAll("-", "");
   try { await admin`CREATE DATABASE ${admin(name)}`; }
