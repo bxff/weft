@@ -61,6 +61,7 @@ pub const HELP: &str =
   install TABLET_BINARY          Install or update the optional tablet helper
   uninstall                      Remove only the optional tablet helper
   screenshot [FILE.png|-]        Capture the tablet's screen as PNG
+  ui INSPECTOR.py PORT ACTION     Native Qt screen controls (explicit debug forward)
   documents [FOLDER_ID]          List native documents as JSON
   export-pdf DOC_ID [FILE.pdf|-]  Export a PDF using the tablet's stock renderer
   tap X Y                        Touch one point
@@ -304,12 +305,48 @@ echo 'Removed the tablet helper.'
     }
 }
 
+fn ui_adapter_arguments(host: &str, args: &[String]) -> Result<Vec<String>> {
+    ensure!(
+        args.len() >= 3,
+        "usage: ui INSPECTOR.py PORT snapshot|find|click|scroll|actions|interactive ..."
+    );
+    let script = Path::new(&args[0]);
+    ensure!(
+        script.is_absolute() && script.file_name().and_then(|name| name.to_str()) == Some("weft_backend.py"),
+        "provide the absolute path to your reviewed paperpro-qemu ui-inspector/weft_backend.py"
+    );
+    let port: u16 = args[1].parse().context("invalid local Qt debugger port")?;
+    ensure!(port != 0, "local Qt debugger port must be nonzero");
+    ensure!(
+        matches!(args[2].as_str(), "snapshot" | "find" | "click" | "scroll" | "actions" | "interactive"),
+        "unsupported native UI command"
+    );
+    let mut call = vec![
+        args[0].clone(), "--host".into(), host.into(), "--local-port".into(), port.to_string(),
+    ];
+    call.extend_from_slice(&args[2..]);
+    Ok(call)
+}
+
 pub async fn run(options: Options, command: &str, args: &[String]) -> Result<()> {
     ensure!(
         valid_destination(&options.host) && options.wait >= Duration::from_secs(1),
         "a valid SSH alias and a wait of at least one second are required"
     );
     geometry::rotation(&options.rotation)?;
+    if command == "ui" {
+        ensure!(
+            matches!(options.rotation.as_str(), "auto" | "0"),
+            "native Qt UI currently supports portrait only"
+        );
+        let call = ui_adapter_arguments(&options.host, args)?;
+        ensure!(Path::new(&call[0]).is_file(), "native Qt inspector script not found");
+        options.check_route().await?;
+        // An explicit, already-authenticated loopback forward is a prerequisite.
+        // Do not enable the debugger, wake the tablet or install any dependency.
+        // Replace this local process so streaming JSON and exit status stay intact.
+        return Err(std::process::Command::new("python3").args(call).exec().into());
+    }
     match command {
         "doctor" | "sleep" | "status" | "orientation" | "display-state" | "power-log"
         | "uninstall" => {
@@ -456,4 +493,38 @@ fn validate_pdf(file: &mut File) -> Result<()> {
         "tablet returned an incomplete PDF"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod native_ui_arguments_tests {
+    use super::ui_adapter_arguments;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn forwards_explicit_host_port_and_literal_arguments() {
+        let call = ui_adapter_arguments("my-tablet", &args(&[
+            "/tmp/my inspector/weft_backend.py", "3768", "find", "--label", "Quick sheets",
+        ])).unwrap();
+        assert_eq!(call, args(&[
+            "/tmp/my inspector/weft_backend.py", "--host", "my-tablet", "--local-port",
+            "3768", "find", "--label", "Quick sheets",
+        ]));
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_adapter_arguments() {
+        for invalid in [
+            args(&[]),
+            args(&["weft_backend.py", "3768", "snapshot"]),
+            args(&["/tmp/other.py", "3768", "snapshot"]),
+            args(&["/tmp/weft_backend.py", "0", "snapshot"]),
+            args(&["/tmp/weft_backend.py", "65536", "snapshot"]),
+            args(&["/tmp/weft_backend.py", "3768", "shell"]),
+        ] {
+            assert!(ui_adapter_arguments("my-tablet", &invalid).is_err());
+        }
+    }
 }
