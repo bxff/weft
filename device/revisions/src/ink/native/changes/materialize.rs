@@ -387,25 +387,27 @@ impl<'a> Context<'a> {
         let attached = scene.attached(scene.layers.keys().copied())?;
         let raw = scene.write(table, table, 0)?;
         if let Some(out) = runs {
-            *out = emitted_runs(&scene, table, &attached);
+            *out = emitted_runs(&scene, table, &attached, raw.len());
         }
         Some(raw)
     }
 }
 
-// The ordinary writer emitted these exact typed items after the native
-// validation above. Only keep simple ranges. Unknown records, anchors,
-// overlapping erase lists and exceptional layouts take the normal reader.
-fn emitted_runs(scene: &Page, table: &Table, attached: &HashMap<Key, bool>) -> Option<Vec<PenRun>> {
-    require(
-        !scene.opaque_bytes()
-            && scene.unbound.is_empty()
-            && !scene
-                .layers
-                .values()
-                .any(|node| node.target(0x7c).is_some()),
-    )?;
+// Only prove the complete set of live IDs and direct parents. Anchors
+// affect geometry, which still needs binding_lines for layout comparisons.
+// valid_ranges(Display) has already checked compact erases, including the
+// legacy projection repair that changes links but never pen membership.
+fn emitted_runs(
+    scene: &Page,
+    table: &Table,
+    attached: &HashMap<Key, bool>,
+    page_bytes: usize,
+) -> Option<Vec<PenRun>> {
+    require(!scene.opaque_bytes() && scene.unbound.is_empty())?;
     let portable = |(slot, clock): Key| Some((uuid(*table.get(&slot)?), clock));
+    // Keep the small-page allowance. Larger proofs share a budget of one
+    // eighth of the cached page, including the vector's spare capacity.
+    let limit = (page_bytes / (8 * size_of::<PenRun>())).max(64);
     let mut out: Vec<PenRun> = Vec::new();
     let mut count = 0;
     for &record in &scene.order {
@@ -415,11 +417,11 @@ fn emitted_runs(scene: &Page, table: &Table, attached: &HashMap<Key, bool>) -> O
         let Record::Item(key) = record else { continue };
         let item = &scene.items[&key];
         count += 1;
-        require(key == item.links.id && key.1.checked_add(1)? == item.end())?;
+        require(key == item.links.id)?;
         if !matches!(item.value, Value::Line(..)) || key.0 == 0 {
             continue;
         }
-        require(attached.get(&item.parent) == Some(&true))?;
+        require(item.links.deleted == 0 && attached.get(&item.parent) == Some(&true))?;
         let id = portable(key)?;
         let parent = portable(item.parent)?;
         if let Some(prev) = out.last_mut() {
@@ -428,8 +430,10 @@ fn emitted_runs(scene: &Page, table: &Table, attached: &HashMap<Key, bool>) -> O
                 continue;
             }
         }
-        // Bound disposable evidence even on a heavily fragmented page.
-        require(out.len() < 64)?;
+        require(out.len() < limit)?;
+        if out.len() == out.capacity() && out.len() > limit / 2 {
+            out.try_reserve_exact(limit - out.len()).ok()?;
+        }
         out.push(PenRun {
             first: id,
             last: id,

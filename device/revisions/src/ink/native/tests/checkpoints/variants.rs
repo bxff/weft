@@ -65,14 +65,20 @@ mod emitted_runs {
         base: Option<&NativeCheckpoint>,
         edits: &[&NativeChange],
     ) -> (NativeCheckpoint, Option<BTreeMap<Portable, Portable>>) {
+        PEN_READS.set(0);
         let expected = apply_borrowed(base, edits).expect("valid control selection");
+        let reads = PEN_READS.replace(0);
         let (actual, runs) = apply_with_runs(base, edits).expect("lost valid selection");
+        assert_eq!(PEN_READS.get(), reads, "ownership decoded another page");
         assert_eq!(expected, actual);
         assert_eq!(expected.delivery_bytes(), actual.delivery_bytes());
         let Some(runs) = runs else {
             return (actual, None);
         };
         assert_eq!(actual.delivery_bytes().as_ref(), actual.page());
+        assert!(runs.windows(2).all(|pair| pair[0].last < pair[1].first));
+        let budget = actual.page().len() / (8 * size_of::<crate::ink::PenRun>());
+        assert!(runs.capacity() <= budget.max(64));
         let mut found = BTreeMap::new();
         let live = binding_lines(actual.page(), false)
             .expect("proof on an unreadable selection")
@@ -97,6 +103,66 @@ mod emitted_runs {
         }
         assert_eq!(found, live, "missing pen or truncated certificate");
         (actual, Some(found))
+    }
+
+    #[test]
+    fn mako_paste_proves_old_anchored_pens_and_new_layer_pens_together() {
+        let raw = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/mako-p1.rm"
+        ));
+        // Compare layout across an author remap using the edit projection.
+        // compare() still verifies every emitted owner against binding_lines.
+        let old = edit_lines(raw).unwrap();
+        assert_eq!(old.len(), 3287);
+        assert!(old.values().any(|(_, _, anchor)| anchor.is_some()));
+        let seed = initial(raw);
+        let mut page = Writer {
+            data: raw.to_vec(),
+            ..Default::default()
+        };
+        // The paste follows the implicit tail of the last compact erase
+        // on Layer 1. The new writer sorts before both original authors.
+        add_authors(&mut page.data, vec![(3, [7; 16])]).unwrap();
+        let mut left = (1, 54_691);
+        for clock in 54_776..54_798 {
+            stroke(&mut page, (3, clock), left, 0, false);
+            left = (3, clock);
+        }
+        let edit = native_changes(Some(raw), &page.data).unwrap();
+        let (cp, proof) = compare(None, &[&seed, &edit]);
+        let proof = proof.expect("full binding reparse for unmodified Mako plus paste");
+        assert_eq!(proof.len(), old.len() + 22);
+        for clock in 54_776..54_798 {
+            assert_eq!(proof[&([7; 16], clock)], ([0; 16], 11));
+        }
+        let current = edit_lines(cp.page()).unwrap();
+        assert!(old.iter().all(|(id, pen)| current.get(id) == Some(pen)));
+    }
+
+    #[test]
+    fn compact_erase_leaves_another_writers_same_clocks_live() {
+        let mut w = page(2);
+        Item {
+            header: [0, 0, 2, 5],
+            parent: (0, 11),
+            links: Links {
+                id: (1, 14),
+                left: END,
+                right: END,
+                deleted: 1_000_000_000,
+            },
+            value: Value::Empty,
+        }
+        .write(&mut w);
+        stroke(&mut w, (1, 1_000_000_014), (1, 1_000_000_013), 0, false);
+        stroke(&mut w, (2, 14), END, 0, false);
+        let (_, proof) = compare(None, &[&initial(&w.data)]);
+        let proof = proof.unwrap();
+        assert_eq!(proof.len(), 2);
+        assert!(proof.contains_key(&([2; 16], 14)));
+        assert!(proof.contains_key(&([1; 16], 1_000_000_014)));
+        assert!(!proof.contains_key(&([1; 16], 14)));
     }
 
     #[test]
@@ -281,6 +347,20 @@ mod emitted_runs {
                 assert_eq!(proof.is_some(), i == 63);
             }
         }
+
+        // A large contiguous prefix permits more than 64 runs, but the
+        // final allocation must not double past the actual page budget.
+        let mut w = super::page(2);
+        let mut left = END;
+        for i in 0_u64..640 {
+            let id = (2, 14 + i + i.saturating_sub(511));
+            stroke(&mut w, id, left, 0, false);
+            left = id;
+            if i == 575 || i == 639 {
+                let (_, proof) = compare(None, &[&initial(&w.data)]);
+                assert_eq!(proof.is_some(), i == 575);
+            }
+        }
     }
 
     #[test]
@@ -368,10 +448,14 @@ mod emitted_runs {
             .unwrap()
             .values()
             .all(|(_, _, anchor)| anchor.is_some()));
-        assert!(
-            proof.is_none(),
-            "an anchored layer requires its text layout"
-        );
+        assert_eq!(proof.unwrap()[&([1; 16], 21)], ([0; 16], 11));
+        // The normal layer parser still has to accept every anchor field.
+        let layer = scene.layers.get_mut(&(0, 11)).unwrap();
+        layer.fields.get_mut(&0x8c).unwrap().value = Field::Raw(&[0x21, 3]);
+        w.data = scene.write(&table, &table, 0).unwrap();
+        stroke(&mut w, (1, 21), END, 0, false);
+        assert!(native_changes(None, &w.data).is_none());
+        assert!(binding_lines(&w.data, false).is_none());
     }
 }
 
