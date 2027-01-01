@@ -5,6 +5,8 @@ use crate::codec::{read_block, write_var, HEADER};
 use crate::Journal;
 use serde_json::{json, Value};
 
+mod paired;
+
 const MAKO: &[u8] = include_bytes!("../../../../../fixtures/mako-p1.rm");
 const SHEET: &str = "11111111-1111-4111-8111-111111111111/overlay";
 const AUTHOR: [u8; 16] = [7; 16];
@@ -18,6 +20,14 @@ fn paste(log: &mut Log, index: u64) -> R<Package> {
 }
 
 fn paste_on(log: &mut Log, key: &str, index: u64) -> R<Package> {
+    let (page, sheet) = proposal(log, key, index)?;
+    save(
+        log,
+        &[(key, &page), (&key.replace("/ink", "/overlay"), &sheet)],
+    )
+}
+
+fn proposal(log: &Log, key: &str, index: u64) -> R<(Vec<u8>, Vec<u8>)> {
     let overlay = key.replace("/ink", "/overlay");
     let mut page = log.read("", key, |_| Err(MISSING))?.unwrap();
     let mut sheet: Value = log
@@ -72,10 +82,54 @@ fn paste_on(log: &mut Log, key: &str, index: u64) -> R<Package> {
         "x":1,"y":index,"rotation":0,"version":{"actor":"writer","ts":index+1},
         "state":"live","renderRevision":"a","rendered":rendered
     }));
-    save(
-        log,
-        &[(key, &page), (&overlay, sheet.to_string().as_bytes())],
-    )
+    Ok((page, sheet.to_string().into_bytes()))
+}
+
+fn next_edit(log: &Log, index: u64) -> R<Batch> {
+    let (page, sheet) = proposal(log, EDITED, index)?;
+    let mut edit = Batch::default();
+    for (key, after) in [(EDITED, page), (SHEET, sheet)] {
+        edit.put(
+            key.into(),
+            log.read("", key, |_| Err(MISSING))?,
+            Some(after),
+        )?;
+    }
+    Ok(edit)
+}
+
+#[test]
+fn a_new_drawing_is_signed_from_its_new_pens_only() -> R<()> {
+    let mut log = Log::new(Vault::new(&[1; 16], &[2; 32])?);
+    save(&mut log, &[(EDITED, MAKO)])?;
+    paste(&mut log, 0)?;
+    for i in 1..=2 {
+        let mut batch = next_edit(&log, i)?;
+        // An older writer puts the pens at EOF. The current writer inserts
+        // them at the physical layer boundary used by the signed reader.
+        if i == 2 {
+            let mut writer = log.clone();
+            paste(&mut writer, i)?;
+            batch.entries.get_mut(EDITED).unwrap().1 = Some(full(&writer).page().to_vec());
+        }
+        let ctx = WriteContext::new(&[7; 32], i + 2, log.clock(), i + 2, 0);
+        ink::PEN_READS.set(0);
+        ink::LINE_PROJECTIONS.set(0);
+        let packet = log.prepare(ctx, "edit", batch.clone())?;
+        let reads = ink::PEN_READS.get();
+        let projected = ink::LINE_PROJECTIONS.get();
+        let mut control = log.clone();
+        control.cache.get_mut().get_mut(EDITED).unwrap().emitted = None;
+        ink::PEN_READS.set(0);
+        let ordinary = control.prepare(ctx, "edit", batch)?;
+        assert!(ink::PEN_READS.get() > 3_287);
+        let body = |p: &Package| wire::encode(&p.save.open(&log.vault, &p.objects)?.1);
+        assert_eq!(body(&packet)?, body(&ordinary)?);
+        assert!(log.receive(&packet.save, &packet.objects)?);
+        check(&log, &full(&log), 0..i + 1)?;
+        assert_eq!((reads, projected), (22, 0));
+    }
+    Ok(())
 }
 
 // Replay every signed contribution without consulting the current projection.

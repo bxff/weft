@@ -1212,6 +1212,42 @@ pub(super) fn reconcile_sheets(
     }
 }
 
+/// A pen insertion cannot affect earlier, unanchored ink. Verify every
+/// proposed claim and require the existing shapes to be carried forward
+/// unchanged. All moves, partial erases and native bindings still go
+/// through project, including same-version redraws.
+pub(super) fn appended_sheet(
+    prior: &[u8],
+    edited: &[u8],
+    old: crate::ink::PenRun,
+    added: crate::ink::PenRun,
+) -> Option<Reconciled> {
+    let original = Overlay::read(Some(prior))?;
+    let next = Overlay::read(Some(edited))?;
+    if original.tombstones != next.tombstones {
+        return None;
+    }
+    let mut existing: HashMap<_, _> = original.shapes.iter().map(|s| (&s.id, s)).collect();
+    for shape in &next.shapes {
+        if shape.has_native_placements() {
+            return None;
+        }
+        shape.arrow_links(|_| Some(()))?;
+        let run = if let Some(source) = existing.remove(&shape.id) {
+            if source.data != shape.data || source.props.get() != shape.props.get() {
+                return None;
+            }
+            old
+        } else {
+            added
+        };
+        shape.projections(|id| run.first <= id && id <= run.last)?;
+    }
+    existing
+        .is_empty()
+        .then_some(Reconciled::Original(original, next))
+}
+
 // A gesture can erase native ink and edit a different browser object.
 // Follow inherited strokes through the native edit. New browser drawings
 // already refer to the result and must have distinct, live strokes there.

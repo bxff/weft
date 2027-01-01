@@ -160,9 +160,35 @@ impl Log {
             else {
                 continue;
             };
-            let ordinary;
-            let (before, merged) = if let Some(checked) = &retired {
-                (checked.before.as_slice(), &checked.next)
+            let appended = || {
+                if !current_view
+                    || prior != Some(current.as_slice())
+                    || batch.held_ink.contains_key(key)
+                {
+                    return None;
+                }
+                let cache = self.cache.borrow();
+                let row = cache.get(key)?;
+                let delta::Cached::Page(selected) = &row.value else {
+                    return None;
+                };
+                if selected.page() != before {
+                    return None;
+                }
+                let (edit, old, added) = row.emitted.as_ref()?.capture_pens(before, after)?;
+                let sheet = crate::overlay::appended_sheet(&current, edited?, old, added)?;
+                Some((edit, sheet))
+            };
+            let reconciled = if let Some((edit, sheet)) = appended() {
+                batch.captured_ink.insert(key.clone(), Change::Native(edit));
+                Some(sheet)
+            } else if let Some(checked) = &retired {
+                crate::overlay::reconcile_sheets(
+                    &checked.before,
+                    checked.next.page(),
+                    &current,
+                    edited,
+                )
             } else {
                 let Some(old) = ink::native_changes(None, before) else {
                     continue;
@@ -179,10 +205,9 @@ impl Log {
                 if !batch.held_ink.contains_key(key) {
                     batch.captured_ink.insert(key.clone(), Change::Native(edit));
                 }
-                ordinary = merged;
-                (before.as_slice(), &ordinary)
+                crate::overlay::reconcile_sheets(before, merged.page(), &current, edited)
             };
-            match crate::overlay::reconcile_sheets(before, merged.page(), &current, edited) {
+            match reconciled {
                 Some(Reconciled::Original(old, next))
                     if current_view
                         && !batch.held_ink.contains_key(key)

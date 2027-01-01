@@ -20,6 +20,7 @@ struct Tail {
     prefix: usize,
     offset: usize,
     remaining: usize,
+    plain: bool,
 }
 
 impl Tail {
@@ -66,6 +67,18 @@ impl Tail {
         let id = (uuid(*table.get(&last.0)?), clock);
         let run = runs.partition_point(|r| r.last < id);
         require(runs.get(run)?.last == id && runs[run].parent == (SYSTEM, parent.1))?;
+        // Re-observing a file must not borrow a hidden move or a text
+        // layout from the checkpoint. Only ordinary pens on the unanchored
+        // parent can prove their display from this interval alone.
+        let plain = page
+            .layers
+            .get(&parent)
+            .is_some_and(|layer| layer.target(0x7c).is_none())
+            && (runs[run].first.1..=clock).all(|n| {
+                let id = (last.0, n);
+                matches!(page.items.get(&id).map(|item|item.value),
+                    Some(Value::Line(_, time, None)) if time == id)
+            });
 
         // Read frame lengths only, once. Confirm the actual boundary in
         // the encoding, including any counters, root text and registries.
@@ -94,6 +107,7 @@ impl Tail {
             prefix,
             offset: raw.len() - body.len(),
             remaining: MAX_RECORDS.checked_sub(page.record_count())?,
+            plain,
         })
     }
 }
@@ -117,6 +131,63 @@ impl Emission {
 
     pub(crate) fn can_extend(&self) -> bool {
         self.tail.is_some()
+    }
+
+    /// The current page is already decoded. Prove that the proposal is
+    /// exactly that page with consecutive pens inserted, either in layer
+    /// order or at EOF. No ID, parent, erase, placement or text can change
+    /// in the existing bytes. This is the same dictionary, migration and
+    /// new frames that observe would emit, with no deletion witnesses.
+    pub(crate) fn capture_pens(
+        &self,
+        before: &[u8],
+        after: &[u8],
+    ) -> Option<(NativeChange, PenRun, PenRun)> {
+        let tail = self.tail.as_ref()?;
+        require(tail.plain && after.len() > before.len() && after.len() <= MAX_BYTES)?;
+        let (left, right) = before.split_at_checked(tail.offset)?;
+        let rest = after.strip_prefix(left)?;
+        let data = rest
+            .strip_suffix(right)
+            .or_else(|| rest.strip_prefix(right))?;
+        let mut frames = data;
+        let mut clock = tail.last.1;
+        while !frames.is_empty() {
+            read_block(&mut frames)?;
+            clock = clock.checked_add(1)?;
+        }
+        require(clock < LIMIT && clock - tail.last.1 <= tail.remaining as u64)?;
+        let prefix = &before[..tail.prefix];
+        let table = authors(prefix)?;
+        let mut prior = tail.last;
+        let mut out = Writer::default();
+        append_run(
+            data,
+            &Slots::new(&table, &table)?,
+            tail.parent,
+            clock,
+            &mut prior,
+            &mut out,
+        )?;
+        require(out.data == data)?;
+        let edit = NativeChange {
+            rules: RULES,
+            initial: false,
+            records: Records {
+                bytes: [prefix, data].concat(),
+                evidence: Evidence {
+                    clock,
+                    ..Default::default()
+                },
+            },
+        };
+        let old = self.runs[tail.run];
+        let added = PenRun {
+            first: (old.last.0, old.last.1 + 1),
+            last: (old.last.0, clock),
+            parent: old.parent,
+        };
+        Some((edit, old, added))
     }
 
     // The caller supplies the same unprojected checkpoint and exactly one
