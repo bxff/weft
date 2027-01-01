@@ -10,6 +10,10 @@ on:
         description: Pull request number
         required: true
         type: number
+      reviewed_baseline_sha:
+        description: Optional explicitly reviewed baseline commit (otherwise current PR base)
+        required: false
+        type: string
       sanitized_report:
         description: Strictly sanitized local benchmark summary JSON
         required: true
@@ -25,13 +29,16 @@ concurrency:
 
 jobs:
   report:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: >
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.actor == github.repository_owner || contains(fromJSON(vars.MAKO_PERF_MAINTAINERS || '[]'), github.actor)) &&
+      (github.triggering_actor == github.repository_owner || contains(fromJSON(vars.MAKO_PERF_MAINTAINERS || '[]'), github.triggering_actor))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Validate sanitized report and create or update one sticky comment
         env:
@@ -39,4 +46,8 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number }}
           SANITIZED_REPORT: ${{ inputs.sanitized_report }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          MAINTAINERS: ${{ vars.MAKO_PERF_MAINTAINERS || '[]' }}
+          REVIEWED_BASELINE_SHA: ${{ inputs.reviewed_baseline_sha }}
         run: python3 scripts/ci-perf/publish_mako_report.py

@@ -8,8 +8,7 @@ Only the strict aggregate contract in `mako_report.py` may be published.
 The pinned tracked fixture is Mako P1 git blob
 `726681bff5560a839969e3c499d55a13a98be3f8`. The mixed workload is
 two rounds of 16 actual named operations (32 measured samples, separate seed).
-The label-only plan contains 16 positions; its original first position is the
-unmeasured seed, leaving 15 measured samples. Partial or filtered workloads
+The published label-only plan includes all 16 positions (first new-author paste plus 15 subsequent pastes), even though its runner's handshake list uses `plan.slice(1)`. The first paste and subsequent warm distribution are also reported separately. Partial or filtered workloads
 cannot pass as a full result. The reducer must preserve actual trusted input
 arrival, event-derived D-Bus timestamps and verified clock uncertainty;
 upper-bound software emulation observations are explicitly labeled.

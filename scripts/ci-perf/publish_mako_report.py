@@ -4,7 +4,7 @@ import json
 import os
 import re
 import urllib.request
-from mako_report import MARKER, render, validate_envelope
+from mako_report import COMMIT, MARKER, render, validate_envelope
 
 BOT='github-actions[bot]'
 
@@ -14,11 +14,12 @@ def matching_comment(comments):
     if len(matches)>1:raise ValueError('multiple owned sticky reports; refusing to overwrite ambiguously')
     return matches[0] if matches else None
 
-def publish(api, pr, report, hosted_link):
+def publish(api, pr, report, hosted_link, reviewed_baseline=None):
     validate_envelope(report)
     current=api('GET',f'/pulls/{pr}')
     if current.get('state')!='open':raise ValueError('PR is closed; report not published')
-    body=render(report,current['head']['sha'])
+    base=current['base']['sha']
+    body=render(report,current['head']['sha'],base_sha=base,reviewed_baseline=reviewed_baseline)
     if hosted_link:body+='\n\n[Hosted summary publication run]('+hosted_link+')'
     pages=[]
     for page in range(1,101):
@@ -41,6 +42,15 @@ def main():
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo):raise ValueError('invalid repository')
     if os.environ['GITHUB_REF']!=f'refs/heads/{os.environ["DEFAULT_BRANCH"]}':
         raise ValueError('reporter must execute on trusted default branch')
+    owner=os.environ['REPOSITORY_OWNER']
+    maintainers=json.loads(os.environ.get('MAINTAINERS','[]'))
+    if not isinstance(maintainers,list) or any(not isinstance(x,str) or not re.fullmatch(r'[A-Za-z0-9-]+',x) for x in maintainers):
+        raise ValueError('invalid repository maintainer allowlist')
+    approved=set([owner,*maintainers])
+    if os.environ['GITHUB_ACTOR'] not in approved or os.environ['TRIGGERING_ACTOR'] not in approved:
+        raise ValueError('only trusted repository owner/maintainer can publish performance data')
+    reviewed=os.environ.get('REVIEWED_BASELINE_SHA') or None
+    if reviewed is not None and not COMMIT.fullmatch(reviewed):raise ValueError('invalid explicit reviewed baseline SHA')
     pr=int(os.environ['PR_NUMBER']);run=int(os.environ['GITHUB_RUN_ID'])
     if pr<1 or run<1:raise ValueError('invalid PR/run identity')
     report=json.loads(os.environ['SANITIZED_REPORT'])
@@ -52,6 +62,6 @@ def main():
             headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json',
                      'Content-Type':'application/json','X-GitHub-Api-Version':'2022-11-28'})
         with urllib.request.urlopen(req,timeout=30) as r:return json.load(r)
-    print('Sticky Mako report:',publish(api,pr,report,f'https://github.com/{repo}/actions/runs/{run}'))
+    print('Sticky Mako report:',publish(api,pr,report,f'https://github.com/{repo}/actions/runs/{run}',reviewed))
 
 if __name__=='__main__':main()
