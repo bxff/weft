@@ -1227,40 +1227,59 @@ pub(super) fn reconcile_sheets(
     }
 }
 
-/// A pen insertion cannot affect earlier, unanchored ink. Verify every
-/// proposed claim and require the existing shapes to be carried forward
-/// unchanged. All moves, partial erases and native bindings still go
-/// through project, including same-version redraws.
-pub(super) fn appended_sheet(
+/// An unmodified claim must still be live in the same unanchored layer.
+/// A complete redraw needs both a fresh version and fresh pens. A partial
+/// erase, a moved native pen or a retained placement still needs project.
+pub(super) fn pen_sheet(
     prior: &[u8],
     edited: &[u8],
-    old: crate::ink::PenRun,
-    added: crate::ink::PenRun,
+    pens: &crate::ink::PenEdit<'_>,
 ) -> Option<Reconciled> {
     let original = Overlay::read(Some(prior))?;
     let next = Overlay::read(Some(edited))?;
-    if original.tombstones != next.tombstones {
-        return None;
-    }
     let mut existing: HashMap<_, _> = original.shapes.iter().map(|s| (&s.id, s)).collect();
+    let fully_erased = |source: &Shape| {
+        let mut erased = false;
+        source.projections(|id| {
+            erased = true;
+            pens.retired(id)
+        })?;
+        erased.then_some(())
+    };
     for shape in &next.shapes {
         if shape.has_native_placements() {
             return None;
         }
         shape.arrow_links(|_| Some(()))?;
-        let run = if let Some(source) = existing.remove(&shape.id) {
-            if source.data != shape.data || source.props.get() != shape.props.get() {
+        if let Some(source) = existing.remove(&shape.id) {
+            if source.data == shape.data && source.props.get() == shape.props.get() {
+                shape.projections(|id| pens.kept(id))?;
+                continue;
+            }
+            if source.data["version"] == shape.data["version"] {
                 return None;
             }
-            old
-        } else {
-            added
-        };
-        shape.projections(|id| run.first <= id && id <= run.last)?;
+            fully_erased(source)?;
+        }
+        shape.projections(|id| pens.added(id))?;
     }
-    existing
-        .is_empty()
-        .then_some(Reconciled::Original(original, next))
+    for source in existing.values() {
+        fully_erased(source)?;
+    }
+    // Preserve the usual lifetime checks in Update::capture_validated.
+    // Only a fully erased row can introduce a new deletion stamp here.
+    if !original
+        .tombstones
+        .iter()
+        .all(|(id, stamp)| next.tombstones.get(id) == Some(stamp))
+        || !next
+            .tombstones
+            .keys()
+            .all(|id| original.tombstones.contains_key(id) || existing.contains_key(id))
+    {
+        return None;
+    }
+    Some(Reconciled::Original(original, next))
 }
 
 // A gesture can erase native ink and edit a different browser object.

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 
 mod extension;
-pub(crate) use extension::Emission;
+pub(crate) use extension::{Emission, PenEdit};
 mod items;
 mod motion;
 pub(crate) use motion::{Series, Shift, Trace, Translation};

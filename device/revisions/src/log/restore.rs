@@ -160,7 +160,7 @@ impl Log {
             else {
                 continue;
             };
-            let appended = || {
+            let pen_edit = || {
                 if !current_view
                     || prior != Some(current.as_slice())
                     || batch.held_ink.contains_key(key)
@@ -175,11 +175,11 @@ impl Log {
                 if selected.page() != before {
                     return None;
                 }
-                let (edit, old, added) = row.emitted.as_ref()?.capture_pens(before, after)?;
-                let sheet = crate::overlay::appended_sheet(&current, edited?, old, added)?;
+                let (edit, pens) = row.emitted.as_ref()?.capture_pens(before, after)?;
+                let sheet = crate::overlay::pen_sheet(&current, edited?, &pens)?;
                 Some((edit, sheet))
             };
-            let reconciled = if let Some((edit, sheet)) = appended() {
+            let reconciled = if let Some((edit, sheet)) = pen_edit() {
                 batch.captured_ink.insert(key.clone(), Change::Native(edit));
                 Some(sheet)
             } else if let Some(checked) = &retired {

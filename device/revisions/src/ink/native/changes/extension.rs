@@ -26,6 +26,45 @@ struct Tail {
     fresh: Option<(u64, usize)>,
 }
 
+/// Local proof for exactly the two pages being compared. A hole in an
+/// earlier pen run is not evidence that its old owner survived this edit.
+pub(crate) struct PenEdit<'a> {
+    earlier: &'a [PenRun],
+    retired: Vec<Portable>,
+    last: Portable,
+    clock: u64,
+}
+
+impl PenEdit<'_> {
+    pub(crate) fn kept(&self, id: Portable) -> bool {
+        let at = self.earlier.partition_point(|r| r.last < id);
+        self.earlier.get(at).is_some_and(|r| r.first <= id) && !self.retired(id)
+    }
+
+    pub(crate) fn added(&self, id: Portable) -> bool {
+        id.0 == self.last.0 && self.last.1 < id.1 && id.1 <= self.clock
+    }
+
+    pub(crate) fn retired(&self, id: Portable) -> bool {
+        self.retired.binary_search(&id).is_ok()
+    }
+}
+
+// Author, sequence and unchanged bytes come from the verified layer.
+// An erase never borrows a hidden move, an older tomb or a group.
+fn erase_pen(
+    frame: crate::codec::Block<'_>,
+    slots: &Slots,
+    id: Key,
+    out: &mut Writer,
+) -> Option<Links> {
+    let (item, _) = Item::read(frame.header, frame.payload, slots)?;
+    require(item.links.id == id && matches!(item.value, Value::Line(_, time, None) if time == id))?;
+    let tomb = item.erase(frame.header);
+    tomb.write(out);
+    Some(tomb.links)
+}
+
 impl Tail {
     /// An observed single-pen erase retains its insertion links. Compare
     /// against the actual previous items, never an inferred erase range.
@@ -70,14 +109,9 @@ impl Tail {
             let frame = read_block(&mut old)?;
             let id = (self.last.0, n);
             if let Some((header, links)) = retired.remove(&id) {
-                let (item, _) = Item::read(frame.header, frame.payload, slots)?;
-                let tomb = item.erase(frame.header);
                 require(
-                    header == frame.header
-                        && tomb.links == links
-                        && matches!(item.value, Value::Line(_, time, None) if time == id),
+                    header == frame.header && erase_pen(frame, slots, id, &mut revised)? == links,
                 )?;
-                tomb.write(&mut revised);
                 removed.push(id);
             } else {
                 revised
@@ -276,66 +310,84 @@ impl Emission {
         self.tail.is_some()
     }
 
-    /// The current page is already decoded. Prove that the proposal is
-    /// exactly that page with consecutive pens inserted, either in layer
-    /// order or at EOF. No ID, parent, erase, placement or text can change
-    /// in the existing bytes. This is the same dictionary, migration and
-    /// new frames that observe would emit, with no deletion witnesses.
+    /// Observe changes in the same order as a complete file comparison.
+    /// Only explicit, exact erasures of this session's pens and a consecutive
+    /// append may differ. The dictionary, migration and every other byte,
+    /// including the following layers, must match the selected signed page.
     pub(crate) fn capture_pens(
         &self,
         before: &[u8],
         after: &[u8],
-    ) -> Option<(NativeChange, PenRun, PenRun)> {
+    ) -> Option<(NativeChange, PenEdit<'_>)> {
         let tail = self.tail.as_ref()?;
-        require(
-            tail.plain
-                && self.runs[tail.run].last.1 == tail.last.1
-                && after.len() > before.len()
-                && after.len() <= MAX_BYTES,
-        )?;
+        require(tail.plain && after.len() <= MAX_BYTES)?;
+        let prefix = before.get(..tail.prefix)?;
+        let table = authors(prefix)?;
+        let slots = Slots::new(&table, &table)?;
+        let last = (self.runs[tail.run].last.0, tail.last.1);
+        let mut retired = Vec::new();
+        let mut out = Writer::default();
         let (left, right) = before.split_at_checked(tail.offset)?;
-        let rest = after.strip_prefix(left)?;
+        let rest = if let Some(rest) = after.strip_prefix(left) {
+            rest
+        } else {
+            // Match existing recent frames one for one. Do not treat an
+            // absent frame or a new successor as proof of an erasure.
+            let (floor, start) = tail.fresh?;
+            let mut old = left.get(start..)?;
+            let mut next = after.strip_prefix(&left[..start])?;
+            for n in floor + 1..=last.1 {
+                let frame = read_block(&mut old)?;
+                let original = next;
+                if frame != read_block(&mut next)? {
+                    let off = out.data.len();
+                    erase_pen(frame, &slots, (tail.last.0, n), &mut out)?;
+                    require(out.data[off..] == original[..original.len() - next.len()])?;
+                    retired.push((last.0, n));
+                }
+            }
+            require(old.is_empty())?;
+            next
+        };
         let data = rest
             .strip_suffix(right)
             .or_else(|| rest.strip_prefix(right))?;
         let mut frames = data;
-        let mut clock = tail.last.1;
+        let mut clock = last.1;
         while !frames.is_empty() {
             read_block(&mut frames)?;
             clock = clock.checked_add(1)?;
         }
-        require(clock < LIMIT && clock - tail.last.1 <= tail.remaining as u64)?;
-        let prefix = &before[..tail.prefix];
-        let table = authors(prefix)?;
+        require(clock < LIMIT && clock - last.1 <= tail.remaining as u64)?;
+        let start = out.data.len();
         let mut prior = tail.last;
-        let mut out = Writer::default();
-        append_run(
-            data,
-            &Slots::new(&table, &table)?,
-            tail.parent,
-            clock,
-            &mut prior,
-            &mut out,
+        append_run(data, &slots, tail.parent, clock, &mut prior, &mut out)?;
+        require(
+            !out.data.is_empty()
+                && &out.data[start..] == data
+                && prefix.len() + out.data.len() <= MAX_BYTES,
         )?;
-        require(out.data == data)?;
         let edit = NativeChange {
             rules: RULES,
             initial: false,
             records: Records {
-                bytes: [prefix, data].concat(),
+                bytes: [prefix, &out.data].concat(),
                 evidence: Evidence {
                     clock,
                     ..Default::default()
                 },
             },
         };
-        let old = self.runs[tail.run];
-        let added = PenRun {
-            first: (old.last.0, old.last.1 + 1),
-            last: (old.last.0, clock),
-            parent: old.parent,
-        };
-        Some((edit, old, added))
+        let end = self.runs.partition_point(|p| p.first <= last);
+        Some((
+            edit,
+            PenEdit {
+                earlier: &self.runs[tail.run..end],
+                retired,
+                last,
+                clock,
+            },
+        ))
     }
 
     // The caller supplies the same unprojected checkpoint and exactly one

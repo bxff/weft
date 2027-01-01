@@ -1,5 +1,7 @@
 use super::*;
-use crate::overlay::appended_sheet;
+use crate::overlay::pen_sheet;
+
+mod negative;
 
 fn second_paste() -> R<(Log, Batch)> {
     let mut log = Log::new(Vault::new(&[1; 16], &[2; 32])?);
@@ -74,7 +76,8 @@ fn both_file_layouts_require_every_old_byte_and_only_consecutive_new_pens() -> R
 fn paired_sheet_requires_old_rows_and_distinct_claims_in_their_own_runs() -> R<()> {
     let (log, batch) = second_paste()?;
     let (before, after) = &batch.entries[EDITED];
-    let (_, old, added) = log.cache.borrow()[EDITED]
+    let cache = log.cache.borrow();
+    let (_, pens) = cache[EDITED]
         .emitted
         .as_ref()
         .unwrap()
@@ -83,7 +86,7 @@ fn paired_sheet_requires_old_rows_and_distinct_claims_in_their_own_runs() -> R<(
     let (prior, edited) = &batch.entries[SHEET];
     let prior = prior.as_deref().unwrap();
     let edited = edited.as_deref().unwrap();
-    assert!(appended_sheet(prior, edited, old, added).is_some());
+    assert!(pen_sheet(prior, edited, &pens).is_some());
     for case in [
         "version",
         "pose",
@@ -124,7 +127,7 @@ fn paired_sheet_requires_old_rows_and_distinct_claims_in_their_own_runs() -> R<(
             _ => unreachable!(),
         }
         assert!(
-            appended_sheet(prior, page.to_string().as_bytes(), old, added).is_none(),
+            pen_sheet(prior, page.to_string().as_bytes(), &pens).is_none(),
             "{case}"
         );
     }
@@ -169,5 +172,81 @@ fn wrong_declared_layer_is_signed_identically_but_cannot_release_the_overlay() -
         assert!(!reader.checked_current_overlay(SHEET));
         assert_eq!(reader.pending(), [SHEET]);
     }
+    Ok(())
+}
+
+// Replace a freshly pasted label, duplicate the replacement, erase its
+// source, then append across both holes. All comparisons use the actual
+// opened signed bodies and an independent, cold native replay.
+#[test]
+fn recent_redraw_and_delete_sign_only_the_changed_pens() -> R<()> {
+    let (mut log, _) = second_paste()?;
+    paste(&mut log, 1)?;
+    let mut cost = Vec::new();
+    for (step, (addition, remove)) in [
+        (Some(2), Some(1)),
+        (Some(3), None),
+        (None, Some(2)),
+        (Some(4), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut edit = if let Some(index) = addition {
+            next_edit(&log, index)?
+        } else {
+            let mut edit = Batch::default();
+            for k in [EDITED, SHEET] {
+                let before = log.read("", k, |_| Err(MISSING))?;
+                edit.entries.insert(k.into(), (before.clone(), before));
+            }
+            edit
+        };
+        if let Some(index) = remove {
+            let first = FIRST + 22 * index;
+            ink::retire_lines(
+                edit.entries.get_mut(EDITED).unwrap().1.as_mut().unwrap(),
+                (first..first + 22).map(|n| (AUTHOR, n)).collect(),
+            )
+            .unwrap();
+            let sheet = edit.entries.get_mut(SHEET).unwrap().1.as_mut().unwrap();
+            let mut page: Value = serde_json::from_slice(sheet).unwrap();
+            let shapes = page["shapes"].as_array_mut().unwrap();
+            let old = "shape:paste-1";
+            let at = shapes.iter().position(|s| s["shapeId"] == old).unwrap();
+            shapes.remove(at);
+            if addition.is_some() {
+                let new = shapes.last_mut().unwrap();
+                new["shapeId"] = json!(old);
+                new["x"] = json!(32);
+            } else {
+                page["tombstones"] = json!({(old):{"ts":5,"actor":"writer"}});
+            }
+            *sheet = serde_json::to_vec(&page).unwrap();
+        }
+        let counter = 4 + step as u64;
+        let ctx = WriteContext::new(&[7; 32], counter, log.clock(), counter, 0);
+        let mut ordinary = log.clone();
+        ordinary.cache.get_mut().get_mut(EDITED).unwrap().emitted = None;
+        ink::PEN_READS.set(0);
+        ink::LINE_PROJECTIONS.set(0);
+        let p = log.prepare(ctx, "edit", edit.clone())?;
+        cost.push((ink::PEN_READS.get(), ink::LINE_PROJECTIONS.get()));
+        let control = ordinary.prepare(ctx, "edit", edit)?;
+        let body = |p: &Package| wire::encode(&p.save.open(&log.vault, &p.objects)?.1);
+        assert_eq!(body(&p)?, body(&control)?);
+        for (writer, row) in [(&mut log, p), (&mut ordinary, control)] {
+            assert!(writer.receive(&row.save, &row.objects)?);
+            assert!(!writer.receive(&row.save, &row.objects)?);
+        }
+        let expected = full(&log);
+        assert!(matches!(log.view(EDITED, None)?,delta::Cached::Page(cp) if cp == expected));
+        for k in [EDITED, SHEET] {
+            let local = log.read("", k, |_| Err(MISSING))?.unwrap();
+            assert!(ordinary.read("", k, |_| Err(MISSING))?.as_ref() == Some(&local));
+        }
+        assert!(log.pending().is_empty());
+    }
+    assert_eq!(cost, [(44, 0), (22, 0), (22, 0), (22, 0)]);
     Ok(())
 }
