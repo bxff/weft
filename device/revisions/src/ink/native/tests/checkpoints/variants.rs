@@ -53,6 +53,328 @@ fn nested_layer(add: bool, delete: bool) -> Vec<u8> {
     p.write(&table, &table, 0).unwrap()
 }
 
+#[cfg(unix)]
+mod emitted_runs {
+    use super::*;
+    use crate::ink::{apply_borrowed, apply_with_runs, binding_lines};
+
+    // The oracle reparses every byte of the fully selected checkpoint, without
+    // consulting any certificate. It must find exactly the advertised live ID
+    // and layer pairs, without any assumptions about the ordering of wire slots.
+    fn compare(
+        base: Option<&NativeCheckpoint>,
+        edits: &[&NativeChange],
+    ) -> (NativeCheckpoint, Option<BTreeMap<Portable, Portable>>) {
+        let expected = apply_borrowed(base, edits).expect("valid control selection");
+        let (actual, runs) = apply_with_runs(base, edits).expect("lost valid selection");
+        assert_eq!(expected, actual);
+        assert_eq!(expected.delivery_bytes(), actual.delivery_bytes());
+        let Some(runs) = runs else {
+            return (actual, None);
+        };
+        assert_eq!(actual.delivery_bytes().as_ref(), actual.page());
+        let mut found = BTreeMap::new();
+        let live = binding_lines(actual.page(), false)
+            .expect("proof on an unreadable selection")
+            .into_iter()
+            .map(|(id, (_, parent, _))| (id, parent))
+            .collect::<BTreeMap<_, _>>();
+        for run in runs {
+            assert_eq!(run.first.0, run.last.0, "range crosses writers");
+            assert!(
+                run.first.1 <= run.last.1 && run.last.1 - run.first.1 < live.len() as u64,
+                "impossible width"
+            );
+            for c in run.first.1..=run.last.1 {
+                let id = (run.first.0, c);
+                assert!(found.insert(id, run.parent).is_none(), "overlapping runs");
+                assert_eq!(
+                    live.get(&id),
+                    Some(&run.parent),
+                    "hole, wrong author or wrong parent"
+                );
+            }
+        }
+        assert_eq!(found, live, "missing pen or truncated certificate");
+        (actual, Some(found))
+    }
+
+    #[test]
+    fn no_bridge_over_gaps_or_erasures_and_no_second_parse() {
+        let mut w = page(2);
+        stroke(&mut w, (2, 14), END, 0, false);
+        let start = initial(&w.data);
+        let (_, single) = compare(None, &[&start]);
+        assert_eq!(
+            single.unwrap(),
+            BTreeMap::from([(([2; 16], 14), ([0; 16], 11))])
+        );
+        let original = w.data.clone();
+        let mut prev = (2, 14);
+        for clock in 15..815 {
+            if clock == 31 {
+                continue;
+            }
+            stroke(&mut w, (2, clock), prev, 1, false);
+            prev = (2, clock);
+        }
+        let append = native_changes(Some(&original), &w.data).unwrap();
+        let table = authors(&w.data).unwrap();
+        let mut p = read(&w.data);
+        for at in [15, 30, 32, 125, 127, 128, 813] {
+            let pen = p.items.get_mut(&(2, at)).unwrap();
+            *pen = pen.erase(pen.header);
+        }
+        let erased = p.write(&table, &table, 0).unwrap();
+        let erase = native_changes(Some(&w.data), &erased).unwrap();
+        let edits = [&start, &append, &erase];
+        PEN_READS.set(0);
+        let control = apply_borrowed(None, &edits).unwrap();
+        let reads = PEN_READS.get();
+        // The selected rows contain 800 pen records and seven explicit erasures.
+        // Applying and certifying must not decode the output as another source.
+        assert_eq!(reads, 807);
+        PEN_READS.set(0);
+        let (fast, runs) = apply_with_runs(None, &edits).unwrap();
+        assert_eq!(fast, control);
+        assert!(
+            runs.is_some(),
+            "singleton erasures should split, not disable, the proof"
+        );
+        assert_eq!(
+            PEN_READS.get(),
+            reads,
+            "certificate decoded another native page"
+        );
+        let (head, proof) = compare(None, &edits);
+        let proof = proof.unwrap();
+        assert_eq!(proof.len(), 793);
+        for id in [15, 30, 31, 32, 125, 127, 128, 813] {
+            assert!(!proof.contains_key(&([2; 16], id)));
+        }
+        assert!(!proof.contains_key(&([1; 16], 14)));
+        let (reverse, again) = compare(None, &[&erase, &start, &append, &erase]);
+        assert_eq!(head, reverse);
+        assert_eq!(again, Some(proof));
+        let prior =
+            postcard::from_bytes::<NativeCheckpoint>(&postcard::to_allocvec(&head).unwrap())
+                .unwrap();
+        assert_eq!(compare(Some(&prior), &[&erase]).0, head);
+    }
+
+    #[test]
+    fn remapped_writers_and_duplicate_rows_still_have_exact_ids() {
+        let seed = page(0);
+        let old = initial(&seed.data);
+        let actor = |id| {
+            let mut w = page(id);
+            for c in 14..20 {
+                stroke(
+                    &mut w,
+                    (2, c),
+                    if c == 14 { END } else { (2, c - 1) },
+                    id,
+                    false,
+                );
+            }
+            native_changes(Some(&seed.data), &w.data).unwrap()
+        };
+        let a = actor(6);
+        let b = actor(3);
+        let (ab, _) = compare(None, &[&old, &a, &b]);
+        let (ba, _) = compare(None, &[&b, &old, &a, &a]);
+        assert_eq!(ab, ba);
+        let lines = binding_lines(ab.page(), false).unwrap();
+        assert_eq!(lines.len(), 12);
+        assert!([3, 6]
+            .into_iter()
+            .all(|n| lines.contains_key(&([n; 16], 14))));
+        assert!(apply_borrowed(None, &[&a]).is_none());
+        assert!(
+            apply_with_runs(None, &[&a]).is_none(),
+            "sparse edit without its origin"
+        );
+    }
+
+    #[test]
+    fn attachment_is_distinct_from_successful_native_materialization() {
+        let before = nested_layer(false, false);
+        let start = initial(&before);
+        let erase = native_changes(Some(&before), &nested_layer(false, true)).unwrap();
+        let add = native_changes(Some(&before), &nested_layer(true, false)).unwrap();
+        let (active, _) = compare(None, &[&start]);
+        assert_eq!(
+            binding_lines(active.page(), false).unwrap()[&([2; 16], 17)].1,
+            ([2; 16], 15)
+        );
+        let (detached, proof) = compare(None, &[&start, &erase]);
+        assert!(read(detached.page()).items.contains_key(&(2, 17)));
+        assert!(proof.is_none_or(|lines| lines.is_empty()));
+        let (restored, _) = compare(None, &[&erase, &add, &start]);
+        assert_eq!(binding_lines(restored.page(), false).unwrap().len(), 2);
+        // A lone observed removal has no group ancestry with which to
+        // reattach a concurrent stroke. The same input delta now stays hidden.
+        let old = initial(&nested_layer(false, true));
+        let (unresolved, _) = compare(None, &[&old, &add]);
+        assert!(binding_lines(unresolved.page(), false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unusual_frames_and_missing_stamps_preserve_the_standard_checkpoint() {
+        let mut base = page(2);
+        let at = base.data.len();
+        stroke(&mut base, (2, 22), END, 1, false);
+        let mut opaque = base.data.clone();
+        future_value(&mut opaque, at, &[0xdf, 1, 2, 44]);
+        let mut extended = base.data.clone();
+        extended[at + 4] = 3;
+        extended.splice(at + 8..at + 8, [9, 1, 2]);
+        let mut unbound = base.data.clone();
+        let stamp = unbound
+            .windows(3)
+            .rposition(|b| b == [0x6f, 2, 22])
+            .unwrap();
+        unbound[stamp + 1] = 4;
+        let mut text_marker = page(0);
+        stroke(&mut text_marker, (1, 14), END, 1, false);
+        text_marker.data.extend(scene_marker(6, 3, &[]));
+        base.frame(&[3, 0, 9, 201, 2, 4, 6], |w| {
+            w.data.extend([0x1f, 1, 99, 0x5f, 1, 12])
+        });
+        for (label, bytes) in [
+            ("value", opaque),
+            ("extension", extended),
+            ("timestamp", unbound),
+            ("unknown", base.data),
+            ("scene text", text_marker.data),
+        ] {
+            let edit = initial(&bytes);
+            assert!(
+                compare(None, &[&edit]).1.is_none(),
+                "unexpected certificate for {label}"
+            );
+        }
+        let alpha = initial(&converted(3, 1, true, true, "Alpha"));
+        let beta = initial(&converted(4, 1, true, true, "Beta"));
+        let (mixed, proof) = compare(None, &[&alpha, &beta]);
+        assert!(mixed.selected_conversion() && proof.is_none());
+    }
+
+    #[test]
+    fn outside_the_run_budget_never_returns_a_prefix_proof() {
+        // Browser-independent UUID order; reversing the native little-endian
+        // author spelling changes both the UUID and lookup order.
+        let a = [9, 0, 0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let b = [1, 0, 0, 9, 6, 7, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15];
+        let mut page = blank(&[[1; 16], a, b]);
+        let mut prev = END;
+        for i in 0..65 {
+            let id = (2 + (i % 2) as u16, 14 + 3 * i);
+            stroke(&mut page, id, prev, 2, false);
+            prev = id;
+            if i == 63 || i == 64 {
+                let edit = initial(&page.data);
+                let (applied, proof) = compare(None, &[&edit]);
+                let names = binding_lines(applied.page(), false).unwrap();
+                assert_eq!(names.len(), i as usize + 1);
+                assert!(names.contains_key(&(uuid(a), 14)) && names.contains_key(&(uuid(b), 17)));
+                assert_eq!(proof.is_some(), i == 63);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_is_attached_and_chronological_order_and_conversions_are_not_eligible() {
+        let mut w = page(2);
+        w.data.extend(named_layer(2, 28, "Hidden", false));
+        stroke(&mut w, (2, 29), END, 0, false);
+        let (hidden, _) = compare(None, &[&initial(&w.data)]);
+        assert_eq!(binding_lines(hidden.page(), false).unwrap().len(), 1);
+        let raw = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/format-origin-chronological.rm"
+        ))
+        .as_slice();
+        let mut changed = Writer {
+            data: raw.to_vec(),
+            ..Default::default()
+        };
+        stroke(&mut changed, (1, 1201), END, 0, false);
+        let first = initial(raw);
+        let edit = native_changes(Some(raw), &changed.data).unwrap();
+        let (applied, proof) = compare(None, &[&first, &edit]);
+        assert_ne!(applied.delivery_bytes().as_ref(), applied.page());
+        assert!(proof.is_none());
+        for (clock, legacy) in [(0, false), (1, true), (2, false)] {
+            let edit = initial(&converted(5, clock, false, legacy, "Gamma"));
+            let (cp, proof) = compare(None, &[&edit]);
+            assert_eq!(binding_lines(cp.page(), false).unwrap().len(), 1);
+            assert!(proof.is_none(), "ineligible migration {clock} {legacy}");
+        }
+    }
+
+    #[test]
+    fn real_tables_text_images_and_wide_retirements_keep_exact_selection() {
+        for bytes in [
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/ferrari-bridge-real-page.rm"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/ferrari-text-sizes-numbered.rm"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/ferrari-poc-append-history.rm"
+            ))
+            .as_slice(),
+            &older_erase(),
+            &photo(),
+        ] {
+            let edit = initial(bytes);
+            compare(None, &[&edit]);
+        }
+        // The ASCII root shares the scene with a visible pen; its anchor
+        // contributes geometry even though no pen identifier changed.
+        let bytes = typed(2, Some("text"), false);
+        let table = authors(&bytes).unwrap();
+        let mut scene = read(&bytes);
+        let fields = &mut scene.layers.get_mut(&(0, 11)).unwrap().fields;
+        for (code, value) in [
+            (0x7c, Field::Ref((0, LIMIT + 1))),
+            (0x8c, Field::Raw(&[0x21, 2])),
+            (0x9c, Field::Raw(&[0x24, 0, 0, 0, 0])),
+            (0xac, Field::Raw(&[0x24, 0, 0, 0, 0x40])),
+        ] {
+            fields.insert(
+                code,
+                Register {
+                    stamp: (1, 19),
+                    value,
+                },
+            );
+        }
+        let mut w = Writer {
+            data: scene.write(&table, &table, 0).unwrap(),
+            ..Default::default()
+        };
+        stroke(&mut w, (1, 21), END, 0, false);
+        let edit = initial(&w.data);
+        let (cp, proof) = compare(None, &[&edit]);
+        assert!(binding_lines(cp.page(), false)
+            .unwrap()
+            .values()
+            .all(|(_, _, anchor)| anchor.is_some()));
+        assert!(
+            proof.is_none(),
+            "an anchored layer requires its text layout"
+        );
+    }
+}
+
 #[test]
 fn concurrent_ink_survives_nested_layer_removal() {
     let base = nested_layer(false, false);

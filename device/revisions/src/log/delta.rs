@@ -335,6 +335,16 @@ pub(super) struct CacheRow {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub overlay_checked: bool,
     pub pen_run: Option<ink::PenRun>,
+    // Exact live ownership, weaker than the chain required by append_pens.
+    pub emitted: Option<Vec<ink::PenRun>>,
+}
+
+#[derive(Default)]
+struct FoldProof {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    overlay_checked: bool,
+    pen_run: Option<ink::PenRun>,
+    emitted: Option<Vec<ink::PenRun>>,
 }
 
 pub(super) fn fold(
@@ -344,12 +354,13 @@ pub(super) fn fold(
     have: Option<&[Have]>,
     archive: Option<(&[u8], &mut bool)>,
 ) -> R<CacheRow> {
-    let mut proof = (false, None);
+    let mut proof = FoldProof::default();
     let value = fold_selected(log, name, path, have, archive, None, &mut proof)?;
     Ok(CacheRow {
         value,
-        overlay_checked: proof.0,
-        pen_run: proof.1,
+        overlay_checked: proof.overlay_checked,
+        pen_run: proof.pen_run,
+        emitted: proof.emitted,
     })
 }
 
@@ -373,7 +384,7 @@ pub(super) fn binding_page(
         have,
         None,
         Some(observed),
-        &mut (false, None),
+        &mut FoldProof::default(),
     )
     .ok()?
     else {
@@ -405,7 +416,7 @@ fn fold_selected(
     have: Option<&[Have]>,
     archive: Option<(&[u8], &mut bool)>,
     binding: Option<&dyn Fn(&Rank) -> bool>,
-    proof: &mut (bool, Option<ink::PenRun>),
+    proof: &mut FoldProof,
 ) -> R<Cached> {
     let source = have;
     // The binding caller has already selected the page's paper domain.
@@ -489,7 +500,12 @@ fn fold_selected(
                     let exact_run = source.is_none()
                         && log.cache.borrow().get(&ink).is_some_and(|row| {
                             std::ptr::eq(&row.value, view)
-                                && row.pen_run.is_some_and(|run| projection.covers_run(run))
+                                && (row.pen_run.is_some_and(|run| projection.covers_run(run))
+                                    || matches!(page, std::borrow::Cow::Borrowed(_))
+                                        && row
+                                            .emitted
+                                            .as_deref()
+                                            .is_some_and(|runs| projection.covered_by(runs)))
                         });
                     match if exact_run {
                         Ok(())
@@ -502,17 +518,17 @@ fn fold_selected(
                             // semantics without parsing identical ink twice.
                             #[cfg(unix)]
                             if source.is_none() && matches!(view, Cached::Page(_)) {
-                                proof.0 = projection.checked_simple_sheet();
-                                if !proof.0 {
+                                proof.overlay_checked = projection.checked_simple_sheet();
+                                if !proof.overlay_checked {
                                     let mut checked = 0;
-                                    proof.0 = crate::overlay::checked_bound_overlay(
+                                    proof.overlay_checked = crate::overlay::checked_bound_overlay(
                                         &projection.bytes,
                                         |id| {
                                             checked += 1;
                                             projection.claims.contains_key(&id)
                                         },
                                     );
-                                    if proof.0 {
+                                    if proof.overlay_checked {
                                         // The exact canonical sheet was already
                                         // decoded for this current native page.
                                         // Do not make the next append decode it
@@ -650,7 +666,9 @@ fn fold_selected(
                     ArchiveCut::record(slot, name, active(), skip, rank, bytes);
                 }
             };
+            let mut direct = skip == 0;
             for (rank, v) in active().skip(skip) {
+                direct &= matches!(v.data, Change::Native(_));
                 let prior_patch = previous_patch.take();
                 let saw_predecessor = || {
                     let seen = retained::observed(log, name, last_drop, rank, v).ok()?;
@@ -1013,8 +1031,27 @@ fn fold_selected(
                     std::ptr::eq(*edit, signed).then_some((signed, &row.checked_pen))
                 }))
             };
+            let mut emitted = None;
             let Some((page, run)) = appended().or_else(|| {
-                ink::apply_borrowed(initial.as_deref(), &edits).map(|page| (page, None))
+                if binding.is_none()
+                    && source.is_none()
+                    && have.is_none()
+                    && archive.is_none()
+                    && initial.is_none()
+                    && edits.len() > 1
+                    && conversion.is_none()
+                    && restart.is_none()
+                    && direct
+                    && name
+                        .strip_suffix("/ink")
+                        .is_some_and(|id| log.paths.contains_key(&format!("{id}/overlay")))
+                {
+                    let (page, pens) = ink::apply_with_runs(None, &edits)?;
+                    emitted = pens;
+                    Some((page, None))
+                } else {
+                    ink::apply_borrowed(initial.as_deref(), &edits).map(|page| (page, None))
+                }
             }) else {
                 if initial.is_none() {
                     if let Some(raw) = split_original() {
@@ -1041,7 +1078,8 @@ fn fold_selected(
             if let Some(id) = name.strip_suffix("/ink") {
                 let overlay = format!("{id}/overlay");
                 if let Some(overlays) = log.paths.get(&overlay) {
-                    if let Some(projected) = shapes::project(log, &overlay, overlays, have, &page)?
+                    if let Some(projected) =
+                        shapes::project(log, &overlay, overlays, have, &page, emitted.as_deref())?
                     {
                         state = Some(projected)
                     }
@@ -1065,7 +1103,8 @@ fn fold_selected(
                 }
             }
             if state.is_none() && source.is_none() && archive.is_none() {
-                proof.1 = run;
+                proof.pen_run = run;
+                proof.emitted = emitted;
             }
             Cached::Page(state.unwrap_or(page))
         }

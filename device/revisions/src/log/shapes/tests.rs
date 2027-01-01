@@ -1368,6 +1368,50 @@ fn signed_tablet_erase_without_an_overlay_delta_replays_in_both_orders() {
 }
 
 #[test]
+fn emitted_runs_retirement_intersections_respect_endpoint_bits_and_writer() {
+    let a = [1; 16];
+    let b = [2; 16];
+    let mut retired = Retired::default();
+    for base in [0, u64::MAX - 255] {
+        for offset in [0, 1, 31, 62, 63, 64, 65, 126, 127, 128, 191, 254, 255] {
+            let target = (a, base + offset);
+            retired.extend([target]);
+            for start in 0..=255 {
+                for stop in [
+                    start,
+                    (start + 1).min(255),
+                    (start + 63).min(255),
+                    (start + 64).min(255),
+                    255,
+                ] {
+                    for who in [a, b] {
+                        let r = ink::PenRun {
+                            first: (who, base + start),
+                            last: (who, base + stop),
+                            parent: ([0; 16], 11),
+                        };
+                        assert_eq!(
+                            retired.intersects(&r),
+                            who == a && (start..=stop).contains(&offset)
+                        );
+                    }
+                }
+            }
+            retired.remove(&target);
+        }
+        retired.extend([(a, base + 1), (a, base + 128), (a, base + 250)]);
+        let r = ink::PenRun {
+            first: (a, base + 2),
+            last: (a, base + 249),
+            parent: ([0; 16], 11),
+        };
+        assert!(retired.intersects(&r));
+        retired.remove(&(a, base + 128));
+        assert!(!retired.intersects(&r));
+    }
+}
+
+#[test]
 fn compact_retirements_preserve_gaps_authors_and_releases() {
     let mut removed = Retired::default();
     let a = [1; 16];
@@ -2520,6 +2564,89 @@ fn suffix_reuse_multiple_new_labels_reuses_old_rows() {
 
 #[cfg(unix)]
 #[test]
+fn emitted_runs_signed_claims_recheck_holes_erasures_and_wrong_layer() -> std::io::Result<()> {
+    let (mut source, seed, initial, label) = setup("a");
+    let extension = page(&initial, &[], &[(18, None), (19, None), (21, None)]);
+    let add = concurrent(&source, 2, 20, &initial, Some(&extension), &label, None);
+    accept(&mut source, &add);
+    let after = page(&extension, &[19], &[]);
+    let erase = concurrent(&source, 3, 30, &extension, Some(&after), &label, None);
+    accept(&mut source, &erase);
+    let live = ink::binding_lines(&after, false).unwrap();
+    assert_eq!(live.len(), 5);
+    assert_eq!(live[&([0x11; 16], 21)].1, ([0; 16], 11));
+    let valid = suffix_claim(&suffix_claim(&label, "shape:z", 21), "shape:a", 18);
+    for case in ["valid", "missing", "erased", "wrong-layer", "wrong-author"] {
+        let mut proposed = valid.clone();
+        let pen = &mut proposed["shapes"][2]["rendered"][0]["items"][0];
+        match case {
+            "missing" => pen["clock"] = json!(20),
+            "erased" => pen["clock"] = json!(19),
+            "wrong-author" => pen["authorUuid"] = json!("22222222-2222-2222-2222-222222222222"),
+            "wrong-layer" => proposed["shapes"][2]["layer"] = json!({"authorUuid":null,"clock":12}),
+            _ => (),
+        }
+        let assignment = concurrent(&source, 4, 40, &after, None, &label, Some(&proposed));
+        let check = |book: &Log| {
+            assert!(book.waiting.is_empty());
+            assert_eq!(read(book, INK), after);
+            ink::PEN_READS.set(0);
+            let selected = book.read("", OVERLAY, |_| Err(MISSING));
+            if case == "valid" {
+                let bytes = selected.unwrap().unwrap();
+                assert_eq!(
+                    ink::PEN_READS.get(),
+                    0,
+                    "emitted selection was parsed again"
+                );
+                assert!(book.checked_current_overlay(OVERLAY));
+                assert!(book.pending().is_empty());
+                assert_eq!(
+                    crate::overlay::reconcile_overlay(&after, &after, &bytes).as_deref(),
+                    Some(bytes.as_slice())
+                );
+                let sheet: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(sheet["shapes"].as_array().unwrap().len(), 3);
+                assert_eq!(sheet["shapes"][0]["shapeId"], json!("shape:a"));
+            } else {
+                assert_eq!(selected, Err(UNREADABLE), "{case}");
+                assert_eq!(book.pending(), vec![OVERLAY.to_owned()]);
+                assert!(!book.checked_current_overlay(OVERLAY));
+            }
+            // The historical view predates the erase and assignment.
+            assert_eq!(
+                book.read(&add.save.commitment, INK, |_| Err(MISSING))
+                    .unwrap()
+                    .unwrap(),
+                extension
+            );
+            assert_eq!(read(book, INK), after);
+        };
+        let dir = tempfile::tempdir()?;
+        let open = || crate::Journal::open(dir.path(), Vault::new(&[6; 16], &[2; 32]).unwrap());
+        let mut journal = open()?;
+        for p in [&seed, &add, &erase, &assignment] {
+            journal.receive(&p.save, &p.objects)?;
+            if !std::ptr::eq(p, &assignment) {
+                assert!(journal.pending_keys().is_empty());
+            }
+        }
+        check(journal.log());
+        drop(journal);
+        let reopened = open()?;
+        reopened.log().cache.borrow_mut().clear();
+        check(reopened.log());
+        let mut reverse = log();
+        for p in [&assignment, &erase, &add, &seed] {
+            accept(&mut reverse, p);
+        }
+        check(&reverse);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn signed_owner_run_never_substitutes_another_author_or_an_unseen_erase() {
     // The three different signing keys all describe the same native writer.
     let mut source = log();
@@ -2733,6 +2860,7 @@ fn appended_owner_run_belongs_only_to_current_native_cache_and_claims() {
         value: decoded,
         overlay_checked: false,
         pen_run: None,
+        emitted: None,
     };
     assert_eq!(
         restored

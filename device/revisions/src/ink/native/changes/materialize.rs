@@ -317,6 +317,7 @@ impl<'a> Context<'a> {
         table: &Table,
         usage: RangeUse,
         evidence: &Evidence,
+        runs: Option<&mut Option<Vec<PenRun>>>,
     ) -> Option<Vec<u8>> {
         let (authors, migration) = self.prefix(table);
         let mut order = vec![Record::Raw(&authors)];
@@ -383,27 +384,82 @@ impl<'a> Context<'a> {
             ..page
         };
         scene.valid_ranges(usage)?;
-        scene.attached(scene.layers.keys().copied())?;
-        scene.write(table, table, 0)
+        let attached = scene.attached(scene.layers.keys().copied())?;
+        let raw = scene.write(table, table, 0)?;
+        if let Some(out) = runs {
+            *out = emitted_runs(&scene, table, &attached);
+        }
+        Some(raw)
     }
+}
+
+// The ordinary writer emitted these exact typed items after the native
+// validation above. Only keep simple ranges. Unknown records, anchors,
+// overlapping erase lists and exceptional layouts take the normal reader.
+fn emitted_runs(scene: &Page, table: &Table, attached: &HashMap<Key, bool>) -> Option<Vec<PenRun>> {
+    require(
+        !scene.opaque_bytes()
+            && scene.unbound.is_empty()
+            && !scene
+                .layers
+                .values()
+                .any(|node| node.target(0x7c).is_some()),
+    )?;
+    let portable = |(slot, clock): Key| Some((uuid(*table.get(&slot)?), clock));
+    let mut out: Vec<PenRun> = Vec::new();
+    let mut count = 0;
+    for &record in &scene.order {
+        if matches!(record, Record::Unknown(_)) {
+            return None;
+        }
+        let Record::Item(key) = record else { continue };
+        let item = &scene.items[&key];
+        count += 1;
+        require(key == item.links.id && key.1.checked_add(1)? == item.end())?;
+        if !matches!(item.value, Value::Line(..)) || key.0 == 0 {
+            continue;
+        }
+        require(attached.get(&item.parent) == Some(&true))?;
+        let id = portable(key)?;
+        let parent = portable(item.parent)?;
+        if let Some(prev) = out.last_mut() {
+            if prev.parent == parent && prev.last.0 == id.0 && prev.last.1 + 1 == id.1 {
+                prev.last = id;
+                continue;
+            }
+        }
+        // Bound disposable evidence even on a heavily fragmented page.
+        require(out.len() < 64)?;
+        out.push(PenRun {
+            first: id,
+            last: id,
+            parent,
+        });
+    }
+    require(!out.is_empty() && count == scene.items.len())?;
+    out.sort_unstable_by_key(|r| r.first);
+    require(out.windows(2).all(|pair| pair[0].last < pair[1].first))?;
+    Some(out)
 }
 
 pub(super) fn join(
     sources: &[Source],
     usage: RangeUse,
+    runs: Option<&mut Option<Vec<PenRun>>>,
 ) -> Option<(Records, MoveEvidence, Vec<u8>, bool)> {
-    compose(sources, usage, false)
+    compose(sources, usage, false, runs)
 }
 
 #[cfg(unix)]
 pub(super) fn prior_page(sources: &[Source]) -> Option<Vec<u8>> {
-    Some(compose(sources, RangeUse::Display, true)?.0.bytes)
+    Some(compose(sources, RangeUse::Display, true, None)?.0.bytes)
 }
 
 fn compose(
     sources: &[Source],
     mut usage: RangeUse,
     prior_format: bool,
+    mut runs: Option<&mut Option<Vec<PenRun>>>,
 ) -> Option<(Records, MoveEvidence, Vec<u8>, bool)> {
     let winner = sources
         .iter()
@@ -435,6 +491,17 @@ fn compose(
         }
         let slots = Slots::aligned(&source.names, &by_uuid)?;
         let page = Page::view(&source.records.bytes, &slots, &table)?;
+        let opaque = page.opaque_bytes();
+        if runs.is_some()
+            && (mode != Include::All
+                || opaque
+                || !page.unbound.is_empty()
+                || source.checkpoint
+                || source.migration.legacy
+                || !source.omitted.is_empty())
+        {
+            runs = None;
+        }
         if !page.unbound.is_empty() {
             let mut pinned = Table::new();
             page.pin_stamps(&table, &mut pinned)?;
@@ -466,7 +533,6 @@ fn compose(
         }
         // Optional records are emitted from Context, separately from
         // the typed index. Keep their original identity checks.
-        let opaque = page.opaque_bytes();
         if opaque && mode == Include::All {
             usage = RangeUse::Identity;
         }
@@ -582,7 +648,9 @@ fn compose(
             t.future_marks().next().is_some()
                 && t.future_marks().all(|id| witnessed_marks.contains(&id))
         });
-    let bytes = context.emit(result, &table, usage, &evidence)?;
+    let runs = runs
+        .filter(|_| usage == RangeUse::Display && !chronological && projection.omitted.is_empty());
+    let bytes = context.emit(result, &table, usage, &evidence, runs)?;
     Some((
         Records { bytes, evidence },
         hidden,

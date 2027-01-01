@@ -208,9 +208,21 @@ impl Projection {
     /// Older records without a layer still have to agree on one parent.
     pub(super) fn check(&self, page: &[u8], original: bool) -> R<()> {
         let live = ink::binding_lines(page, original).ok_or(UNREADABLE)?;
+        self.check_parents(|id| Some(live.get(id)?.1))
+    }
+
+    pub(super) fn covered_by(&self, runs: &[ink::PenRun]) -> bool {
+        self.check_parents(|id| {
+            let run = runs.get(runs.partition_point(|r| r.last < *id))?;
+            (run.first <= *id).then_some(run.parent)
+        })
+        .is_ok()
+    }
+
+    fn check_parents(&self, mut parent_of: impl FnMut(&Portable) -> Option<Portable>) -> R<()> {
         let mut layers = self.layers.clone();
         for (id, &owner) in &self.claims {
-            let parent = live.get(id).ok_or(UNREADABLE)?.1;
+            let parent = parent_of(id).ok_or(UNREADABLE)?;
             if *layers[owner].get_or_insert(parent) != parent {
                 return Err(UNREADABLE);
             }
@@ -767,6 +779,19 @@ impl Retired {
         }
     }
 
+    // Each emitted run is consecutive and belongs to one writer. Check
+    // occupied retirement blocks, masking the two partial ends. There is
+    // no need to expand every visible pen into a separate tree lookup.
+    fn intersects(&self, run: &ink::PenRun) -> bool {
+        let (first, lo) = Self::slot(run.first);
+        let (last, hi) = Self::slot(run.last);
+        self.0.range(first..=last).any(|(&key, &bits)| {
+            let lower = if key == first { !(lo - 1) } else { u64::MAX };
+            let upper = if key == last { hi | (hi - 1) } else { u64::MAX };
+            bits & lower & upper != 0
+        })
+    }
+
     fn contains(&self, id: &Portable) -> bool {
         let (slot, mask) = Self::slot(*id);
         self.0.get(&slot).is_some_and(|bits| bits & mask != 0)
@@ -928,11 +953,19 @@ impl Cache {
     /// validity is still established afresh by the ordinary delivery path.
     #[cfg(unix)]
     pub(super) fn certify_current(&self, key: &str, projection: &Projection, checked: usize) {
-        let Some(rows) = projection.rows.as_ref().filter(|_| checked == projection.claims.len()) else {
+        let Some(rows) = projection
+            .rows
+            .as_ref()
+            .filter(|_| checked == projection.claims.len())
+        else {
             return;
         };
         let mut slot = self.0.lock().unwrap();
-        let Some(flat) = slot.as_mut().filter(|r| r.key == key).and_then(|r| r.flat.as_mut()) else {
+        let Some(flat) = slot
+            .as_mut()
+            .filter(|r| r.key == key)
+            .and_then(|r| r.flat.as_mut())
+        else {
             return; // evicted, or a different selection/page was materialized
         };
         if flat.rows.as_ref() == Some(rows)
@@ -1206,6 +1239,7 @@ pub(super) fn project(
     path: &Path,
     have: Option<&[Have]>,
     page: &ink::NativeCheckpoint,
+    emitted: Option<&[ink::PenRun]>,
 ) -> R<Option<ink::NativeCheckpoint>> {
     let mut replay = log.drawing.collect(key, path, have)?;
     if replay.drawing.obsolete.0.is_empty() && !replay.drawing.competing() {
@@ -1217,7 +1251,9 @@ pub(super) fn project(
         return Ok(None);
     }
     let projection = replay.projection(log, Some(page.page()))?;
-    if projection.obsolete.0.is_empty() {
+    if projection.obsolete.0.is_empty()
+        || emitted.is_some_and(|runs| !runs.iter().any(|r| projection.obsolete.intersects(r)))
+    {
         return Ok(None);
     }
     let live = ink::live_lines(page.page()).ok_or(UNREADABLE)?;

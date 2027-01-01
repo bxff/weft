@@ -210,6 +210,7 @@ mod tests {
                 value: delta::Cached::File(delta::File::Inline(vec![0])),
                 overlay_checked: false,
                 pen_run: None,
+                emitted: None,
             },
         );
         assert_eq!(right.compare(&report), Ok(Comparison::Conflict));

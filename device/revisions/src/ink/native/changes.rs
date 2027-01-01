@@ -1320,6 +1320,25 @@ pub(crate) fn apply_borrowed(
     apply(base, changes.iter().copied(), RangeUse::Display)
 }
 
+// Keep the exact displayed ownership from the final writer if it can
+// be represented compactly. This never proves a page is appendable.
+pub(crate) fn apply_with_runs(
+    base: Option<&NativeCheckpoint>,
+    changes: &[&NativeChange],
+) -> Option<(NativeCheckpoint, Option<Vec<PenRun>>)> {
+    if base.is_some() {
+        return apply_borrowed(base, changes).map(|p| (p, None));
+    }
+    let mut runs = None;
+    let page = apply_inner(
+        base,
+        changes.iter().copied(),
+        RangeUse::Display,
+        Some(&mut runs),
+    )?;
+    Some((page, runs))
+}
+
 // On a plain page, a run of consecutive new pens needs no general scene
 // merge. Use the normal engine for the opening rows (including any author
 // remap), then require its exact dictionary and migration on every suffix.
@@ -1579,6 +1598,15 @@ fn apply<'a>(
     changes: impl Iterator<Item = &'a NativeChange> + Clone,
     usage: RangeUse,
 ) -> Option<NativeCheckpoint> {
+    apply_inner(base, changes, usage, None)
+}
+
+fn apply_inner<'a>(
+    base: Option<&'a NativeCheckpoint>,
+    changes: impl Iterator<Item = &'a NativeChange> + Clone,
+    usage: RangeUse,
+    runs: Option<&mut Option<Vec<PenRun>>>,
+) -> Option<NativeCheckpoint> {
     let old = if let Some(cp) = base {
         Some(cp.inputs()?)
     } else {
@@ -1592,11 +1620,12 @@ fn apply<'a>(
                 .map(|c| (&c.records, c.initial, None)),
         ),
         usage,
+        runs,
     )
 }
 
 pub fn native_merge(a: &NativeCheckpoint, b: &NativeCheckpoint) -> Option<NativeCheckpoint> {
-    combine(a.inputs()?.chain(b.inputs()?), RangeUse::Display)
+    combine(a.inputs()?.chain(b.inputs()?), RangeUse::Display, None)
 }
 
 /// Hash only facts recoverable from a native page. Use the checkpoint method
@@ -1608,6 +1637,7 @@ pub fn native_hash(page: &[u8]) -> Option<[u8; 32]> {
 fn combine<'a>(
     inputs: impl Iterator<Item = Input<'a>>,
     usage: RangeUse,
+    mut runs: Option<&mut Option<Vec<PenRun>>>,
 ) -> Option<NativeCheckpoint> {
     let mut groups = BTreeMap::<Conversion, Vec<Source>>::new();
     let mut budget = MAX_INPUT;
@@ -1641,9 +1671,12 @@ fn combine<'a>(
     let mut frames = Vec::new();
     let mut omitted = Vec::new();
     let mut chronological = false;
+    if groups.len() != 1 || !groups.contains_key(&Conversion::Native) {
+        runs = None;
+    }
     for sources in groups.into_values() {
         require(sources.iter().any(|s| s.initial))?;
-        let (page, hidden, row, observed) = materialize::join(&sources, usage)?;
+        let (page, hidden, row, observed) = materialize::join(&sources, usage, runs.take())?;
         chronological |= observed;
         omitted.push(serde_bytes::ByteBuf::from(row));
         conversions.push(page);
@@ -1658,7 +1691,7 @@ fn combine<'a>(
             .zip(&omitted)
             .map(|((r, hidden), row)| Source::read(r, true, Some((hidden, row, false))))
             .collect::<Option<Vec<_>>>()?;
-        materialize::join(&sources, usage)?.0
+        materialize::join(&sources, usage, None)?.0
     };
     Some(NativeCheckpoint {
         rules: if omitted.iter().any(|row| !row.is_empty()) {

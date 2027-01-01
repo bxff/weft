@@ -103,6 +103,7 @@ fn prior(retention: Retention, origin: u8) -> Log {
             value: Cached::Page(postcard::from_bytes(old).unwrap()),
             overlay_checked: false,
             pen_run: None,
+            emitted: None,
         },
     );
     log
