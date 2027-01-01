@@ -1,12 +1,21 @@
 import { expect, test as base, type Page } from '@playwright/test'
 import { startTestRelay } from './test-relay'
+import { startTestDatabaseBroker } from './pg-broker'
 
 // Each self-hosted instance has a single account and one library.
-export const test = base.extend({
-    baseURL: async ({}, use) => {
-        const relay = await startTestRelay({ WEFT_PASSWORD: 'browser-fixture' },
-            { staticDir: 'apps/web/build' })
-        try { await use(relay.origin) } finally { await relay.stopAndWait() }
+export const test = base.extend<{}, { testPgBroker: ReturnType<typeof startTestDatabaseBroker> | undefined }>({
+    testPgBroker: [async ({}, use) => {
+        if (process.env.WEFT_E2E_REUSE_PG !== '1') { await use(undefined); return }
+        const broker = startTestDatabaseBroker()
+        try { await use(broker) } finally { await broker.close() }
+    }, { scope: 'worker' }],
+    baseURL: async ({ testPgBroker }, use) => {
+        const db = await testPgBroker?.allocate()
+        try {
+            const relay = await startTestRelay({ WEFT_PASSWORD: 'browser-fixture' },
+                { staticDir: 'apps/web/build', ...(db ? { databaseUrl: db.url } : {}) })
+            try { await use(relay.origin) } finally { await relay.stopAndWait() }
+        } finally { await db?.close() }
     },
 })
 export const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })

@@ -6,14 +6,14 @@ import { createInterface } from 'node:readline'
 /** Start a private relay for tests that switch away from the application's origin. */
 export async function startTestRelay(
     env: NodeJS.ProcessEnv = {},
-    opts: { port?: string; staticDir?: string; sourceRoot?: string } = {},
+    opts: { port?: string; staticDir?: string; sourceRoot?: string; databaseUrl?: string } = {},
 ) {
     const child = spawn(
         join(homedir(), '.bun/bin/bun'),
         ['--no-env-file', 'scripts/test-relay.ts', opts.port ?? '0', ...(opts.staticDir ? [opts.staticDir] : [])],
         {
             cwd: opts.sourceRoot ?? join(import.meta.dirname, '..'),
-            env: { HOST: '127.0.0.1', HOME: homedir(), PATH: process.env.PATH, WEFT_TEST_PG_BIN: process.env.WEFT_TEST_PG_BIN, ...env },
+            env: { HOST: '127.0.0.1', HOME: homedir(), PATH: process.env.PATH, WEFT_TEST_PG_BIN: process.env.WEFT_TEST_PG_BIN, ...env, ...(opts.databaseUrl ? { WEFT_TEST_RELAY_DATABASE: opts.databaseUrl } : {}) },
             stdio: ['ignore', 'pipe', 'inherit'],
         },
     )
