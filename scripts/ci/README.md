@@ -13,7 +13,7 @@ The owner must explicitly review and admit the exact 40-character Git commit in
 the workstation's owner-only `trusted-commits.txt` and prepare a clean, detached
 checkout under `workspaces/<sha>`. Being the author or merging a PR is not
 automatic admission. The controller refuses forks, moved internal refs, changed or unreviewed
-PR heads/bases, tracked local edits, changed CI workflow/runner plan hashes,
+PR heads/bases, tracked local edits, unexpected untracked/ignored files, dotenv files or broken/escaping links, changed CI workflow/runner plan hashes,
 unexpected stages, and invalid result footers. Native macOS execution is **not
 a hostile-code sandbox**, even with clean environment and HOME; never run an
 untrusted public contribution natively. Public forks and all other ordinary

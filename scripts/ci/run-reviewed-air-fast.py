@@ -61,7 +61,84 @@ def utc_now():
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def git(workspace: Path, *args):
-    return subprocess.check_output(["git", "-C", str(workspace), *args], env=GIT_ENV, timeout=15)
+    return subprocess.check_output([
+        "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+        "-c", "core.untrackedCache=false", "-C", str(workspace), *args,
+    ], env=GIT_ENV, timeout=15)
+
+# Exact ignored outputs for the reviewed public fast profile plan, as opposed
+# to trusting all paths ignored by the candidate's .gitignore (which includes
+# private notes, local databases, device fonts and upgrade staging).
+GENERATED_DIRS = {
+    "node_modules",
+    "apps/cli/node_modules", "apps/cli/dist",
+    "apps/cloud/node_modules", "apps/web/node_modules",
+    "apps/web/.svelte-kit", "apps/web/build",
+    "packages/rm-format/node_modules", "packages/rm-format/dist",
+    "packages/rm-ink/node_modules", "packages/rm-ink/dist",
+    "packages/sync-engine/node_modules", "packages/sync-engine/dist",
+    "device/target",
+}
+GENERATED_FILES = {
+    "apps/cloud/tsconfig.tsbuildinfo",
+    "packages/rm-format/tsconfig.tsbuildinfo",
+    "packages/rm-ink/tsconfig.tsbuildinfo",
+    "packages/sync-engine/tsconfig.tsbuildinfo",
+}
+
+def reject_local_configuration(workspace: Path):
+    # Inspect names and link targets only within the admitted workspace. Bun
+    # may load an ignored dotenv even under an empty process environment.
+    # Do not read dotenv bytes, inspect any other directory in the user's
+    # home, or follow generated dependency symlinks out of the workspace.
+    def walk_failed(_):
+        raise policy.VerificationError("could not inspect entire reviewed workspace")
+    for directory, subdirs, files in os.walk(workspace, followlinks=False, onerror=walk_failed):
+        parent = Path(directory)
+        if parent == workspace and ".git" in subdirs:
+            require(not (parent/".git").is_symlink(), "checkout metadata symlink")
+            subdirs.remove(".git")
+        for name in subdirs + files:
+            path = parent / name
+            if name == ".git":
+                raise policy.VerificationError("unexpected nested checkout metadata")
+            if name == ".env" or (name.startswith(".env.") and
+                    not name.endswith((".example", ".sample", ".template"))):
+                raise policy.VerificationError("unexpected dotenv configuration in reviewed checkout")
+            if path.is_symlink():
+                try:
+                    path.resolve(strict=True).relative_to(workspace)
+                except (ValueError, RuntimeError, OSError) as exc:
+                    raise policy.VerificationError("broken or escaping symlink in reviewed checkout") from exc
+    require(not git(workspace, "ls-files", "--others", "--exclude-standard", "-z"),
+            "unexpected untracked source in reviewed checkout")
+    # The directory form is bounded by reviewed generated roots rather than
+    # listing each cached dependency byte. Reject any other ignored path.
+    ignored = git(workspace, "ls-files", "--others", "--ignored", "--exclude-standard",
+                  "--directory", "--no-empty-directory", "-z")
+    for entry in ignored.split(b"\0"):
+        if not entry:
+            continue
+        try:
+            name = entry.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise policy.VerificationError("unexpected ignored path encoding") from exc
+        relative = name.rstrip("/")
+        require(relative and not relative.startswith("/") and
+                all(part not in ("", ".", "..") for part in relative.split("/")), "invalid ignored path")
+        if relative in GENERATED_DIRS and name.endswith("/"):
+            root = workspace / relative
+            require(root.is_dir() and not root.is_symlink(), "generated output root is not a private directory")
+            continue
+        if relative in GENERATED_FILES and name == relative:
+            root = workspace / relative
+            require(root.is_file() and not root.is_symlink(), "generated output is not a regular file")
+            continue
+        # Git may report a particular ignored descendant instead of the
+        # entire generated directory. The exact admitted root must exist.
+        matching = [root for root in GENERATED_DIRS if relative.startswith(root + "/")]
+        require(bool(matching) and all((workspace/root).is_dir() and not (workspace/root).is_symlink() for root in matching),
+                "unexpected ignored file outside reviewed generated outputs")
 
 def validate_local_admission(sha: str):
     require(policy.is_hex(sha, policy.SHA), "exact 40-character SHA required")
@@ -76,6 +153,7 @@ def validate_local_admission(sha: str):
             workspace.resolve() == workspace, "missing exact isolated checkout")
     require(git(workspace, "rev-parse", "HEAD").decode().strip() == sha, "workspace SHA mismatch")
     require(not git(workspace, "status", "--porcelain", "--untracked-files=no").strip(), "tracked source modified")
+    reject_local_configuration(workspace)
     file_hash = hashlib.sha256(git(workspace, "show", sha+":.github/workflows/ci.yml")).hexdigest()
     require(file_hash == policy.CI_WORKFLOW_SHA256, "CI workflow is not the reviewed fast plan")
     return workspace

@@ -52,6 +52,81 @@ class ControllerLogTests(unittest.TestCase):
             self.assertRaises(c.policy.VerificationError,self.parsed,changed,"tablet-tools",0)
 
 class AdmissionTests(unittest.TestCase):
+    def test_dotenv_rejected_by_name_without_reading_content(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root/".env.example").write_text("public sample")
+            with patch.object(c,"git",return_value=b""):
+                c.reject_local_configuration(root)
+                app=root/"apps"/"web"
+                app.mkdir(parents=True)
+                (app/".env.local").write_text("not read")
+                with self.assertRaises(c.policy.VerificationError):
+                    c.reject_local_configuration(root)
+                (app/".env.local").unlink()
+                generated=root/"node_modules"
+                generated.mkdir()
+                (generated/".env").write_text("not read")
+                with self.assertRaises(c.policy.VerificationError):
+                    c.reject_local_configuration(root)
+
+    def test_workspace_scan_error_fails_closed(self):
+        def failed_walk(*args, **kwargs):
+            kwargs["onerror"](PermissionError())
+            return []
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(c.os,"walk",side_effect=failed_walk):
+                with self.assertRaises(c.policy.VerificationError):
+                    c.reject_local_configuration(Path(temp).resolve())
+
+    def test_unexpected_untracked_source_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(c,"git",return_value=b"unexpected.ts\0"):
+                with self.assertRaises(c.policy.VerificationError):
+                    c.reject_local_configuration(Path(temp).resolve())
+
+    def test_exact_ignored_roots_and_files_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            (root/"node_modules").mkdir()
+            generated=root/"apps/cloud"
+            generated.mkdir(parents=True)
+            (generated/"tsconfig.tsbuildinfo").write_text("fixture output")
+            with patch.object(c,"git",side_effect=[b"",b"node_modules/\0apps/cloud/tsconfig.tsbuildinfo\0"]):
+                c.reject_local_configuration(root)
+            with patch.object(c,"git",side_effect=[b"",b"apps/cloud/weft.db\0"]):
+                with self.assertRaises(c.policy.VerificationError): c.reject_local_configuration(root)
+
+    def test_internal_link_allowed_but_broken_or_escape_rejected_even_in_generated_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            outer=Path(temp).resolve()
+            root=outer/"workspace"
+            root.mkdir()
+            target=outer/"outside"
+            target.write_text("outside fixture")
+            generated=root/"node_modules"
+            generated.mkdir()
+            inside=root/"source"
+            inside.write_text("inside fixture")
+            link=generated/"link"
+            link.symlink_to(inside)
+            with patch.object(c,"git",side_effect=[b"",b"node_modules/\0"]):
+                c.reject_local_configuration(root)
+            for bad in (target,outer/"missing"):
+                link.unlink()
+                link.symlink_to(bad)
+                with patch.object(c,"git",return_value=b""):
+                    with self.assertRaises(c.policy.VerificationError): c.reject_local_configuration(root)
+
+    def test_generated_root_cannot_be_redirected_by_symlink(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            inside=root/"inside"
+            inside.mkdir()
+            (root/"node_modules").symlink_to(inside,target_is_directory=True)
+            with patch.object(c,"git",side_effect=[b"",b"node_modules/\0"]):
+                with self.assertRaises(c.policy.VerificationError): c.reject_local_configuration(root)
+
     def test_explicit_current_pr_base_required(self):
         def api(path): return {"base":{"sha":"b"*40}}
         with patch.object(c.policy,"github",api):
