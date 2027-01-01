@@ -211,6 +211,8 @@ mod tests {
                 overlay_checked: false,
                 pen_run: None,
                 emitted: None,
+                #[cfg(unix)]
+                image_free_digest: None,
             },
         );
         assert_eq!(right.compare(&report), Ok(Comparison::Conflict));

@@ -132,6 +132,48 @@ fn a_new_drawing_is_signed_from_its_new_pens_only() -> R<()> {
     Ok(())
 }
 
+#[test]
+fn loading_a_page_during_commit_cannot_certify_a_stale_journal(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault = Vault::new(&[1; 16], &[2; 32])?;
+    let mut source = Log::new(vault.clone());
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("receiver");
+    std::fs::create_dir(&root)?;
+    let mut receiver = Journal::open(&root, vault.clone())?;
+    let page = EDITED.strip_suffix("/ink").unwrap();
+    for packet in [
+        save(&mut source, &[(EDITED, MAKO)])?,
+        paste(&mut source, 0)?,
+    ] {
+        receiver.receive(&packet.save, &packet.objects)?;
+    }
+    receiver.log().warm_page_projection(page);
+    let bytes = receiver.read("", EDITED)?.unwrap();
+    let digest = Sha256::digest(&bytes).into();
+    assert_eq!(receiver.log().image_free_digest(EDITED), Some(digest));
+    let switched = dir.path().join("moved");
+    std::fs::rename(&root, &switched)?;
+    assert!(receiver.check_page("", page).is_err());
+    std::fs::rename(&switched, &root)?;
+    receiver.check_page("", page)?;
+    let next = paste(&mut source, 1)?;
+    receiver.receive(&next.save, &next.objects)?;
+    assert_ne!(receiver.log().image_free_digest(EDITED), Some(digest));
+    receiver.log().warm_page_projection(page);
+    let after = full(&source);
+    assert_eq!(
+        receiver.log().image_free_digest(EDITED),
+        Some(Sha256::digest(after.page()).into())
+    );
+    drop(receiver);
+    let cold = Journal::open(&root, vault)?;
+    assert!(cold.log().image_free_digest(EDITED).is_none());
+    cold.check_page("", page)?;
+    check(cold.log(), &after, 0..2)?;
+    Ok(())
+}
+
 // Replay every signed contribution without consulting the current projection.
 // Equality includes hidden move and erase evidence absent from the .rm export.
 fn full(log: &Log) -> ink::NativeCheckpoint {

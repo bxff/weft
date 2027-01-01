@@ -104,6 +104,8 @@ fn prior(retention: Retention, origin: u8) -> Log {
             overlay_checked: false,
             pen_run: None,
             emitted: None,
+            #[cfg(unix)]
+            image_free_digest: None,
         },
     );
     log

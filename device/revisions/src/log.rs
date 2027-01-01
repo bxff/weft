@@ -1268,13 +1268,44 @@ impl Log {
         self.inspect(key, selected.as_deref(), |v| v.bytes(self, &mut fetch))
     }
 
-    // Pure current projection cache fill. Do not display/copy bytes or
-    // resolve external objects, and let ordinary validation retry errors.
+    // Only immutable data from the current selection. No physical reads,
+    // object fetches or durable receipts before the journal worker returns.
     #[cfg(unix)]
     pub(crate) fn warm_page_projection(&self, page: &str) {
-        for suffix in ["ink", "overlay"] {
-            let _ = self.inspect(&format!("{page}/{suffix}"), None, |_| Ok(()));
+        let ink = format!("{page}/ink");
+        let overlay = format!("{page}/overlay");
+        if self.inspect(&ink, None, |_| Ok(())).is_err()
+            || self.inspect(&overlay, None, |_| Ok(())).is_err()
+            || !self.checked_current_overlay(&overlay)
+        {
+            return;
         }
+        let mut cache = self.cache.borrow_mut();
+        let Some(row) = cache.get_mut(&ink) else {
+            return;
+        };
+        let delta::Cached::Page(selected) = &row.value else {
+            return;
+        };
+        // A translated text order can require another full observation.
+        // Leave that and pages depending on assets to normal validation.
+        let std::borrow::Cow::Borrowed(bytes) = selected.delivery_bytes() else {
+            return;
+        };
+        if ink::images(bytes).is_some_and(|assets| assets.is_empty()) {
+            row.image_free_digest = Some(Box::new(Sha256::digest(bytes).into()));
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn image_free_digest(&self, key: &str) -> Option<[u8; 32]> {
+        self.require_link().ok()?;
+        self.cache
+            .borrow()
+            .get(key)?
+            .image_free_digest
+            .as_deref()
+            .copied()
     }
 
     // Only local, non-reentrant validation may run on a borrowed file.

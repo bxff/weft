@@ -2861,6 +2861,8 @@ fn appended_owner_run_belongs_only_to_current_native_cache_and_claims() {
         overlay_checked: false,
         pen_run: None,
         emitted: None,
+        #[cfg(unix)]
+        image_free_digest: None,
     };
     assert_eq!(
         restored

@@ -337,6 +337,9 @@ pub(super) struct CacheRow {
     pub pen_run: Option<ink::PenRun>,
     // Exact live ownership, weaker than the chain required by append_pens.
     pub emitted: Option<ink::Emission>,
+    // Bytes belong to this exact current page, never to its next revision.
+    #[cfg(unix)]
+    pub image_free_digest: Option<Box<[u8; 32]>>,
 }
 
 #[derive(Default)]
@@ -406,6 +409,8 @@ pub(super) fn fold(
         overlay_checked: proof.overlay_checked,
         pen_run: proof.pen_run,
         emitted: proof.emitted,
+        #[cfg(unix)]
+        image_free_digest: None,
     })
 }
 

@@ -173,21 +173,27 @@ impl Journal {
     }
 
     pub fn check_page(&self, tip: &str, page: &str) -> io::Result<()> {
-        let ink = self.read(tip, &format!("{page}/ink"))?;
-        let bytes = ink.as_deref().unwrap_or_default();
+        let key = format!("{page}/ink");
         let overlay = format!("{page}/overlay");
-        let valid = if tip.is_empty()
-            && self.view(tip).is_none()
-            && self.log.checked_current_overlay(&overlay)
-        {
-            true
-        } else {
-            self.inspect_file(tip, &overlay, |sheet| {
+        let current = tip.is_empty() && self.view(tip).is_none();
+        let bound = current && self.log.checked_current_overlay(&overlay);
+        if bound {
+            if let Some(digest) = self.log.image_free_digest(&key) {
+                // Warming may precede a failed commit. Only a healthy
+                // journal may promote this exact logical page to a check.
+                self.check_root()?;
+                self.remember_ink(page, || digest);
+                return Ok(());
+            }
+        }
+        let ink = self.read(tip, &key)?;
+        let bytes = ink.as_deref().unwrap_or_default();
+        let valid = bound
+            || self.inspect_file(tip, &overlay, |sheet| {
                 sheet.is_none_or(|s| {
                     crate::overlay::reconcile_overlay(bytes, bytes, s).as_deref() == Some(s)
                 })
-            })?
-        };
+            })?;
         if !valid {
             return Err(stale());
         }
@@ -200,24 +206,29 @@ impl Journal {
                 return Err(stale());
             }
         }
-        if tip.is_empty() && self.view(tip).is_none() && ink.is_some() {
-            let mut recent = self.checked_ink.borrow_mut();
-            let tag = self.log.tag();
-            if recent
-                .back()
-                .is_none_or(|row| row.tag != tag || row.page != page)
-            {
-                if recent.len() == 2 {
-                    recent.pop_front();
-                }
-                recent.push_back(CheckedInk {
-                    tag,
-                    page: page.to_owned(),
-                    digest: Sha256::digest(bytes).into(),
-                });
-            }
+        if current && ink.is_some() {
+            self.remember_ink(page, || Sha256::digest(bytes).into());
         }
         Ok(())
+    }
+
+    fn remember_ink(&self, page: &str, digest: impl FnOnce() -> [u8; 32]) {
+        let mut recent = self.checked_ink.borrow_mut();
+        let tag = self.log.tag();
+        if recent
+            .back()
+            .is_some_and(|row| row.tag == tag && row.page == page)
+        {
+            return;
+        }
+        if recent.len() == 2 {
+            recent.pop_front();
+        }
+        recent.push_back(CheckedInk {
+            tag,
+            page: page.to_owned(),
+            digest: digest(),
+        });
     }
 
     /// Read the exact target bytes and their physical delivery digest.
