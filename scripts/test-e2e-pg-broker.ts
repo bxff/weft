@@ -34,6 +34,9 @@ try {
             assert.equal((await fetch(relay.origin + '/api/health')).status, 200)
         } finally { await relay.stopAndWait() }
     } finally { await second.close() }
+    // Invalid lease addresses are rejected before making any connection.
+    await assert.rejects(startTestRelay({}, { databaseUrl: 'postgres://wrong@localhost/not-a-private-lease' }))
+    await assert.rejects(startTestRelay({}, { databaseUrl: first.url }))
     const third = await broker.allocate()
     assert.notEqual(new URL(third.url).pathname, secondUrl.pathname)
     // Intentionally leave this lease for broker teardown.
