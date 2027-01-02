@@ -1218,6 +1218,65 @@ fn overlay_validation_builds_one_projection_per_distinct_page() {
     }
 }
 
+#[test]
+fn edit_view_agrees_with_full_ownership_and_placement_queries() {
+    let mut w = Writer {
+        data: tests::photo(),
+        ..Default::default()
+    };
+    // Deliberately scramble clocks, repeat one across authors, and include
+    // both a non-owning system pen and a tombstone in the same layer.
+    for id in [(2, 19), (0, 17), (1, 19), (2, 16), (2, 18)] {
+        tests::stroke(&mut w, id, END, 0, id == (2, 18));
+    }
+    let mut page = tests::read(&w.data);
+    let table = authors(&w.data).unwrap();
+    let Value::Line((_, attr), ..) = &mut page.items.get_mut(&(1, 19)).unwrap().value else {
+        unreachable!()
+    };
+    *attr = Some(123);
+    let mixed = page.write(&table, &table, 0).unwrap();
+    let mako = include_bytes!("../../../../fixtures/mako-p1.rm");
+    for bytes in [mixed.as_slice(), mako.as_slice()] {
+        let owned = edit_lines(bytes).unwrap();
+        let placed = live_placements(bytes).unwrap();
+        let view = EditView::read(bytes, true).unwrap();
+        assert_eq!(view.lines.values().map(Vec::len).sum::<usize>(), owned.len());
+        for (&id, &line) in &owned {
+            assert_eq!(view.line(&id), Some(line));
+        }
+        assert_eq!(owned.len() + view.other.len(), placed.len());
+        assert!(placed.iter().all(|id| view.placed(id)));
+    }
+    let view = EditView::read(&mixed, true).unwrap();
+    for id in [([0; 16], 17), ([2; 16], 15)] {
+        assert!(view.placed(&id) && view.line(&id).is_none());
+    }
+    assert!(!view.placed(&([2; 16], 18)));
+}
+
+#[test]
+fn edit_view_checks_unclaimed_parents_only_where_the_full_reader_does() {
+    let mut w = Writer {
+        data: tests::photo(),
+        ..Default::default()
+    };
+    tests::stroke(&mut w, (1, 19), END, 0, false);
+    let table = authors(&w.data).unwrap();
+    let mut page = tests::read(&w.data);
+    page.order.retain(|r| *r != Record::Layer((0, 11)));
+    for root in [false, true] {
+        if root {
+            page.items.get_mut(&(1, 19)).unwrap().parent = ROOT;
+        }
+        let bytes = page.write(&table, &table, 0).unwrap();
+        assert_eq!(edit_lines(&bytes).is_some(), root);
+        assert_eq!(EditView::read(&bytes, false).is_some(), root);
+        assert!(live_placements(&bytes).is_none());
+        assert!(EditView::read(&bytes, true).is_none());
+    }
+}
+
 /// Compare native ownership by pen data and parent identity, independent of
 /// author slots. Hidden layers still own their ink, erased links do not.
 pub(crate) fn live_lines(ink: &[u8]) -> Option<HashMap<Portable, Projection<'_>>> {
@@ -1226,12 +1285,72 @@ pub(crate) fn live_lines(ink: &[u8]) -> Option<HashMap<Portable, Projection<'_>>
     binding_lines(ink, false)
 }
 
-// Only a new edit can compare the original file to a renumbered replay.
-// Historical imports and recovery must reproduce their original decisions.
+// Keep the full map as a reference for the edit and replay tests.
+#[cfg(test)]
 pub(crate) fn edit_lines(ink: &[u8]) -> Option<HashMap<Portable, Projection<'_>>> {
-    #[cfg(test)]
     LINE_PROJECTIONS.set(LINE_PROJECTIONS.get() + 1);
     project_lines(ink, false, true)
+}
+
+// A line can own rendered ink and also be a loose placement. Keep one
+// compact entry per attached pen, including successors a move may discover
+// later. An image or system pen can only be a placement. Drop the decoded
+// scene, including all its tombstones, before reading the other page.
+#[derive(Default)]
+pub(crate) struct EditView<'a> {
+    lines: BTreeMap<Uuid, Vec<(u64, Pen<'a>, Portable)>>,
+    anchors: HashMap<Portable, [u8; 32]>,
+    other: HashSet<Portable>,
+}
+
+impl<'a> EditView<'a> {
+    pub(crate) fn read(ink: &'a [u8], placements: bool) -> Option<Self> {
+        #[cfg(test)]
+        LINE_PROJECTIONS.set(LINE_PROJECTIONS.get() + 1);
+        let (page, table, mut anchors) = projection(ink, false, true)?;
+        let portable = |(slot, clock): Key| (uuid(table[&slot]), clock);
+        let mut view = Self::default();
+        let members = page.items.iter().filter_map(|(&id, item)| {
+            let line = match item.value {
+                Value::Line(pen, ..) if id.0 != 0 => Some(pen),
+                Value::Line(..) | Value::Image(_) if placements => None,
+                _ => return None,
+            };
+            Some((id, line, item.parent))
+        });
+        // Validate every relevant parent chain, even for unclaimed items.
+        let attached = page.attached(members.clone().map(|(_, _, parent)| parent))?;
+        for (id, line, parent) in members {
+            if !attached[&parent] {
+                continue;
+            }
+            let (author, clock) = portable(id);
+            if let Some(pen) = line {
+                let layer = portable(parent);
+                if let Some(anchor) = anchors.remove(&parent) {
+                    view.anchors.insert(layer, anchor);
+                }
+                view.lines.entry(author).or_default().push((clock, pen, layer));
+            } else {
+                view.other.insert((author, clock));
+            }
+        }
+        for lines in view.lines.values_mut() {
+            lines.sort_unstable_by_key(|line| line.0);
+        }
+        Some(view)
+    }
+
+    pub(crate) fn line(&self, &(author, clock): &Portable) -> Option<Projection<'a>> {
+        let lines = self.lines.get(&author)?;
+        let index = lines.binary_search_by_key(&clock, |line| line.0).ok()?;
+        let (_, pen, parent) = lines[index];
+        Some((pen, parent, self.anchors.get(&parent).copied()))
+    }
+
+    pub(crate) fn placed(&self, id: &Portable) -> bool {
+        self.line(id).is_some() || self.other.contains(id)
+    }
 }
 
 // Only a selected, intact retained observation can prove overlay ownership
@@ -1249,6 +1368,36 @@ fn project_lines(
     original: bool,
     portable_layout: bool,
 ) -> Option<HashMap<Portable, Projection<'_>>> {
+    let (page, table, anchors) = projection(ink, original, portable_layout)?;
+    let portable = |(slot, clock): Key| (uuid(table[&slot]), clock);
+    let lines = page
+        .items
+        .iter()
+        .filter_map(|(&id, item)| match item.value {
+            Value::Line(pen, ..) if id.0 != 0 => Some((id, pen, item.parent)),
+            _ => None,
+        });
+    let attached = page.attached(lines.clone().map(|(_, _, parent)| parent))?;
+    Some(
+        lines
+            .filter(|(_, _, parent)| attached[parent])
+            .map(|(id, pen, parent)| {
+                (
+                    portable(id),
+                    (pen, portable(parent), anchors.get(&parent).copied()),
+                )
+            })
+            .collect(),
+    )
+}
+
+// Only a new edit can compare the original file to a renumbered replay.
+// Historical imports and recovery must reproduce their original decisions.
+fn projection(
+    ink: &[u8],
+    original: bool,
+    portable_layout: bool,
+) -> Option<(Page<'_>, Table, HashMap<Key, [u8; 32]>)> {
     let mut table = authors(ink)?;
     let mut page = Page::view(ink, &Slots::new(&table, &table)?, &table).or_else(|| {
         require(original)?;
@@ -1262,7 +1411,6 @@ fn project_lines(
     })?;
     scene::projection_ranges(&mut page)?;
     table.insert(0, [0; 16]);
-    let portable = |(slot, clock): Key| (uuid(table[&slot]), clock);
     // The editor offsets lines by their direct parent's text anchor. Layout
     // can move when text reflows, even if the anchor and pen are unchanged.
     // Compare layout inputs once per anchored layer, ignoring anchor stamps.
@@ -1309,25 +1457,7 @@ fn project_lines(
         }
         anchors.insert(id, <[u8; 32]>::from(hash.finalize()));
     }
-    let lines = page
-        .items
-        .iter()
-        .filter_map(|(&id, item)| match item.value {
-            Value::Line(pen, ..) if id.0 != 0 => Some((id, pen, item.parent)),
-            _ => None,
-        });
-    let attached = page.attached(lines.clone().map(|(_, _, parent)| parent))?;
-    Some(
-        lines
-            .filter(|(_, _, parent)| attached[parent])
-            .map(|(id, pen, parent)| {
-                (
-                    portable(id),
-                    (pen, portable(parent), anchors.get(&parent).copied()),
-                )
-            })
-            .collect(),
-    )
+    Some((page, table, anchors))
 }
 
 fn string<'a>(b: &mut &'a [u8]) -> Option<&'a str> {

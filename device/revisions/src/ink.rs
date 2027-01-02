@@ -117,14 +117,14 @@ pub(crate) use native::recovered_preview;
 #[cfg(unix)]
 pub(crate) use native::{appended_to, erased_new, extended_parent};
 pub(crate) use native::{
-    binding_lines, continued_return, covered_glyph, edit_lines, erased_pen_layers, follow_retired,
+    binding_lines, continued_return, covered_glyph, erased_pen_layers, follow_retired,
     import_retired_erases, line_changes, live_line_origins, live_lines, live_placements,
     placement_changes, retained_join, retained_page, retained_replay, retire_lines, retired,
-    retired_edit, retired_erasures, uuid_string, vacant_covered_pens, LineChanges,
+    retired_edit, retired_erasures, uuid_string, vacant_covered_pens, EditView, LineChanges,
 };
 pub use native::{empty_page, guest_assets, guest_ink, Portable};
 #[cfg(test)]
-pub(crate) use native::{LINE_PROJECTIONS, PEN_READS};
+pub(crate) use native::{edit_lines, LINE_PROJECTIONS, PEN_READS};
 
 /// Legacy pages have no v6 image bindings. A malformed v6 page must not
 /// silently bypass the check as legacy data.

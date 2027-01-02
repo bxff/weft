@@ -982,6 +982,15 @@ fn rebind_placements(page: &mut Overlay, sources: &[&[u8]], ink: &[u8]) -> Optio
         return Some(false);
     }
     let live = crate::ink::live_placements(ink)?;
+    rebind_live(page, sources, ink, |id| live.contains(id))
+}
+
+fn rebind_live(
+    page: &mut Overlay,
+    sources: &[&[u8]],
+    ink: &[u8],
+    placed: impl Fn(&Portable) -> bool,
+) -> Option<bool> {
     let mut links: Option<HashMap<Portable, Portable>> = None;
     let mut changed = false;
     for shape in &mut page.shapes {
@@ -993,7 +1002,7 @@ fn rebind_placements(page: &mut Overlay, sources: &[&[u8]], ink: &[u8]) -> Optio
             for member in items.iter_mut() {
                 let item = &mut member["item"];
                 let id = reference(item)?;
-                if live.contains(&id) {
+                if placed(&id) {
                     continue;
                 }
                 if links.is_none() {
@@ -1296,24 +1305,27 @@ fn project(
     mode: BindingMode,
 ) -> Option<(Overlay, bool, Overlay)> {
     let mut page = Overlay::read(Some(overlay))?;
-    let mut changed = rebind_placements(&mut page, &[current_ink], merged_ink)?;
     if prior.is_none()
         && page.shapes.iter().all(|shape| {
             shape.data["state"] == "live"
                 && shape.data["rendered"].as_array().is_some_and(Vec::is_empty)
         })
     {
+        let changed = rebind_placements(&mut page, &[current_ink], merged_ink)?;
         return Some((page, changed, Overlay::default()));
     }
-    let before = crate::ink::edit_lines(current_ink)?;
+    let placements = page.shapes.iter().any(Shape::has_native_placements);
+    let after = crate::ink::EditView::read(merged_ink, placements)?;
     // A journal validation compares the very same slice. Still parse it
     // and check every claimed line, but build the projection only once.
     let other = if std::ptr::eq(current_ink, merged_ink) {
         None
     } else {
-        Some(crate::ink::edit_lines(merged_ink)?)
+        Some(crate::ink::EditView::read(current_ink, false)?)
     };
-    let after = other.as_ref().unwrap_or(&before);
+    let before = other.as_ref().unwrap_or(&after);
+    let mut changed = placements
+        && rebind_live(&mut page, &[current_ink], merged_ink, |id| after.placed(id))?;
     let mut seen = HashSet::new();
     // A bound arrow recomputes its endpoints from the target shape. Moving
     // one without the other could put the browser and tablet out of step.
@@ -1373,15 +1385,15 @@ fn project(
                         .verify_projection(&shape)?;
                 }
             }
-            shape.projections(|id| after.contains_key(&id) && seen.insert(id))?;
+            shape.projections(|id| after.line(&id).is_some() && seen.insert(id))?;
             page.shapes.push(shape);
             continue;
         }
         let mut missing = Vec::new();
         shape.projections(|id| {
             if before
-                .get(&id)
-                .is_none_or(|line| after.get(&id) != Some(line))
+                .line(&id)
+                .is_none_or(|line| after.line(&id) != Some(line))
             {
                 missing.push(id);
             }
@@ -1398,13 +1410,13 @@ fn project(
         let movable = shape.data["coordinateSpace"] == "page";
         let mut moved = false;
         let proven = missing.iter().all(|id| {
-            before.contains_key(id)
+            before.line(id).is_some()
                 && (changes.erased.contains(id)
                     || changes.moved.get(id).is_some_and(|(to, shift)| {
                         moved |= shift.delta != [0., 0.];
                         (movable || shift.delta == [0., 0.])
-                            && after.contains_key(to)
-                            && !before.contains_key(to)
+                            && after.line(to).is_some()
+                            && before.line(to).is_none()
                     }))
         });
         // Keep the proven native successors but freeze the original pose.
@@ -1415,7 +1427,7 @@ fn project(
         }
         if proven && shape.bind_lines(changes, mode).is_some() {
             shape.projections(|id| {
-                before.contains_key(&id) || (after.contains_key(&id) && seen.insert(id))
+                before.line(&id).is_some() || (after.line(&id).is_some() && seen.insert(id))
             })?;
             page.shapes.push(shape)
         } else {
@@ -1650,6 +1662,14 @@ fn grouped_loose_ink_and_native_arrow_targets_follow_restored_placements_without
     arrow["rendered"] = json!([]);
     arrow["inkTargets"] = json!([{"shapeId":"loose","item":member}]);
     let source = serde_json::to_vec(&json!({"shapes":[group,label,arrow]})).unwrap();
+    // One line is a label, the other is a loose arrow/group target. Read
+    // both exactly once per native page, including same-slice verification.
+    let copy = both.clone();
+    for (after, reads) in [(&both, 2), (&copy, 4)] {
+        crate::ink::PEN_READS.set(0);
+        assert_eq!(reconcile_overlay(&both, after, &source).unwrap(), source);
+        assert_eq!(crate::ink::PEN_READS.get(), reads);
+    }
     let next = restore_refs(
         &source,
         &BTreeMap::from([(([0x11; 16], 15), ([0x22; 16], 75))]),
