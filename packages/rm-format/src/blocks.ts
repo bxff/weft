@@ -312,6 +312,51 @@ const textUtf8 = new TextDecoder()
 const encoder = new TextEncoder()
 type Model = { data: Uint8Array; numbers: Float64Array }
 
+function unpackPoints(v: Float64Array, p: number, count: number) {
+    const points = new Array<Point>(count)
+    for (let i = 0; i < count; i++) {
+        const x = v[p++]!, y = v[p++]!, speed = v[p++]!
+        const width = v[p++]!, direction = v[p++]!, pressure = v[p++]!
+        points[i] = { x, y, speed, direction, width, pressure }
+    }
+    return points
+}
+
+// Require both the original line and property getter. A line can be
+// copied or have 'points' replaced or deleted. Once the array is exposed
+// even a nested point may be changed through an alias, so never reuse it.
+const samples = new WeakMap<Line, { get: () => Point[]; bytes: Uint8Array }>()
+
+function deferSamples(line: Line, bytes: Uint8Array) {
+    let points: Point[]
+    function expose(value: Point[]) {
+        points = value
+        samples.delete(line)
+        const descriptor = Object.getOwnPropertyDescriptor(line, 'points')
+        if (descriptor?.configurable && descriptor.get === get && descriptor.set === set) {
+            Object.defineProperty(line, 'points', { value, writable: true })
+        }
+    }
+    function get() {
+        const raw = samples.get(line)?.bytes
+        if (raw) {
+            const { numbers } = transfer(raw, [], api => api.unpack_samples())
+            expose(unpackPoints(numbers, 1, numbers[0]!))
+        }
+        return points
+    }
+    function set(this: Line, value: Point[]) {
+        if (this !== line) {
+            Object.defineProperty(this, 'points', { value, enumerable: true, configurable: true, writable: true })
+            return
+        }
+        if (Object.isFrozen(this)) throw new TypeError('Cannot assign to frozen line')
+        expose(value)
+    }
+    samples.set(line, { get, bytes })
+    Object.defineProperty(line, 'points', { enumerable: true, configurable: true, get, set })
+}
+
 /** Bind native fields to the mutable SDK model. Only Rust sees the page bytes. */
 class View {
     private scalar = 0
@@ -413,17 +458,12 @@ class View {
                 if (present) {
                     const tool = this.n(), color = this.n(), thicknessScale = this.n(), startingLength = this.n()
                     const count = this.n()
-                    const points = new Array<Point>(count)
-                    const v = this.model.numbers
-                    let p = this.scalar
-                    for (let i = 0; i < count; i++) {
-                        const x = v[p++]!, y = v[p++]!, speed = v[p++]!
-                        const width = v[p++]!, direction = v[p++]!, pressure = v[p++]!
-                        points[i] = { x, y, speed, direction, width, pressure }
-                    }
-                    this.scalar = p
+                    const raw = count === -1 ? this.bytes() : undefined
+                    const points = raw ? [] : unpackPoints(this.model.numbers, this.scalar, count)
+                    if (!raw) this.scalar += count * 6
                     line = { kind: 'line', tool, color, thicknessScale, startingLength, points,
                         timestamp: this.id(), moveId: this.n() ? this.id() : null }
+                    if (raw) deferSamples(line, raw)
                 }
                 const block: SceneLineItemBlock = { ...fields, type: 'sceneLineItem', line,
                     extraValueData: present ? this.bytes() : EMPTY }
@@ -530,6 +570,9 @@ export function convertLegacyPage(data: ArrayBuffer | Uint8Array, options: Legac
 }
 
 export interface ReadOptions {
+    /** For editing drafts. An unread line has an accessor until its first
+     * points read or assignment. The default returns plain data properties. */
+    deferPoints?: boolean
     /** Allow a display projection only when the document cannot be edited. */
     readOnly?: boolean
     /** Required only when opening v3–5. An existing v6 migration is retained. */
@@ -555,13 +598,13 @@ export function layerBlocks(node: CrdtId, left: CrdtId): RmBlock[] {
     return unpack(transfer(EMPTY, [node.part1, node.part2, left.part1, left.part2], api => api.layer()))
 }
 
-export function* readBlocks(data: ArrayBuffer | Uint8Array, { strictFraming = false, reader = '3.29', legacy }: ReadOptions = {}): Generator<RmBlock> {
+export function* readBlocks(data: ArrayBuffer | Uint8Array, { strictFraming = false, reader = '3.29', legacy, deferPoints = false }: ReadOptions = {}): Generator<RmBlock> {
     let input = data instanceof Uint8Array ? data : new Uint8Array(data)
     if (legacy) {
         const version = transfer(input.subarray(0, HEADER_V6.length), [], api => api.version()).numbers[0]!
         if (version >= 3 && version <= 5) input = convertLegacyPage(input, legacy)
     }
-    const blocks = unpack(transfer(input, [], api => api.decode(strictFraming, reader === '3.26')))
+    const blocks = unpack(transfer(input, [], api => api.decode(strictFraming, reader === '3.26', deferPoints)))
     yield* resolveText(blocks, sequenceAuthors(blocks))
 }
 
@@ -572,7 +615,7 @@ export function readBodyFrames(bytes: Uint8Array, parent: readonly RmBlock[]): R
     const input = new Uint8Array(HEADER_V6.length + bytes.length)
     input.set(HEADER_V6)
     input.set(bytes, HEADER_V6.length)
-    const blocks = unpack(transfer(input, [], api => api.decode(true, false)))
+    const blocks = unpack(transfer(input, [], api => api.decode(true, false, true)))
     return blocks.some(b => b.type === 'rootText') ? [...resolveText(blocks, sequenceAuthors(parent))] : blocks
 }
 
@@ -657,14 +700,15 @@ class Projection {
             : block.type === 'sceneTombstoneItem' && block.__wireType != null ? block.__wireType : tags[block.type]
         this.n(tag)
         this.n(block.version.min)
-        this.n(block.version.current)
+        const current = block.version.current
+        this.n(current)
         this.bytes(block.headerExtension ?? EMPTY)
         this.n(block.type === 'raw')
-        this.body(block)
+        this.body(block, current)
         this.bytes(block.extraData)
     }
 
-    body(block: RmBlock) {
+    body(block: RmBlock, current = 0) {
         if ('itemId' in block) {
             this.id(block.parentId)
             this.id(block.itemId, block.deletedLength)
@@ -733,7 +777,7 @@ class Projection {
                 const { line } = block
                 if (!this.visit) {
                     this.n(line !== null)
-                    if (line) this.line(line)
+                    if (line) this.line(line, current)
                 }
                 if (!line) return
                 this.id(line.timestamp)
@@ -793,11 +837,17 @@ class Projection {
         this.bytes(block.extraValueData)
     }
 
-    private line(line: Line) {
+    private line(line: Line, version: number) {
         this.n(line.tool)
         this.n(line.color)
         this.n(line.thicknessScale)
         this.n(line.startingLength)
+        const packed = version >= 2 && samples.get(line)
+        if (packed && Object.getOwnPropertyDescriptor(line, 'points')?.get === packed.get) {
+            this.n(-1)
+            this.bytes(packed.bytes)
+            return
+        }
         const points = line.points
         const count = points.length
         this.n(count)

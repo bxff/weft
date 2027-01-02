@@ -8,7 +8,8 @@ interface Native {
     data(index: number): number
     value_count(): number
     byte_count(): number
-    decode(strict: boolean, previous: boolean): number
+    decode(strict: boolean, previous: boolean, deferPoints: boolean): number
+    unpack_samples(): number
     version(): number
     split_lines(): number
     convert(width: number, height: number, landscape: boolean): number

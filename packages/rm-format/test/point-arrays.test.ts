@@ -205,3 +205,128 @@ test('a nonfinite sample makes the whole stroke opaque without affecting the nex
         expect(bytes.equals(doc.serialize())).toBeTrue()
     }
 })
+
+function deferred(data: Uint8Array) {
+    return RmDocument.parse(data, { strictFraming: true, deferPoints: true })
+}
+
+test('unchanged sample payloads survive different writer fields, source reuse and another codec call', () => {
+    const a = Array.from({ length: 1025 }, (_, i) => point(i))
+    a[1]!.x = -0
+    const b = [point(41)]
+    const initial = rows(page(a, b, []))
+    initial[0]!.extraValueData = Uint8Array.of(0x93, 0x10)
+    initial[0]!.emptyMoveId = true
+    initial[1]!.extraData = Uint8Array.of(0x19, 0x44)
+    const original = writeBlocks(initial)
+    const input = original.slice()
+    const doc = deferred(input)
+    input.fill(0)
+    const expected = RmDocument.parse(original)
+    const [first, next] = rows(doc)
+    for (const d of [doc, expected]) {
+        const [old, newer] = rows(d)
+        old!.line!.thicknessScale = 1.25
+        old!.line!.color = PenColor.BLUE
+        newer!.line!.moveId = old!.itemId
+    }
+    // Changes to the body and opaque tails survive without making a
+    // snapshot of the mutable point array or of its enclosing frame.
+    expect(doc.serialize()).toEqual(expected.serialize())
+    const nested = page(Array.from({ length: 8193 }, (_, i) => point(i)))
+    expect(deferred(nested.serialize()).serialize()).toEqual(nested.serialize())
+    const copy = { ...first!.line! }
+    const points = copy.points
+    expect(Array.isArray(points)).toBe(true)
+    expect(Object.is(points[1]!.x, -0)).toBe(true)
+    expect(points).toBe(first!.line!.points)
+    expect(points).toEqual(a)
+    next!.line!.points = points
+    points[1]!.x = 18.75
+    const round = rows(RmDocument.parse(doc.serialize()))
+    expect(round[0]!.line!.points).toEqual(points)
+    expect(round[1]!.line!.points).toEqual(points)
+    expect(round[2]!.line!.points).toEqual([])
+    points[1]!.y = Infinity
+    expect(() => doc.serialize()).toThrow()
+})
+
+test('an unread array can be replaced, deleted, frozen or observed through another object', () => {
+    const bytes = page([point(1)], [point(2)], [point(3)], [point(4)], [point(5)]).serialize()
+    const doc = deferred(bytes)
+    const [a, b, c, d, e] = rows(doc)
+    Object.defineProperty(a!.line!, 'points', { value: [point(7)], enumerable: true })
+    b!.line = new Proxy(b!.line!, { get(line, key) {
+        return key === 'points' ? [point(8)] : Reflect.get(line, key)
+    } })
+    Object.freeze(c!.line!)
+    expect(() => { c!.line!.points = [point(100)] }).toThrow()
+    c!.line!.points[0]!.width = 2
+    const saved = d!.line!.points
+    Object.defineProperty(d!.line!, 'points', { get() {
+        expect(rows(deferred(bytes))[0]!.line!.points[0]).toEqual(point(1))
+        return saved
+    } })
+    saved[0]!.pressure = 1
+    tombstoneItem(e!)
+    expect(rows(RmDocument.parse(doc.serialize())).map(row => row.line?.points)).toEqual([
+        [point(7)], [point(8)], [{ ...point(3), width: 2 }], [{ ...point(4), pressure: 1 }], undefined,
+    ])
+    const unread = deferred(bytes)
+    expect(Reflect.deleteProperty(rows(unread)[0]!.line!, 'points')).toBeTrue()
+    expect(() => unread.serialize()).toThrow()
+})
+
+test('a draft stops deferring points after first access without clobbering property changes', () => {
+    const doc = deferred(page([point(4)], [point(8)], [point(7)]).serialize())
+    const [a, b, c] = rows(doc).map(r => r.line!)
+    Object.defineProperty(a!, 'points', { enumerable: false })
+    const alias = a!.points
+    expect(Object.keys(a!)).not.toContain('points')
+    Object.defineProperty(a!, 'points', { writable: false })
+    expect(a!.points).toBe(alias)
+    let writes = 0
+    Object.defineProperty(b!, 'points', { set() { writes++ } })
+    expect(b!.points).toEqual([point(8)])
+    b!.points = [point(123)]
+    expect(writes).toBe(1)
+    c!.points = alias
+    alias[0]!.x = -43
+    expect(Object.getOwnPropertyDescriptor(c!, 'points')?.writable).toBe(true)
+    expect(rows(RmDocument.parse(doc.serialize())).map(r => r.line!.points)).toEqual([alias, [point(8)], alias])
+})
+
+test('point packing cannot outlive a change of the line version in either direction', () => {
+    const v1 = { ...point(7), speed: 3.75, width: 2.5, direction: 63.75, pressure: 127.5 }
+    const doc = page([v1], [point(4)])
+    rows(doc)[0]!.version.current = 1
+    const data = doc.serialize()
+    const change = (page: RmDocument) => {
+        const [a, b] = rows(page)
+        a!.version.current = 2
+        b!.version.current = 1
+        return page.serialize()
+    }
+    expect(deferred(data).serialize()).toEqual(RmDocument.parse(data).serialize())
+    expect(change(deferred(data))).toEqual(change(RmDocument.parse(data)))
+})
+
+test('a malformed sample stays opaque without shifting or hiding later pens', () => {
+    const original = page([point(111)], [point(2)]).serialize()
+    const find = Buffer.alloc(9)
+    find.set([0x5c, 14, 0, 0, 0])
+    find.writeFloatLE(point(111).x, 5)
+    const first = Buffer.from(original).indexOf(find)
+    expect(first).toBeGreaterThan(0)
+    for (const value of ['partial', 'x', 'y']) {
+        const bytes = Buffer.from(original)
+        if (value === 'partial') bytes[first + 1] = 13
+        else bytes.writeFloatLE(value === 'x' ? NaN : -Infinity, first + (value === 'x' ? 5 : 9))
+        const expected = RmDocument.parse(bytes)
+        const doc = deferred(bytes)
+        expect(doc.blocks.filter(b => b.type === 'raw')).toHaveLength(1)
+        expect(doc.blocks.filter(b => b.type === 'raw')).toEqual(expected.blocks.filter(b => b.type === 'raw'))
+        expect(doc.serialize()).toEqual(new Uint8Array(bytes))
+        expect(rows(doc)[0]!.line!.points).toEqual([point(2)])
+    }
+})

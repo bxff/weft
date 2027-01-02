@@ -84,12 +84,8 @@ fn pen_payload(data: &mut &[u8], version: u8, native: bool) -> Option<()> {
         }
         return Some(());
     }
-    require(version >= 2 && points.len().is_multiple_of(14))?;
-    for mut xy in points.chunks_exact(14) {
-        require(f32::from_bits(number(&mut xy)?).is_finite())?;
-        require(f32::from_bits(number(&mut xy)?).is_finite())?;
-    }
-    Some(())
+    require(version >= 2)?;
+    crate::codec::check_samples(points).ok()
 }
 
 mod native;
@@ -122,9 +118,9 @@ pub(crate) use native::{
     placement_changes, retained_join, retained_page, retained_replay, retire_lines, retired,
     retired_edit, retired_erasures, uuid_string, vacant_covered_pens, EditView, LineChanges,
 };
-pub use native::{empty_page, guest_assets, guest_ink, Portable};
 #[cfg(test)]
 pub(crate) use native::{edit_lines, LINE_PROJECTIONS, PEN_READS};
+pub use native::{empty_page, guest_assets, guest_ink, Portable};
 
 /// Legacy pages have no v6 image bindings. A malformed v6 page must not
 /// silently bypass the check as legacy data.

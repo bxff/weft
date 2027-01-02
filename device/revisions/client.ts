@@ -302,6 +302,13 @@ function samePage(a: Uint8Array, b: Uint8Array) {
     return true
 }
 
+// The editor normally changes a few records and needs the surrounding
+// IDs but no samples from other strokes. A fresh open draws the whole page
+// and still uses the ordinary array representation.
+function editDraft(bytes: Uint8Array, inkOnly: boolean) {
+    return checkedTextPage(() => RmDocument.parse(bytes, { deferPoints: true }), inkOnly)
+}
+
 // The codec checked both frame boundaries, the prelude and the author
 // tables. Consume this private parent once, moving the unchanged suffix
 // by record count so both insertions and deletions preserve physical order.
@@ -3799,8 +3806,10 @@ export class Notebook {
         else this.requireParent(parent)
         const stream=this.active
         const readingInk = typeof edit !== 'string' && !edit.some(op => op.type === 'edit-root-text')
-        const [{key,before,doc:base},prior]=await Promise.all([
-            this.nativePage(parent,page,readingInk),this.read(parent,page+'/overlay')])
+        const [{key,before,ink:input},prior]=await Promise.all([
+            this.nativeBytes(parent,page,stream),this.read(parent,page+'/overlay')])
+        if (stream.connection.budget) await stream.connection.budget.pause(stream.signal)
+        const base = editDraft(input, readingInk)
         timing?.end('readPage')
         // Capture the actual batch once, retaining operation identity for
         // native bindings. A text command can join while the read is open.
@@ -3832,7 +3841,7 @@ export class Notebook {
         // Each attempt consumes its own parse. A retry must start from
         // the signed bytes again, never a pending or caller-visible model.
         const reuse = author && before && originalPage === raw ? before : undefined
-        let draft: RmDocument | undefined = raw === originalPage ? base : parseTextPage(originalPage, inkOnly)
+        let draft: RmDocument | undefined = raw === originalPage ? base : editDraft(originalPage, inkOnly)
         timing?.end('preparePage')
         type PreparedPage = {
             authorUuid: string
@@ -3852,7 +3861,7 @@ export class Notebook {
         try {
             const prepare = (authorUuid: string, clockFloor: number): (() => PreparedPage) => {
                 timing?.end('allocate')
-                const source = draft ?? parseTextPage(originalPage, inkOnly)
+                const source = draft ?? editDraft(originalPage, inkOnly)
                 draft = undefined
                 const doc = reuse ? source.forkForInkEdits() : source
                 let overlay = parseOverlay(prior)
@@ -3886,7 +3895,7 @@ export class Notebook {
                 return () => {
                     const span = reuse ? EditSet.changed_frames(reuse, after) : undefined
                     const saved = span ? checkedTextPage(() => revisePage(source, after, span), inkOnly)
-                        : parseTextPage(after, inkOnly)
+                        : editDraft(after, inkOnly)
                     if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
                     const verified = span && checkedFrames(span, after, saved)
                     if (!verified && !samePage(after, saved.serialize())) throw Error('Native page did not round-trip')
@@ -3948,7 +3957,7 @@ export class Notebook {
             ? new Uint8Array(ink) : undefined
         return {
             revision, ...checked?.bindings,
-            doc: identical?.doc ?? parseTextPage(ink, inkOnly),
+            doc: identical?.doc ?? editDraft(ink, inkOnly),
             overlay: checked && sameBytes(overlay ?? null, checked.encoded ?? null) ? checked.overlay : parseOverlay(overlay),
         }
     }

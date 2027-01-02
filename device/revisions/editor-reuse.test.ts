@@ -93,6 +93,11 @@ test.serial('signed Mako pastes reuse only the exact accepted page and survive a
     const original = await Bun.file(new URL('../../fixtures/mako-p1.rm', import.meta.url)).bytes()
     const page = crypto.randomUUID(), { book, key } = await start(original, page)
     const journal = await book.editorPage(page)
+    // Opening displays the entire page. While editing, keep the original
+    // samples packed through serialization, verification and acceptance.
+    const unread = (doc: RmDocument) => doc.blocks.filter(b => b.type === 'sceneLineItem' &&
+        b.line && Object.getOwnPropertyDescriptor(b.line, 'points')?.get).length
+    expect(unread(journal.doc)).toBe(0)
     const first = await save(book, page, journal, label(1))
     expect(first.previousEncodes).toBe(1)
     expect(first.proposalEncodes).toBe(2)
@@ -105,9 +110,11 @@ test.serial('signed Mako pastes reuse only the exact accepted page and survive a
     expect(second.previousEncodes).toBe(1)
     expect(second.proposalEncodes).toBe(1)
     expect(sameBytes(second.doc.serialize(), second.accepted)).toBeTrue()
+    expect(unread(second.doc)).toBeGreaterThanOrEqual(3287)
     const oldLine = second.doc.blocks.find(b => b.type === 'sceneLineItem' && b.line)
     if (oldLine?.type !== 'sceneLineItem') throw Error('Missing native pen')
     oldLine.line!.points[0]!.x += 123
+    expect(Object.getOwnPropertyDescriptor(oldLine.line!, 'points')?.writable).toBeTrue()
     second.doc.blocks.splice(0)
     second.overlay.shapes.splice(0)
     const third = await save(book, page, journal, label(3))

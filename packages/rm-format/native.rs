@@ -66,15 +66,20 @@ pub fn layout() -> bool {
 }
 
 #[no_mangle]
-pub fn decode(strict: bool, previous: bool) -> bool {
+pub fn decode(strict: bool, previous: bool, defer_points: bool) -> bool {
     run(|input, output| {
         let reader = if previous {
             Reader::PaperPro326
         } else {
             Reader::PaperPro329
         };
-        codec::decode_page(&input.bytes, reader, strict, output)
+        codec::decode_records(&input.bytes, reader, strict, defer_points, output)
     })
+}
+
+#[no_mangle]
+pub fn unpack_samples() -> bool {
+    run(|input, output| codec::unpack_samples(&input.bytes, output))
 }
 
 #[no_mangle]

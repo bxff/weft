@@ -139,7 +139,8 @@ pub fn write_var(out: &mut Vec<u8>, mut value: u64) {
 mod page;
 pub use page::tablet_text_compatible;
 pub use page::{
-    decode_page, decode_text_value, encode_page, encode_text_value, scene_stamps, Fields,
+    check_samples, decode_page, decode_records, decode_text_value, encode_page, encode_text_value,
+    scene_stamps, unpack_samples, Fields,
 };
 
 pub fn read_id(data: &mut &[u8]) -> Option<(u16, u64)> {

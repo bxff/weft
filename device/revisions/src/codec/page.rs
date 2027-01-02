@@ -102,9 +102,46 @@ impl Fields {
     }
 }
 
+/// Version 2 has two floats followed by four bounded integer channels.
+/// Preserve the browser reader's distinction between partial and invalid
+/// records even when the caller won't need the individual points.
+pub fn check_samples(bytes: &[u8]) -> Result<()> {
+    if !bytes.len().is_multiple_of(14) {
+        return Err(LEFTOVER);
+    }
+    for sample in bytes.chunks_exact(14) {
+        for value in sample[..8].chunks_exact(4) {
+            if !f32::from_le_bytes(value.try_into().unwrap()).is_finite() {
+                return Err(INVALID);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn unpack_samples(bytes: &[u8], output: &mut Fields) -> Result<()> {
+    output.clear();
+    Stream::<true> {
+        input: bytes,
+        numbers: &[],
+        output,
+    }
+    .points(2)
+}
+
 /// Decode the complete page before exposing any records. A newer required
 /// version invalidates the page, even if some earlier records were readable.
 pub fn decode_page(input: &[u8], reader: Reader, strict: bool, result: &mut Fields) -> Result<()> {
+    decode_records(input, reader, strict, false, result)
+}
+
+pub fn decode_records(
+    input: &[u8],
+    reader: Reader,
+    strict: bool,
+    defer_points: bool,
+    result: &mut Fields,
+) -> Result<()> {
     result.clear();
     let mut bytes = input
         .strip_prefix(HEADER)
@@ -148,7 +185,7 @@ pub fn decode_page(input: &[u8], reader: Reader, strict: bool, result: &mut Fiel
         let body = if (kind == 0 && !migration) || (reader == Reader::PaperPro326 && kind == 15) {
             Err(INVALID)
         } else {
-            page.body(kind, current)
+            page.body(kind, current, defer_points)
         };
         if let Err(error) = body {
             // A bounded but unfamiliar value is safe to copy verbatim.
@@ -191,7 +228,7 @@ pub(super) fn encode_records(model: &Fields, result: &mut Fields) -> Result<()> 
         if page.uint(0, 2)? > 0 {
             page.tail()?;
         } else {
-            page.body(kind, current)?;
+            page.body(kind, current, false)?;
         }
         page.tail()?;
         page.fill_size(start, 4 + ext.len())?;
@@ -603,7 +640,7 @@ impl<'a, const READ: bool> Stream<'a, READ> {
         Ok(stamps)
     }
 
-    fn body(&mut self, tag: u8, version: u8) -> Result<()> {
+    fn body(&mut self, tag: u8, version: u8, defer_points: bool) -> Result<()> {
         match tag {
             0 => {
                 self.id(0x1f)?;
@@ -633,7 +670,7 @@ impl<'a, const READ: bool> Stream<'a, READ> {
                 self.id(0x1f)?;
                 self.links()?;
                 if self.has(0x6c)? {
-                    self.sub(0x6c, |s| s.item(tag, version))?;
+                    self.sub(0x6c, |s| s.item(tag, version, defer_points))?;
                 }
             }
             7 => self.text(false)?,
@@ -701,7 +738,7 @@ impl<'a, const READ: bool> Stream<'a, READ> {
         self.int(0x54)
     }
 
-    fn item(&mut self, tag: u8, version: u8) -> Result<()> {
+    fn item(&mut self, tag: u8, version: u8, defer_points: bool) -> Result<()> {
         match tag {
             3 => {
                 self.literal(1)?;
@@ -734,7 +771,28 @@ impl<'a, const READ: bool> Stream<'a, READ> {
                 self.double()?;
                 self.tag(0x44)?;
                 self.float()?;
-                self.sub(0x5c, |s| s.points(version))?;
+                self.sub(0x5c, |s| {
+                    // The negative count is a private Fields tag, never
+                    // written to a file. All other fields, including the
+                    // move origin and trailing bytes, use the usual codec.
+                    if version >= 2
+                        && (if READ {
+                            defer_points
+                        } else {
+                            s.numbers.first() == Some(&-1.)
+                        })
+                    {
+                        s.number(-1.)?;
+                        let bytes = s.blob(s.input.len())?;
+                        check_samples(bytes)?;
+                        if !READ {
+                            s.output.bytes.extend(bytes);
+                        }
+                        Ok(())
+                    } else {
+                        s.points(version)
+                    }
+                })?;
                 self.id(0x6f)?;
                 if self.has(0x7f)? {
                     self.id(0x7f)?;
