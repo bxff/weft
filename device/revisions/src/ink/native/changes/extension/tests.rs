@@ -5,6 +5,7 @@ use crate::ink::native::tests::{read, stroke};
 mod boundaries;
 mod frontier;
 mod imported;
+mod placements;
 mod retire;
 mod text;
 

@@ -1,8 +1,9 @@
 //! A verified, complete join already established the parent order, attachments
-//! and occupancy of every earlier ID. Later pens can extend one parent without
+//! and occupancy of every earlier ID. Later items can extend one parent without
 //! resolving the rest of that page again. This proof lives for one cache entry.
 use super::*;
 
+mod append;
 mod column;
 #[cfg(test)]
 mod tests;
@@ -26,7 +27,7 @@ struct Tail {
     offset: usize,
     remaining: usize,
     plain: bool,
-    // End of the last complete join. Only pens introduced by this
+    // Start of the consecutive pen suffix. Only pens introduced by this
     // extension, strictly after that clock, can later be retired here.
     fresh: Option<(u64, usize)>,
 }
@@ -90,12 +91,12 @@ impl Tail {
         page: &mut NativeCheckpoint,
         slots: &Slots,
         data: &mut &[u8],
-    ) -> Option<()> {
+    ) -> Option<usize> {
         let mut retired = BTreeMap::new();
-        while !data.is_empty() {
+        while data.get(7) == Some(&5) {
             let mut rest = *data;
             let block = read_block(&mut rest)?;
-            require(block.header[3] == 5 && block.extension.is_empty())?;
+            require(block.extension.is_empty())?;
             let mut body = block.payload;
             require(slots.key(&mut body, 0x1f)? == self.parent)?;
             let links = Links::read(&mut body, slots)?;
@@ -114,7 +115,7 @@ impl Tail {
             *data = rest;
         }
         if retired.is_empty() {
-            return Some(());
+            return Some(0);
         }
         let (floor, start) = self.fresh?;
         let mut old = page.page().get(start..self.offset)?;
@@ -149,17 +150,23 @@ impl Tail {
         };
         let plain = moves.plain.get_or_insert_with(Vec::new);
         require(plain.len() + removed.len() <= MAX_RECORDS)?;
+        let count = removed.len();
         plain.extend(removed);
         plain.sort_unstable();
         let end = start + revised.data.len();
         page.view.bytes.splice(start..self.offset, revised.data);
         self.offset = end;
-        Some(())
+        Some(count)
     }
 
     // The cursor counts allocated IDs, even if the newest stroke was
     // erased. Keep holes out of both the proof and future browser claims.
-    fn update_runs(&self, page: &NativeCheckpoint, runs: &mut Vec<PenRun>) -> Option<()> {
+    fn update_runs(
+        &self,
+        page: &NativeCheckpoint,
+        runs: &mut Vec<PenRun>,
+        gaps: &[(u64, u64)],
+    ) -> Option<()> {
         let mut r = PenRun {
             first: self.first,
             last: self.first,
@@ -178,19 +185,25 @@ impl Tail {
             }
             _ => &[],
         };
-        if erases.is_empty() && end == start + 1 {
+        if erases.is_empty() && gaps.is_empty() && end == start + 1 {
             require(remaining > 0)?;
             runs[start].last.1 = self.last.1;
             return Some(());
         }
         let mut new = Vec::new();
-        for &(_, n) in erases {
+        // Older retirements precede every new item. Registration stamps
+        // and image placements in the suffix cannot certify a pen.
+        for (n, last) in erases
+            .iter()
+            .map(|&(_, n)| (n, n))
+            .chain(gaps.iter().copied())
+        {
             if r.first.1 < n {
                 remaining = remaining.checked_sub(1)?;
                 r.last.1 = n - 1;
                 new.push(r);
             }
-            r.first.1 = n + 1;
+            r.first.1 = last + 1;
         }
         if r.first.1 <= self.last.1 {
             require(remaining > 0)?;
@@ -198,10 +211,7 @@ impl Tail {
             new.push(r);
         }
         runs.splice(start..end, new);
-        if runs.capacity() > limit {
-            runs.shrink_to_fit();
-        }
-        require(runs.capacity() <= limit)
+        Some(())
     }
 
     // A legacy backwards erase can rely on unrelated, terminal pens
@@ -228,6 +238,7 @@ impl Tail {
         raw: &[u8],
         runs: &[PenRun],
         attached: &HashMap<Key, bool>,
+        direct_ranges: bool,
     ) -> Option<Self> {
         // A new live descendant can revive an erased membership. Signed
         // move witnesses can also name clocks outside the encoded page.
@@ -247,11 +258,17 @@ impl Tail {
         let mut previous = None;
         let mut high = false;
         let mut candidate = None;
-        let mut compact = false;
+        let mut bounded_erase = false;
         for (index, record) in page.order.iter().enumerate().rev() {
             let Record::Item(id) = *record else { continue };
             let item = &page.items[&id];
-            compact |= item.links.deleted > 1;
+            // Only a singleton erase with both origins can rely on
+            // order::pen_bounds. New items and their explicit retirements
+            // always have right = END, so cannot introduce such a bound.
+            bounded_erase |= item.header[3] == 5
+                && item.links.deleted == 1
+                && item.links.left != END
+                && item.links.right != END;
             let end = previous.replace(item.parent) != Some(item.parent);
             let origin = match item.value {
                 Value::Line(_, stamp, None) => stamp == id,
@@ -343,11 +360,12 @@ impl Tail {
             prefix,
             // Legacy layer crossings can only be certified on a page with
             // neither text nor images. Adding its first root needs full replay.
-            column: (!compact || page.text.is_some() || !page.images.is_empty()).then_some(column),
+            column: direct_ranges.then_some(column),
             offset: raw.len() - body.len(),
             remaining: MAX_RECORDS.checked_sub(page.record_count())?,
             plain,
-            fresh: Self::isolated(page, last, index).then_some((clock, raw.len() - body.len())),
+            fresh: (!bounded_erase || Self::isolated(page, last, index))
+                .then_some((clock, raw.len() - body.len())),
         })
     }
 }
@@ -359,10 +377,11 @@ impl Emission {
         table: &Table,
         raw: &[u8],
         runs: Vec<PenRun>,
-        joined: Option<&HashMap<Key, bool>>,
+        joined: Option<(&HashMap<Key, bool>, bool)>,
     ) -> Self {
-        let tail =
-            joined.and_then(|attached| Tail::capture(page, evidence, table, raw, &runs, attached));
+        let tail = joined.and_then(|(attached, direct)| {
+            Tail::capture(page, evidence, table, raw, &runs, attached, direct)
+        });
         Self { tail, runs }
     }
 
@@ -488,42 +507,23 @@ impl Emission {
         )?;
         let prefix = &page.page()[..tail.prefix];
         let mut data = records.bytes.strip_prefix(prefix)?;
+        require(!data.is_empty() && records.bytes.len() <= MAX_BYTES)?;
         let table = authors(prefix)?;
         if data.get(7) == Some(&7) {
             read_block(&mut data)?;
-            require(data.is_empty() && records.bytes.len() <= MAX_BYTES)?;
+            require(data.is_empty())?;
             tail.extend_column(&mut page, edits, table)?;
-            // Removing text can lower the cache budget for unchanged ink.
-            let limit = (page.page().len() / (8 * size_of::<PenRun>())).max(64);
-            require(self.runs.capacity() <= limit)?;
-            return Some((page, self));
+        } else {
+            tail.append(&mut page, &mut self.runs, data, table, clock)?;
         }
-        require(!data.is_empty() && data.len() <= MAX_BYTES - page.page().len())?;
-        let added = usize::try_from(clock - tail.clock).ok()?;
-        tail.remaining = tail.remaining.checked_sub(added)?;
-        let slots = Slots::new(&table, &table)?;
-        tail.retire(&mut page, &slots, &mut data)?;
-        let mut out = Writer::default();
-        append_run(
-            data,
-            &slots,
-            tail.parent,
-            tail.clock..clock,
-            &mut tail.last,
-            &mut out,
-        )?;
-        require(out.data == data)?;
-        // The new clocks follow every old ID, origin and erase range.
-        // Each has its predecessor as left origin and no right origin.
-        // Native replay therefore inserts them together after this layer's
-        // last item and leaves the following parents byte-for-byte intact.
-        page.view.bytes.splice(tail.offset..tail.offset, out.data);
-        tail.offset += data.len();
-        tail.clock = clock;
-        page.view.evidence.clock = clock;
-        tail.update_runs(&page, &mut self.runs)?;
-        #[cfg(test)]
-        crate::ink::EXTENDED_PENS.set(crate::ink::EXTENDED_PENS.get() + added);
+        // A shorter registry or text column can shrink the page even
+        // while adding ink. Bound the allocation after every edit.
+        let limit = (page.page().len() / (8 * size_of::<PenRun>())).max(64);
+        require(self.runs.len() <= limit)?;
+        if self.runs.capacity() > limit {
+            self.runs.shrink_to_fit();
+            require(self.runs.capacity() <= limit)?;
+        }
         Some((page, self))
     }
 }

@@ -383,7 +383,7 @@ impl<'a> Context<'a> {
             order: output,
             ..page
         };
-        scene.valid_ranges(usage)?;
+        let direct_ranges = scene.valid_ranges(usage)?;
         let attached = scene.attached(scene.layers.keys().copied())?;
         let raw = scene.write(table, table, 0)?;
         if let Some((out, joined)) = runs {
@@ -394,7 +394,7 @@ impl<'a> Context<'a> {
                     table,
                     &raw,
                     pens,
-                    joined.then_some(&attached),
+                    joined.then_some((&attached, direct_ranges)),
                 )
             });
         }

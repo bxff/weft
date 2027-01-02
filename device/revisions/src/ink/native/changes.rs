@@ -933,13 +933,17 @@ impl<'a> Page<'a> {
         Some(())
     }
 
-    fn valid_ranges(&self, usage: RangeUse) -> Option<()> {
+    // A repaired legacy crossing is valid for the existing pen list only.
+    // Introducing a text root or image registry changes its admissibility.
+    fn valid_ranges(&self, usage: RangeUse) -> Option<bool> {
         if let Some(spans) = ranges(&self.items) {
-            return self.check_ranges(spans, usage);
+            self.check_ranges(spans, usage)?;
+            return Some(true);
         }
         // A legacy pen-list erase can span a membership in the root
         // sequence. Validate the projected lists and write the originals.
-        scene::projection_ranges(&mut self.clone())
+        scene::projection_ranges(&mut self.clone())?;
+        Some(false)
     }
 
     fn migration(&self) -> Option<&Opaque<'a>> {
@@ -1580,6 +1584,31 @@ pub(crate) fn append_pens<'a>(
     ))
 }
 
+fn append_item<'a>(
+    block: crate::codec::Block<'a>,
+    slots: &Slots,
+    parent: Key,
+    prior: Key,
+) -> Option<Item<'a>> {
+    require(block.extension.is_empty() && matches!(block.header[3], 5 | 15))?;
+    let (item, None) = Item::read(block.header, block.payload, slots)? else {
+        return None;
+    };
+    let id = item.links.id;
+    require(
+        item.parent == parent
+            && item.links.left == prior
+            && item.links.right == END
+            && id.0 == prior.0
+            && match item.value {
+                Value::Line(_, time, None) => time == id,
+                Value::Image(p) => p == p.copy(id),
+                _ => false,
+            },
+    )?;
+    Some(item)
+}
+
 fn append_run(
     mut data: &[u8],
     slots: &Slots,
@@ -1591,19 +1620,11 @@ fn append_run(
     let mut clock = clocks.start;
     while !data.is_empty() {
         let block = read_block(&mut data)?;
-        require(block.header[3] == 5 && block.extension.is_empty())?;
-        let (item, missing) = Item::read(block.header, block.payload, slots)?;
+        require(block.header[3] == 5)?;
+        let item = append_item(block, slots, parent, *prior)?;
         clock = clock.checked_add(1)?;
         let next = (prior.0, clock);
-        require(
-            clock <= clocks.end
-                && item.parent == parent
-                && item.links.left == *prior
-                && item.links.right == END
-                && item.links.id == next
-                && missing.is_none()
-                && matches!(item.value, Value::Line(_, time, None) if time == next),
-        )?;
+        require(clock <= clocks.end && item.links.id == next)?;
         item.write(out);
         require(out.data.len() <= MAX_BYTES)?;
         *prior = next;
