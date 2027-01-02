@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 source_sha=397bd0004900847f7656fc4d646f463d8eda87a5
 source_tree=a8d7d87ddcb7647072efad9627dc30898ddec8f4
-patch_sha=100bd790a7882948a90ee53ae8c013b3775912063e74d56c82a8f3bcf25fde5b
+patch_sha=45d07c9519d1be46dbcadfe01eb77ed5f1a1eff6a89959b9d53c311d720dec03
 artifact_id=18196067636
 artifact_sha=1fab0cdfe241b7a0d37eb488b0d74e58ee0fcc06e0a15ab0e02314880a17619a
 private="$RUNNER_TEMP/weft-public-cpu-diag"
@@ -244,11 +244,14 @@ import json,math,pathlib,sys,collections
 p=pathlib.Path(sys.argv[1]); expected=json.load(open(p/"expected.json"))
 wanted={(pathlib.Path(x[1]).name,x[2]) for x in expected}
 valid=True;ids=None
+# Fixed diagnostic markers contain only protocol stages/counts, never case labels or values.
+def marker(arm,stage,count,total):
+ print(f"aggregate arm={arm} stage={stage} count={count} total={total}",file=sys.stderr)
 print("## Public Linux six-case CPU attribution (diagnostic only)")
 print("Not MBA timing, not full CI, not an optimization result.")
 print("Source 397bd0004900847f7656fc4d646f463d8eda87a5; build artifact 18196067636.")
 for arm in ("control","profile"):
- d=p/arm;print(f"\n### {arm}")
+ d=p/arm;print(f"\n### {arm}"); stage="identity"
  try:
   r=json.load(open(d/"report.json")); rows=r["rows"]
   actual={(pathlib.Path(x["file"]).name,x["titlePath"][-1]) for x in rows}
@@ -258,11 +261,26 @@ for arm in ("control","profile"):
       all(x["actual"]=="passed" and x["expected"]=="passed" for x in rows))
   if ids is None:ids=current_ids
   else:ok=ok and ids==current_ids
+  marker(arm,"identity",int(ok),1)
+  stage="time"
   wall,user,syscpu,rss=map(float,(d/"time.txt").read_text().split())
   assert all(math.isfinite(x) and x>=0 for x in (wall,user,syscpu,rss))
+  marker(arm,"time",1,1)
   print(f"Cases {sum(x.get('actual')=='passed' for x in rows)}/6 passed; exact identity and result valid: {ok}.")
   print(f"Observed process-tree wall {wall:.2f}s; user+system CPU lower bound {user+syscpu:.2f}s; max RSS {rss:.0f} KiB.")
   if arm=="profile":
+   stage="trace-flags"
+   trace_ok=sum((x.get("attribution") or {}).get("validTrace") is True for x in rows)
+   coverage_ok=sum((x.get("attribution") or {}).get("cpuCoverageComplete") is False for x in rows)
+   marker(arm,"valid-trace",trace_ok,6)
+   marker(arm,"incomplete-coverage-flag",coverage_ok,6)
+   marker(arm,"trace-requested",sum((x.get("attribution") or {}).get("traceRequested") is True for x in rows),6)
+   marker(arm,"truncated",sum((x.get("attribution") or {}).get("truncated") is True for x in rows),6)
+   for reason in ("unprofiled","duplicate attribution","attribution ID mismatch","invalid attribution","incomplete-trace","trace-transfer-complete-diagnostic-only"):
+    marker(arm,"report-"+reason.replace(" ","-"),sum(x.get("diagnostic")==reason for x in rows),6)
+   for reason in ("previous-trace-incomplete","trace-start-or-process-sample-failed","process-final-sample-timeout","trace-end-incomplete","trace-detach-failed","diagnostic-summary-failed"):
+    marker(arm,"error-"+reason,sum(reason in ((x.get("attribution") or {}).get("errors") or []) for x in rows),6)
+   stage="numeric-counters"
    counts=collections.Counter(); proc=collections.Counter(); phases=collections.Counter()
    for x in rows:
     a=x.get("attribution") or {}
@@ -274,6 +292,9 @@ for arm in ("control","profile"):
     for role,buckets in a.get("attributedThreadCPU",{}).items():
      for key,val in buckets.items():
       assert isinstance(val,(int,float)) and math.isfinite(val) and val>=0;phases[key]+=val
+   marker(arm,"numeric-counters",1,1)
+   stage="positive-thread-clock"
+   marker(arm,"positive-thread-clock",int(counts["eventsWithThreadCPU"]>0),1)
    ok=ok and counts["eventsWithThreadCPU"]>0
    print("Thread-clock attribution is incomplete; do not sum with process CPU.")
    for key in ("processSamples","processSampleErrors","eventsWithThreadCPU","eventsMissingThreadCPU","unmatchedTraceEvents"):
@@ -284,6 +305,7 @@ for arm in ("control","profile"):
     if key in phases:print(f"- traced exclusive {key} CPU {phases[key]:.3f}s")
   valid=valid and ok
  except Exception:
+  marker(arm,stage,0,1)
   print("Diagnostic result absent, invalid or incomplete. No raw logs published.")
   valid=False
 print("\nNo performance acceptance or complete CPU coverage is asserted.")

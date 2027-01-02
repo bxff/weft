@@ -294,7 +294,7 @@
 +            seen:0,cpuEvents:0,noThreadTicks:0,malformed:0,dropped:false,sampleErrors:0,samples:0,complete,completeResolve:resolve,began:false,categories:[],missingCategories:[]}
 +        current.state=state
 +        session.on('Tracing.dataCollected',r=>collect(state,r.value as Event[]))
-+        session.on('Tracing.tracingComplete',()=>state.completeResolve())
++        session.on('Tracing.tracingComplete',r=>{ if(r.dataLossOccurred!==false)state.dropped=true; state.completeResolve() })
 +        await withTimeout(sample(state,true),3000)
 +        const available=await withTimeout(session.send('Tracing.getCategories'),3000)
 +        state.categories=REQUESTED_CATEGORIES.filter(x=>available.categories.includes(x))
