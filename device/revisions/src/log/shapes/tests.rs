@@ -2882,7 +2882,7 @@ fn appended_owner_run_belongs_only_to_current_native_cache_and_claims() {
         pen_run: None,
         emitted: None,
         #[cfg(unix)]
-        image_free_digest: None,
+        export: None,
     };
     assert_eq!(
         restored

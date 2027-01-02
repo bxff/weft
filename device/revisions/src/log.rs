@@ -29,6 +29,14 @@ pub use timeline::{PageHistory, PageSave};
 #[cfg(unix)]
 pub struct FileView(Arc<delta::CacheRow>);
 
+// Facts about one immutable export. Names tell us which assets to check,
+// never that they exist or are still readable.
+#[cfg(unix)]
+pub(crate) struct PageExport {
+    pub digest: [u8; 32],
+    pub images: Vec<String>,
+}
+
 #[cfg(unix)]
 impl FileView {
     pub fn bytes(&self) -> &[u8] {
@@ -1331,7 +1339,6 @@ impl Log {
         let overlay = format!("{page}/overlay");
         if self.inspect(&ink, None, |_| Ok(())).is_err()
             || self.inspect(&overlay, None, |_| Ok(())).is_err()
-            || !self.checked_current_overlay(&overlay)
         {
             return;
         }
@@ -1343,28 +1350,25 @@ impl Log {
             return;
         };
         // A translated text order can require another full observation.
-        // Leave that and pages depending on assets to normal validation.
         let std::borrow::Cow::Borrowed(bytes) = selected.delivery_bytes() else {
             return;
         };
-        if ink::images(bytes).is_some_and(|assets| assets.is_empty()) {
-            row.image_free_digest = Some(Box::new(Sha256::digest(bytes).into()));
+        if let Some(images) = ink::images(bytes) {
+            row.export = Some(Arc::new(PageExport {
+                digest: Sha256::digest(bytes).into(),
+                images,
+            }));
         }
     }
 
     #[cfg(unix)]
-    pub(crate) fn image_free_digest(&self, key: &str) -> Option<[u8; 32]> {
+    pub(crate) fn page_export(&self, key: &str) -> Option<Arc<PageExport>> {
         self.require_link().ok()?;
-        self.cache
-            .borrow()
-            .get(key)?
-            .image_free_digest
-            .as_deref()
-            .copied()
+        self.cache.borrow().get(key)?.export.clone()
     }
 
-    // Only local, non-reentrant validation may run on a borrowed file.
-    // External fetches retain inspect's ordinary unlocked path.
+    // inspect owns the selected row for the duration of the callback.
+    // Neither external fetches nor nested file checks hold a cache borrow.
     #[cfg(unix)]
     pub(crate) fn inspect_file<T>(
         &self,

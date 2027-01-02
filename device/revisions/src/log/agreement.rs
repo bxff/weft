@@ -212,8 +212,9 @@ mod tests {
                 pen_run: None,
                 emitted: None,
                 #[cfg(unix)]
-                image_free_digest: None,
-            }.into(),
+                export: None,
+            }
+            .into(),
         );
         assert_eq!(right.compare(&report), Ok(Comparison::Conflict));
         let mut tampered = report.clone();

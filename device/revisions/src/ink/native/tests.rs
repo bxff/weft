@@ -1902,6 +1902,67 @@ pub(super) fn photo() -> Vec<u8> {
 
 #[cfg(unix)]
 #[test]
+fn a_warm_page_never_vouches_for_its_image_files() -> std::io::Result<()> {
+    use crate::{log::Batch, Journal, Vault};
+    use sha2::{Digest, Sha256};
+
+    const PAGE: &str = "22222222-2222-4222-8222-222222222222";
+    const NAME: &str = "de000000-0000-4000-a000-000000000001.png";
+    let ink = format!("{PAGE}/ink");
+    let image = format!("{PAGE}/{NAME}");
+    let root = tempfile::tempdir()?;
+    let open = || Journal::open(root.path(), Vault::new(&[9; 16], &[7; 32]).unwrap());
+    let mut notebook = open()?;
+    let mut batch = Batch::default();
+    batch.put(ink.clone(), None, Some(photo())).unwrap();
+    batch
+        .put(
+            format!("{PAGE}/overlay"),
+            None,
+            Some(br#"{"shapes":[]}"#.to_vec()),
+        )
+        .unwrap();
+    batch.put(image.clone(), None, Some(photo_png())).unwrap();
+    notebook.publish("edit", batch)?;
+    let before = notebook.read("", &ink)?.unwrap();
+    let mut w = Writer {
+        data: before.clone(),
+        ..Default::default()
+    };
+    stroke(&mut w, (2, 16), (2, 15), 2, false);
+    let mut batch = Batch::default();
+    batch.put(ink.clone(), Some(before), Some(w.data)).unwrap();
+    notebook.publish("edit", batch)?;
+    notebook.log().warm_page_projection(PAGE);
+    let export = notebook.log().page_export(&ink).unwrap();
+    assert_eq!(export.images, [NAME]);
+    assert_eq!(
+        export.digest,
+        <[u8; 32]>::from(Sha256::digest(notebook.read("", &ink)?.unwrap()))
+    );
+    notebook.check_page("", PAGE)?;
+    for (next, valid) in [
+        (None, false),
+        (Some(vec![0; 80]), false),
+        (Some(photo_png()), true),
+    ] {
+        let mut change = Batch::default();
+        change
+            .put(image.clone(), notebook.read("", &image)?, next)
+            .unwrap();
+        notebook.publish("edit", change)?;
+        notebook.log().warm_page_projection(PAGE);
+        assert_eq!(notebook.log().page_export(&ink).unwrap().images, [NAME]);
+        assert_eq!(notebook.check_page("", PAGE).is_ok(), valid);
+    }
+    drop(notebook);
+    let cold = open()?;
+    assert!(cold.log().page_export(&ink).is_none());
+    cold.check_page("", PAGE)
+}
+
+#[cfg(unix)]
+#[test]
 fn photo_marker_requires_its_original_page_and_no_conflicting_image() -> std::io::Result<()> {
     check_marker_owner("tombstone")?;
     check_marker_owner("deleted")

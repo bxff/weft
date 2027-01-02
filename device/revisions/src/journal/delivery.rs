@@ -193,37 +193,48 @@ impl Journal {
         let overlay = format!("{page}/overlay");
         let current = tip.is_empty() && self.view(tip).is_none();
         let bound = current && self.log.checked_current_overlay(&overlay);
-        if bound {
-            if let Some(digest) = self.log.image_free_digest(&key) {
-                // Warming may precede a failed commit. Only a healthy
-                // journal may promote this exact logical page to a check.
-                self.check_root()?;
-                self.remember_ink(page, || digest);
-                return Ok(());
-            }
-        }
-        let ink = self.read(tip, &key)?;
-        let bytes = ink.as_deref().unwrap_or_default();
-        let valid = bound
-            || self.inspect_file(tip, &overlay, |sheet| {
-                sheet.is_none_or(|s| {
-                    crate::overlay::reconcile_overlay(bytes, bytes, s).as_deref() == Some(s)
-                })
-            })?;
-        if !valid {
-            return Err(stale());
-        }
-        for name in ink::images(bytes).ok_or_else(stale)? {
-            if !catalogue::valid_asset_filename(&name)
-                || !self
-                    .read(tip, &format!("{page}/{name}"))?
-                    .is_some_and(|data| catalogue::valid_image(&name, &data))
+        // Inspect the actual selection even when it was prepared during
+        // commit. This checks the root and leaves physical views independent.
+        self.inspect_file(tip, &key, |ink| {
+            let bytes = ink.unwrap_or_default();
+            if !bound
+                && !self.inspect_file(tip, &overlay, |sheet| {
+                    sheet.is_none_or(|s| {
+                        crate::overlay::reconcile_overlay(bytes, bytes, s).as_deref() == Some(s)
+                    })
+                })?
             {
                 return Err(stale());
             }
-        }
-        if current && ink.is_some() {
-            self.remember_ink(page, || Sha256::digest(bytes).into());
+            let export = current.then(|| self.log.page_export(&key)).flatten();
+            let names;
+            let images = match &export {
+                Some(page) => &page.images,
+                None => {
+                    names = ink::images(bytes).ok_or_else(stale)?;
+                    &names
+                }
+            };
+            self.check_assets(tip, page, images)?;
+            if current && ink.is_some() {
+                self.remember_ink(page, || match export {
+                    Some(page) => page.digest,
+                    None => Sha256::digest(bytes).into(),
+                });
+            }
+            Ok(())
+        })?
+    }
+
+    fn check_assets(&self, tip: &str, page: &str, images: &[String]) -> io::Result<()> {
+        for name in images {
+            if !catalogue::valid_asset_filename(name)
+                || !self.inspect_file(tip, &format!("{page}/{name}"), |data| {
+                    data.is_some_and(|data| catalogue::valid_image(name, data))
+                })?
+            {
+                return Err(stale());
+            }
         }
         Ok(())
     }

@@ -105,8 +105,9 @@ fn prior(retention: Retention, origin: u8) -> Log {
             pen_run: None,
             emitted: None,
             #[cfg(unix)]
-            image_free_digest: None,
-        }.into(),
+            export: None,
+        }
+        .into(),
     );
     log
 }

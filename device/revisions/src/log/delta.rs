@@ -349,7 +349,7 @@ pub(super) struct CacheRow {
     pub emitted: Option<ink::Emission>,
     // Bytes belong to this exact current page, never to its next revision.
     #[cfg(unix)]
-    pub image_free_digest: Option<Box<[u8; 32]>>,
+    pub export: Option<Arc<PageExport>>,
 }
 
 #[derive(Default)]
@@ -424,7 +424,7 @@ pub(super) fn fold(
         pen_run: proof.pen_run,
         emitted: proof.emitted,
         #[cfg(unix)]
-        image_free_digest: None,
+        export: None,
     })
 }
 
