@@ -256,12 +256,12 @@ impl Journal {
         key: &str,
         fresh: bool,
     ) -> io::Result<Option<(Vec<u8>, String)>> {
-        Ok(self.delivery_file(tip, key, fresh)?.map(|(file, digest)| {
+        Ok(self.delivery_file(tip, key, fresh)?.map(|(file, target)| {
             let bytes = match file {
                 DeliveryFile::Resident(view) => view.bytes().to_vec(),
                 DeliveryFile::Materialized(data) => data,
             };
-            (bytes, digest)
+            (bytes, target.into_digest())
         }))
     }
 
@@ -270,7 +270,7 @@ impl Journal {
         tip: &str,
         key: &str,
         fresh: bool,
-    ) -> io::Result<Option<(DeliveryFile, String)>> {
+    ) -> io::Result<Option<(DeliveryFile, log::FileTarget)>> {
         self.check_root()?;
         let current = if self.view(tip).is_none() {
             self.log.file_view(tip, key).map_err(io::Error::other)?
@@ -299,7 +299,14 @@ impl Journal {
             TARGET_DIGEST_HASHES.set(TARGET_DIGEST_HASHES.get() + 1);
             Sha256::digest(file.bytes()).into()
         });
-        Ok(Some((file, hex::encode(digest))))
+        let digest = hex::encode(digest);
+        let target = match &file {
+            DeliveryFile::Resident(view) if fresh && key.ends_with("/ink") => {
+                log::FileTarget::for_export(digest, view)
+            }
+            _ => log::FileTarget::from_digest(digest),
+        };
+        Ok(Some((file, target)))
     }
 
     /// Compare against the exact prior file during installation. The journal

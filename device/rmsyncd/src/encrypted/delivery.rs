@@ -6,7 +6,7 @@ use crate::{
     native_capture::{
         directory, exchange_entries, hash_payload, remove_at, rename_new, MAX_ASSET_BYTES,
     },
-    store::{atomic_write_checked, sha256_hex, stage_with_page_temp, Store},
+    store::{atomic_write_checked, installed_hash, sha256_hex, stage_with_page_temp, Store},
 };
 use sha2::{Digest, Sha256};
 use weft_revisions::catalogue::{document_order, metadata_parent, valid_image, PageChanges};
@@ -14,6 +14,7 @@ use weft_revisions::{
     codec::Reader,
     ink::{framed, tablet_page_compatible},
     journal::{DeliveryFile, OriginalInk},
+    log::FileTarget,
     Delivery,
 };
 
@@ -162,7 +163,7 @@ struct Change<'a> {
     target_file: Target<'a>,
     path: PathBuf,
     prior: Option<String>,
-    target: String,
+    target: FileTarget,
     // On restart a later tablet save can extend the bytes we installed.
     continued: Option<String>,
 }
@@ -204,6 +205,12 @@ impl Change<'_> {
     }
 
     fn current(path: &Path, limit: u64) -> io::Result<Option<String>> {
+        Self::open_current(path, limit)?
+            .map(|file| hash_payload(&file, limit, true, None))
+            .transpose()
+    }
+
+    fn open_current(path: &Path, limit: u64) -> io::Result<Option<File>> {
         let parent = path.parent().ok_or_else(invalid)?;
         match parent.symlink_metadata() {
             Ok(m) if m.is_dir() => {}
@@ -215,13 +222,13 @@ impl Change<'_> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        hash_payload(&file, limit, true, None).map(Some)
+        Ok(Some(file))
     }
 
     fn check_scene(&self, store: &Store, doc: &str) -> io::Result<()> {
         if let Target::RetireAsset(page, _) = self.target_file {
-            if Self::current(&store.page_path(doc, page), MAX_PAGE_BYTES)?.as_ref()
-                != Some(&self.target)
+            if Self::current(&store.page_path(doc, page), MAX_PAGE_BYTES)?.as_deref()
+                != Some(self.target.digest())
             {
                 return Err(invalid());
             }
@@ -284,7 +291,7 @@ impl Change<'_> {
             staged.persist_noclobber(&ready).map_err(|e| e.error)?;
             sync_directory(root)?;
         }
-        if Self::current(&ready, MAX_SOURCE_BYTES)?.as_ref() != Some(&self.target) {
+        if Self::current(&ready, MAX_SOURCE_BYTES)?.as_deref() != Some(self.target.digest()) {
             return Err(invalid());
         }
         let dir = File::open(root)?;
@@ -331,15 +338,35 @@ impl Change<'_> {
             }
             None
         } else {
-            Some(&self.target)
+            Some(self.target.digest())
         };
-        if value.as_ref() == expected {
+        if value.as_deref() == expected {
             Ok(true)
         } else if self.continued.is_none() && value == self.prior {
             Ok(false)
         } else {
             Err(invalid())
         }
+    }
+
+    // After giving the editor its turn we can accept only the target.
+    // Reopen by name even when we still have the bytes written earlier.
+    fn confirm_target(&self) -> io::Result<bool> {
+        if !matches!(self.target_file, Target::Ink(_)) {
+            return self.installed();
+        }
+        #[cfg(test)]
+        exit_after("check-target");
+        let file = Self::open_current(&self.path, MAX_PAGE_BYTES)?.ok_or_else(invalid)?;
+        let meta = file.metadata()?;
+        if meta.len() > MAX_PAGE_BYTES || installed_hash(&file, meta.len(), &self.target)?.is_none()
+        {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        exit_after("read-target");
+        crate::store::verify_installed_page_path(&self.path, &FileStamp::from_metadata(&meta))?;
+        Ok(true)
     }
 }
 
@@ -1082,7 +1109,7 @@ impl Notebook {
                 add(&mut outputs, c.key.into(), c.path.clone())?;
             }
             c.check_scene(store, doc)?;
-            if !c.installed()? {
+            if !c.confirm_target()? {
                 return Err(invalid());
             }
         }
@@ -1094,7 +1121,7 @@ impl Notebook {
             let stamp =
                 FileStamp::from_metadata(&c.path.symlink_metadata()?).ok_or_else(invalid)?;
             let bytes = read_stamped(&c.path, &stamp)?;
-            if sha256_hex(&bytes) != c.target {
+            if sha256_hex(&bytes) != c.target.digest() {
                 return Err(invalid());
             }
             let mut log = self.journal.lock().unwrap();
@@ -1142,7 +1169,7 @@ impl Notebook {
                 FileStamp::from_metadata(&c.path.symlink_metadata()?).ok_or_else(invalid)?;
             let bytes = read_stamped(&c.path, &stamp)?;
             let hash = sha256_hex(&bytes);
-            if Some(&hash) == c.prior.as_ref() || hash == c.target {
+            if Some(&hash) == c.prior.as_ref() || hash == c.target.digest() {
                 return Err(invalid());
             }
             let log = self.journal.lock().unwrap();
@@ -1169,7 +1196,8 @@ impl Notebook {
             } else if !log.independent_file(&delivery.source, c.key, &bytes)? {
                 return Err(invalid());
             }
-            c.continued = Some(std::mem::replace(&mut c.target, hash));
+            c.continued =
+                Some(std::mem::replace(&mut c.target, FileTarget::from_digest(hash)).into_digest());
         }
         // A historical spelling proves only that file's exact install.
         // Never use it to bless an intervening change to another page.
@@ -1181,7 +1209,7 @@ impl Notebook {
         for c in changes {
             if let Target::RetireAsset(page, _) = c.target_file {
                 if let Some(hash) = ink.get(page) {
-                    c.target = hash.clone();
+                    c.target = FileTarget::from_digest(hash.clone());
                 }
             }
         }
@@ -1410,7 +1438,7 @@ impl Notebook {
                         target_file: Target::Source,
                         path: store.xochitl_dir.join(format!("{}.{key}", self.document)),
                         prior,
-                        target,
+                        target: FileTarget::from_digest(target),
                     });
                 }
                 continue;
@@ -1469,7 +1497,7 @@ impl Notebook {
                     path,
                     prior,
                     target_file: Target::RetireAsset(page, staged),
-                    target: sha256_hex(&scene),
+                    target: FileTarget::from_digest(sha256_hex(&scene)),
                 });
                 continue;
             };
@@ -1481,7 +1509,7 @@ impl Notebook {
             let photo = key
                 .split_once('/')
                 .is_some_and(|(_, file)| valid_asset_filename(file));
-            if prior.as_ref() == Some(&target) && !(store.stock_owns_index && photo) {
+            if prior.as_deref() == Some(target.digest()) && !(store.stock_owns_index && photo) {
                 continue;
             }
             let (target_file, path) = if key == "content" {
@@ -1518,7 +1546,7 @@ impl Notebook {
                 }
                 prior = None;
             }
-            if prior.as_ref() == Some(&target) {
+            if prior.as_deref() == Some(target.digest()) {
                 continue;
             }
             // A historical export or an external object has no resident

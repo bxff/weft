@@ -32,7 +32,48 @@ pub struct FileView(Arc<delta::CacheRow>);
 #[cfg(unix)]
 impl FileView {
     pub fn bytes(&self) -> &[u8] {
-        self.0.value.resident().expect("only resident files have a view")
+        self.0
+            .value
+            .resident()
+            .expect("only resident files have a view")
+    }
+}
+
+/// Digest of a physical export. While the exact row is still resident,
+/// a reader can compare against it without hashing that export again.
+/// Waiting for the editor must never keep the page alive or force a copy.
+#[cfg(unix)]
+pub struct FileTarget {
+    digest: String,
+    row: std::sync::Weak<delta::CacheRow>,
+}
+
+#[cfg(unix)]
+impl FileTarget {
+    pub fn from_digest(digest: String) -> Self {
+        Self {
+            digest,
+            row: std::sync::Weak::new(),
+        }
+    }
+
+    pub(crate) fn for_export(digest: String, file: &FileView) -> Self {
+        Self {
+            digest,
+            row: Arc::downgrade(&file.0),
+        }
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub fn into_digest(self) -> String {
+        self.digest
+    }
+
+    pub fn resident(&self) -> Option<FileView> {
+        self.row.upgrade().map(FileView)
     }
 }
 #[cfg(test)]

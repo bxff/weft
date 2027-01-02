@@ -487,7 +487,7 @@ async fn pen_during_reload_survives_an_unconfirmed_receipt() -> io::Result<()> {
                 other,
                 PAGE,
                 &[],
-                &crate::store::sha256_hex(cuts[0]),
+                &weft_revisions::log::FileTarget::from_digest(crate::store::sha256_hex(cuts[0])),
                 |_, _| unreachable!(),
                 || Ok(()),
             ),
@@ -590,6 +590,66 @@ async fn editor_can_take_the_native_lock_before_reload_confirmation() -> io::Res
             Ok(())
         })
         .await
+}
+
+#[tokio::test]
+async fn a_resident_delivery_still_checks_the_named_file_before_certifying() -> io::Result<()> {
+    let cuts = recordings();
+    let base = ink::native_apply(None, &[ink::native_changes(None, cuts[0]).unwrap()]).unwrap();
+    let f = Fixture::with_install("notebook", base.page(), cuts[1], None)?;
+    let prior = [crate::store::sha256_hex(base.page())];
+    let index = f.state.store.xochitl_dir.join(".tree");
+    fs::write(&index, tree(base.page()))?;
+    let target = {
+        let log = f.book.journal.lock().unwrap();
+        let delivery = log.delivery(WRITER, false)?.unwrap();
+        let (file, target) = log
+            .delivery_file(&delivery.source, &format!("{PAGE}/ink"), true)?
+            .unwrap();
+        assert!(file.bytes() == f.projection);
+        assert!(std::ptr::eq(
+            file.bytes(),
+            target.resident().unwrap().bytes()
+        ));
+        target
+    };
+    let certify = || {
+        f.state.store.certify_page_for_refresh(
+            DOC,
+            PAGE,
+            &prior,
+            &target,
+            |_, _| unreachable!(),
+            || Ok(()),
+        )
+    };
+    let mut wrong = f.projection.clone();
+    wrong[f.projection.len() / 2] ^= 1;
+    for replacement in [&wrong[..], &f.projection[..f.projection.len() - 1]] {
+        fs::write(f.page(), &f.projection)?;
+        let other = f.page().with_extension("replacement");
+        fs::write(&other, replacement)?;
+        fs::rename(other, f.page())?;
+        assert_eq!(
+            certify().await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(fs::read(f.page())? == replacement);
+        assert_eq!(fs::read(&index)?, tree(base.page()));
+    }
+    // A second name can change the file without a write to the watched
+    // notebook path. The receipt rejects it, so the signal must too.
+    let other = f.page().with_extension("alias");
+    fs::write(f.page(), &f.projection)?;
+    fs::hard_link(f.page(), &other)?;
+    let stamp = crate::store::FileStamp::from_metadata(&f.page().metadata()?);
+    assert!(certify().await.is_err());
+    assert!(crate::store::verify_installed_page_path(&f.page(), &stamp).is_err());
+    assert_eq!(fs::read(&index)?, tree(base.page()));
+    fs::remove_file(other)?;
+    certify().await?;
+    assert_eq!(fs::read(index)?, tree(&f.projection));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1164,6 +1224,10 @@ fn erase_remote_line(page: &[u8]) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pen_saved_after_index_before_notification_stops_reload() -> io::Result<()> {
     let mut probe = ReloadProbe::start().await;
+    if probe.is_some() {
+        late_change("before-reload", LateChange::ChangedPoint, &mut probe).await?;
+        late_change("before-reload", LateChange::Alias, &mut probe).await?;
+    }
     late_change("before-reload", LateChange::NewPen, &mut probe).await
 }
 
@@ -1177,13 +1241,15 @@ enum LateChange {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_ink_rechecks_before_index_and_after_reload() -> io::Result<()> {
     let mut probe = ReloadProbe::start().await;
-    for point in ["before-index", "reload"] {
-        if point == "reload" && probe.is_none() {
+    // A save can also arrive while we read the opened descriptor. In
+    // that case its bytes are still correct but its name has moved on.
+    for point in ["before-index", "reload", "read-target"] {
+        if point != "before-index" && probe.is_none() {
             continue;
         }
         late_change(point, LateChange::ChangedPoint, &mut probe).await?;
         late_change(point, LateChange::NewPen, &mut probe).await?;
-        if point == "reload" {
+        if point != "before-index" {
             late_change(point, LateChange::Alias, &mut probe).await?;
         }
     }
@@ -1280,10 +1346,10 @@ async fn late_change(
         assert!(log.ids().eq(&saves));
     }
     if let Some(bus) = probe.as_mut() {
-        if point == "reload" {
-            bus.expect(DOC, &[&format!("{DOC}/{PAGE}.rm")]).await;
-        } else {
-            bus.silent().await;
+        match point {
+            "before-index" | "before-reload" => bus.silent().await,
+            "reload" | "read-target" => bus.expect(DOC, &[&format!("{DOC}/{PAGE}.rm")]).await,
+            _ => panic!("unrecognized installation point {point}"),
         }
     }
     if race != LateChange::NewPen {

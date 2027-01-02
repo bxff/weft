@@ -122,6 +122,7 @@ fn an_install_shares_the_selected_bytes_until_the_writer_releases_them() -> R<()
     let other = book.file_view(&before, OTHER)?.unwrap();
     let original = book.read(&before, EDITED, |_| Err(MISSING))?.unwrap();
     let row = Arc::downgrade(&book.cache.borrow()[EDITED]);
+    let target = FileTarget::for_export(hex::encode(Sha256::digest(&original)), &first);
     for (key, held) in [(EDITED, &first), (OTHER, &other)] {
         book.inspect(key, None, |value| {
             let bytes = value.display(&book, |_| Err(MISSING))?.unwrap();
@@ -133,11 +134,16 @@ fn an_install_shares_the_selected_bytes_until_the_writer_releases_them() -> R<()
     let latest = book.file_view("", EDITED)?.unwrap();
     assert_ne!(latest.bytes(), first.bytes());
     assert_eq!(first.bytes(), original);
+    assert!(std::ptr::eq(
+        target.resident().unwrap().bytes(),
+        first.bytes()
+    ));
     assert!(book.file_view(&before, EDITED)?.is_none());
     assert_eq!(book.read(&before, EDITED, |_| Err(MISSING))?, Some(original));
     assert!(std::ptr::eq(other.bytes(), book.file_view("", OTHER)?.unwrap().bytes()));
     drop(first);
     assert!(row.upgrade().is_none());
+    assert!(target.resident().is_none());
     book.cache.get_mut().clear();
     assert_eq!(book.read("", EDITED, |_| Err(MISSING))?.unwrap(), latest.bytes());
     Ok(())

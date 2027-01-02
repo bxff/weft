@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+use weft_revisions::log::FileTarget;
 
 mod page_catalogue;
 #[cfg(target_os = "linux")]
@@ -109,6 +110,53 @@ struct ExtraFiles {
 
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
+}
+
+/// Check the opened file through EOF. A short read is not necessarily EOF,
+/// and neither the length nor an unchanged timestamp proves equality.
+fn same_file_bytes(mut reader: impl Read, bytes: &[u8]) -> io::Result<bool> {
+    let mut buffer = [0; 64 * 1024];
+    for expected in bytes.chunks(buffer.len()) {
+        let block = &mut buffer[..expected.len()];
+        match reader.read_exact(block) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        // Fixed-width comparisons were faster than equality on arbitrary
+        // slices on the tablet. Include the last partial block as well.
+        let (actual, end) = block.as_chunks::<32>();
+        let (wanted, tail) = expected.as_chunks::<32>();
+        if end != tail || !actual.iter().zip(wanted).all(|(a, b)| a == b) {
+            return Ok(false);
+        }
+    }
+    loop {
+        match reader.read(&mut buffer[..1]) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result.map(|n| n == 0),
+        }
+    }
+}
+
+pub(crate) fn installed_hash(
+    file: &File,
+    length: u64,
+    target: &FileTarget,
+) -> io::Result<Option<[u8; 32]>> {
+    if let Some(view) = target.resident() {
+        if view.bytes().len() as u64 != length || !same_file_bytes(file, view.bytes())? {
+            return Ok(None);
+        }
+        let mut hash = [0; 32];
+        hex::decode_to_slice(target.digest(), &mut hash).map_err(io::Error::other)?;
+        return Ok(Some(hash));
+    }
+    let mut reader = file.take(length.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let size = io::copy(&mut reader, &mut hasher)?;
+    let hash: [u8; 32] = hasher.finalize().into();
+    Ok((size == length && hex::encode(hash) == target.digest()).then_some(hash))
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -587,7 +635,7 @@ impl Store {
         doc: &str,
         page: &str,
         previous: &[String],
-        revision: &str,
+        revision: &FileTarget,
         earlier: impl FnOnce(&[u8], u64) -> bool,
         check_group: impl Fn() -> io::Result<()>,
     ) -> io::Result<Option<FileStamp>> {
@@ -647,9 +695,9 @@ impl Store {
         &self,
         doc: &str,
         page: &str,
-        revision: &str,
+        revision: &FileTarget,
     ) -> io::Result<([u8; 32], Option<FileStamp>)> {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
         let path = self.page_path(doc, page);
         let file = std::fs::OpenOptions::new()
@@ -657,7 +705,7 @@ impl Store {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() {
+        if !metadata.is_file() || metadata.nlink() != 1 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid installed page file",
@@ -666,18 +714,13 @@ impl Store {
         let stamp = FileStamp::from_metadata(&metadata);
         // Read the actual installed inode, without keeping another whole
         // page in memory. A concurrent append must still fail the check.
-        let mut reader = (&file).take(metadata.len().saturating_add(1));
-        let mut hasher = Sha256::new();
-        let size = io::copy(&mut reader, &mut hasher)?;
-        let new_hash: [u8; 32] = hasher.finalize().into();
-        let current = hex::encode(new_hash);
-        if size != metadata.len() || current != revision {
+        let Some(new_hash) = installed_hash(&file, metadata.len(), revision)? else {
             verify_installed_page_path(&path, &stamp)?;
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "page changed during refresh",
             ));
-        }
+        };
         file.sync_all()?;
         self.sync_document_directory(doc)
             .map_err(installed_page_disappeared)?;
@@ -1061,8 +1104,12 @@ pub(crate) fn verify_installed_page_path(
     path: &Path,
     stamp: &Option<FileStamp>,
 ) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let named = std::fs::symlink_metadata(path).map_err(installed_page_disappeared)?;
-    if !named.is_file() || FileStamp::from_metadata(&named).as_ref() != stamp.as_ref() {
+    if !named.is_file()
+        || named.nlink() != 1
+        || FileStamp::from_metadata(&named).as_ref() != stamp.as_ref()
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
             "installed page changed during verification",
@@ -1258,6 +1305,50 @@ fn write_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_install_comparison_checks_boundaries_short_reads_and_eof() -> io::Result<()> {
+        struct Short<'a>(&'a [u8]);
+        impl Read for Short<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let len = out.len().min(71);
+                self.0.read(&mut out[..len])
+            }
+        }
+        let size = 64 * 1024;
+        let data: Vec<_> = (0..=size * 2).map(|i| i as u8).collect();
+        for n in [0, 1, 31, 32, 33, size - 1, size, size + 1, size * 2] {
+            let expected = &data[..n];
+            assert!(same_file_bytes(Short(expected), expected)?);
+            assert!(!same_file_bytes(Short(&data[..n + 1]), expected)?);
+            if n != 0 {
+                assert!(!same_file_bytes(Short(&data[..n - 1]), expected)?);
+                for i in [0, n / 2, n - 1] {
+                    let mut changed = expected.to_vec();
+                    changed[i] ^= 1;
+                    assert!(!same_file_bytes(Short(&changed), expected)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn install_comparison_retries_an_interrupted_end_probe_and_propagates_io_errors() {
+        struct End(bool);
+        impl Read for End {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                }
+            }
+        }
+        let stream = (&b"page"[..]).chain(End(true));
+        let error = same_file_bytes(stream, b"page").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     #[test]
     fn page_temp_overlap_keeps_private_bytes_and_exact_stamp() -> io::Result<()> {
@@ -1654,7 +1745,7 @@ mod tests {
                 doc,
                 page,
                 &[],
-                &sha256_hex(b"old page"),
+                &FileTarget::from_digest(sha256_hex(b"old page")),
                 |_, _| unreachable!(),
                 || Ok(()),
             )
@@ -1675,7 +1766,7 @@ mod tests {
         std::fs::create_dir(path.parent().unwrap())?;
         std::fs::write(&path, b"ink")?;
         let guard = store.tree_lock.lock().await;
-        let hash = sha256_hex(b"ink");
+        let hash = FileTarget::from_digest(sha256_hex(b"ink"));
         let certify =
             store.certify_page_for_refresh(doc, page, &[], &hash, |_, _| unreachable!(), || Ok(()));
         tokio::pin!(certify);
@@ -1695,7 +1786,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("doc")).unwrap();
         std::fs::write(store.page_path("doc", "page"), b"ink").unwrap();
         let old = sha256_hex(b"old");
-        let ink = sha256_hex(b"ink");
+        let ink = FileTarget::from_digest(sha256_hex(b"ink"));
         let tree = |data: &[u8]| [b"doc/page.rm\0\0 ".as_slice(), &Sha256::digest(data)].concat();
         std::fs::write(store.tree_path(), tree(b"old")).unwrap();
         let unrelated = [sha256_hex(b"wrong")];
@@ -1762,7 +1853,7 @@ mod tests {
                     "doc",
                     "page",
                     &[],
-                    &sha256_hex(b"ink"),
+                    &FileTarget::from_digest(sha256_hex(b"ink")),
                     |hash, size| {
                         assert_eq!(hash, old.as_slice());
                         assert_eq!(size, 3);
@@ -1791,7 +1882,7 @@ mod tests {
                 "doc",
                 "page",
                 &[],
-                &sha256_hex(b"ink"),
+                &FileTarget::from_digest(sha256_hex(b"ink")),
                 |_, _| {
                     std::fs::rename(link, &tree).unwrap();
                     true

@@ -776,7 +776,8 @@ fn chronological_delivery_preserves_exact_export_across_a_newer_tip_and_restart(
     let digest = hex::encode(Sha256::digest(&export));
     let (held, hash) = j.delivery_file(&d.source, INK, true)?.unwrap();
     assert_eq!(held.bytes(), export);
-    assert_eq!(hash, digest);
+    assert_eq!(hash.digest(), digest);
+    assert!(hash.resident().is_none());
     j.stage_delivery(&d)?;
 
     // Replace the current projection without releasing the in-flight read.
@@ -799,7 +800,8 @@ fn chronological_delivery_preserves_exact_export_across_a_newer_tip_and_restart(
     assert_eq!(j.read(&resumed.source, INK)?.unwrap(), export);
     let (file, hash) = j.delivery_file(&resumed.source, INK, false)?.unwrap();
     assert_eq!(file.bytes(), export);
-    assert_eq!(hash, digest);
+    assert_eq!(hash.digest(), digest);
+    assert!(hash.resident().is_none());
     Ok(())
 }
 
