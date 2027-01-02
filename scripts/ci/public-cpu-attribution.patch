@@ -1,0 +1,435 @@
+--- a/e2e/blog-dbus.spec.ts
++++ b/e2e/blog-dbus.spec.ts
+@@ -1,4 +1,4 @@
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ 
+ test.use({ javaScriptEnabled: false })
+ 
+--- a/e2e/browser-log.spec.ts
++++ b/e2e/browser-log.spec.ts
+@@ -1,4 +1,4 @@
+-import { expect, test, type Page } from '@playwright/test'
++import { expect, test, type Page } from './cpu-attribution-fixture'
+ import { readFileSync } from 'node:fs'
+ import ts from 'typescript'
+ import type { BrowserStorage, LocalLog, Save } from '../device/revisions/browser'
+--- a/e2e/browser-save.spec.ts
++++ b/e2e/browser-save.spec.ts
+@@ -1,6 +1,6 @@
+ import { execFileSync } from 'node:child_process'
+ import { homedir } from 'node:os'
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ 
+ test('dense page saves use the reserved identity and clock and survive failed writes', async ({ page }) => {
+     // Skip the lazy PDF and canvas imports used only to validate shared views.
+--- a/e2e/docs.spec.ts
++++ b/e2e/docs.spec.ts
+@@ -1,4 +1,4 @@
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ 
+ for (const width of [320, 1440]) {
+     test(`the reader can find the Rust SDK, blog and Mac preview at ${width}px`, async ({ page }) => {
+--- a/e2e/home-auth.spec.ts
++++ b/e2e/home-auth.spec.ts
+@@ -1,4 +1,4 @@
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ import { home } from './home'
+ 
+ test.beforeEach(home)
+--- a/e2e/home-hero.spec.ts
++++ b/e2e/home-hero.spec.ts
+@@ -1,5 +1,5 @@
+ import { createHash } from 'node:crypto'
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ import { home } from './home'
+ 
+ test.beforeEach(home)
+--- a/e2e/home-paste.spec.ts
++++ b/e2e/home-paste.spec.ts
+@@ -1,4 +1,4 @@
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ import { home } from './home'
+ 
+ test.beforeEach(home)
+--- a/e2e/hosted-enrollment.spec.ts
++++ b/e2e/hosted-enrollment.spec.ts
+@@ -1,4 +1,4 @@
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+ import { createHash } from 'node:crypto'
+ import { spawn } from 'node:child_process'
+--- a/e2e/idb-storage.spec.ts
++++ b/e2e/idb-storage.spec.ts
+@@ -1,5 +1,5 @@
+ import { readFileSync } from 'node:fs'
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ import ts from 'typescript'
+ 
+ test('large backing buffers do not inflate persisted IndexedDB views', async ({ page }) => {
+--- a/e2e/install-backup.spec.ts
++++ b/e2e/install-backup.spec.ts
+@@ -1,4 +1,4 @@
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ 
+ test('reset instructions require a confirmed restore check', async ({ page }) => {
+     const deviceRequests: string[] = []
+--- a/e2e/install-terms.spec.ts
++++ b/e2e/install-terms.spec.ts
+@@ -1,5 +1,5 @@
+ import { readFile } from 'node:fs/promises'
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ import { startTestRelay } from './test-relay'
+ 
+ // The quota and incomplete profile replies come from Playwright routes.
+--- a/e2e/link-preview.spec.ts
++++ b/e2e/link-preview.spec.ts
+@@ -1,5 +1,5 @@
+ import { readFileSync } from 'node:fs'
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ import { home } from './home'
+ 
+ const site = 'https://weft.page'
+--- a/e2e/notebook.ts
++++ b/e2e/notebook.ts
+@@ -1,4 +1,4 @@
+-import { expect, test as base, type Page } from '@playwright/test'
++import { expect, test as base, type Page } from './cpu-attribution-fixture'
+ import { startTestRelay } from './test-relay'
+ 
+ // Each self-hosted instance has a single account and one library.
+--- a/e2e/relay-docs.spec.ts
++++ b/e2e/relay-docs.spec.ts
+@@ -1,4 +1,4 @@
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ import { readFileSync } from 'node:fs'
+ import { home } from './home'
+ 
+--- a/e2e/selfhost-operations.spec.ts
++++ b/e2e/selfhost-operations.spec.ts
+@@ -1,4 +1,4 @@
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ 
+ test('self-hosting links to the published PostgreSQL backup and recovery steps', async ({ page }) => {
+     await page.goto('/docs/self-hosting')
+--- a/e2e/site-reading-width.spec.ts
++++ b/e2e/site-reading-width.spec.ts
+@@ -1,4 +1,4 @@
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ import { home } from './home'
+ 
+ test.beforeEach(home)
+--- a/e2e/storage.spec.ts
++++ b/e2e/storage.spec.ts
+@@ -1,4 +1,4 @@
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ import { readFileSync } from 'node:fs'
+ import ts from 'typescript'
+ import type { IdbStorage } from '../packages/sync-engine/src/storage'
+--- a/e2e/template-image.spec.ts
++++ b/e2e/template-image.spec.ts
+@@ -1,6 +1,6 @@
+ import { execFileSync } from 'node:child_process'
+ import { homedir } from 'node:os'
+-import { expect, test } from '@playwright/test'
++import { expect, test } from './cpu-attribution-fixture'
+ 
+ test('shared template images contain visible pixels and omit clipped text', async ({ page, context }) => {
+     await context.setOffline(true)
+--- /dev/null
++++ b/e2e/cpu-attribution-fixture.ts
+@@ -0,0 +1,201 @@
++// Diagnostic-only source-copy fixture. No production code, assertions or timing
++// behavior changed. Never enable for public forks, shared BrowserServer, or
++// acceptance timing. Raw Chrome trace args/URLs/script sources are not saved.
++import { test as original, type Browser, type CDPSession, type TestInfo } from '@playwright/test'
++import { relative } from 'node:path'
++export * from '@playwright/test'
++
++type Span = { start: number; end: number; bucket: string }
++type Event = { ph?: string; name?: string; cat?: string; pid?: number; tid?: number;
++    tts?: number; tdur?: number; args?: { name?: unknown } }
++type Proc = { type: string; base: number; max: number }
++const PRIORITY = ['gc','compile','raster','layout','evaluate','other']
++const LIMIT = 200_000
++const REQUESTED_CATEGORIES = [
++    'toplevel', 'devtools.timeline', 'v8', 'v8.execute',
++    'disabled-by-default-v8.compile', 'blink', 'cc', 'gpu',
++]
++const numeric = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0
++const role = (value: unknown, thread = false): string => {
++    if (typeof value !== 'string') return 'unknown'
++    if (/worker|worklet/i.test(value)) return /raster|tile/i.test(value) ? 'raster-worker' : 'worker'
++    if (/compositor/i.test(value)) return 'compositor'
++    if (/renderer|CrRendererMain/i.test(value)) return 'renderer'
++    if (/gpu/i.test(value)) return 'gpu'
++    if (/browser|CrBrowserMain/i.test(value)) return 'browser'
++    if (/utility|network/i.test(value)) return 'utility'
++    // No raw metadata values are retained.
++    return thread ? 'other-thread' : 'unknown'
++}
++function bucket(name: string, cat: string): string | undefined {
++    if (/\bGC\b|GC[EpiloguePrologue]|GarbageCollect|V8\.GC/i.test(name)) return 'gc'
++    if (/CompileScript|CacheScript|ParseScript|V8[.:].*(?:Compile|Parse)|v8\.(?:compile|parse)/i.test(name)) return 'compile'
++    if (/RasterTask|Paint|Rasterize|RasterBuffer|TileTask|CompositeLayers/i.test(name)) return 'raster'
++    if (/^Layout$|UpdateLayoutTree|RecalculateStyles|StyleRecalc|RecalcStyle/i.test(name)) return 'layout'
++    if (/EvaluateScript|FunctionCall|RunMicrotasks|V8\.Execute|v8\.run|v8\.execute/i.test(name+' '+cat)) return 'evaluate'
++    if (/RunTask|ThreadControllerImpl::RunTask|ProcessTaskFromWorkQueue|TaskQueueManager/i.test(name) || /(^|,)toplevel(,|$)/.test(cat)) return 'other'
++    return undefined
++}
++// Disjoint integration on each thread's CPU time clock. Inclusive nesting
++// and overlapping event categories are never summed. Missing tts/tdur are
++// deliberately not replaced by wall duration. Fixed priority resolves overlap.
++export function exclusive(spans: Span[]): Record<string, number> {
++    const events: Array<{ at: number; bucket: string; delta: number }> = []
++    for (const s of spans) {
++        if (!(numeric(s.start) && numeric(s.end) && s.end > s.start && PRIORITY.includes(s.bucket))) continue
++        events.push({ at: s.start, bucket: s.bucket, delta: 1 }, { at: s.end, bucket: s.bucket, delta: -1 })
++    }
++    events.sort((a,b) => a.at-b.at)
++    const counts = new Map<string,number>()
++    const result: Record<string,number> = {}
++    let last = events[0]?.at ?? 0
++    for (const entry of events) {
++        const current = PRIORITY.find(k => (counts.get(k) ?? 0)>0)
++        if (current && entry.at>last) result[current]=(result[current]??0)+(entry.at-last)
++        counts.set(entry.bucket,(counts.get(entry.bucket)??0)+entry.delta)
++        last=entry.at
++    }
++    return Object.fromEntries(Object.entries(result).map(([k,v]) => [k,v/1e6]))
++}
++
++type TraceState = {
++    session: CDPSession;
++    spans: Map<string,Span[]>;
++    stack: Map<string,Array<{ start: number|undefined; bucket: string|undefined }>>;
++    processes: Map<number,Proc>;
++    traceProcessRole: Map<number,string>;
++    traceThreadRole: Map<string,string>;
++    seen: number; cpuEvents: number; noThreadTicks: number; malformed: number;
++    dropped: boolean; sampleErrors: number; samples: number;
++    sampling?: Promise<void>; timer?: ReturnType<typeof setInterval>;
++    complete: Promise<void>; completeResolve: () => void; began: boolean;
++    categories: string[]; missingCategories: string[];
++}
++let browser: Browser|undefined
++let tracePoisoned=false
++let active: { info: TestInfo; state?: TraceState; errors: string[] }|undefined
++function collect(s: TraceState, events: Event[]) {
++    for (const e of events) {
++        if (++s.seen > LIMIT) { s.dropped=true; return }
++        if (!numeric(e.pid)) continue
++        if (e.ph==='M' && e.name==='process_name') {
++            s.traceProcessRole.set(e.pid,role(e.args?.name)); continue
++        }
++        if (!numeric(e.tid)) continue
++        const key=e.pid+':'+e.tid
++        if (e.ph==='M' && e.name==='thread_name') {
++            s.traceThreadRole.set(key,role(e.args?.name,true)); continue
++        }
++        let kind=bucket(e.name??'',e.cat??'')
++        let start=e.tts
++        let end=numeric(start)&&numeric(e.tdur)?start+e.tdur:undefined
++        if (e.ph==='B') {
++            const frames=s.stack.get(key)??[]
++            frames.push({start:numeric(start)?start:undefined,bucket:kind});s.stack.set(key,frames)
++            continue
++        }
++        if (e.ph==='E') {
++            const frame=s.stack.get(key)?.pop()
++            if (!frame) { s.malformed++; continue }
++            kind=frame.bucket;start=frame.start;end=numeric(e.tts)?e.tts:undefined
++        } else if (e.ph!=='X') continue
++        if (!kind) continue
++        if (!(numeric(start)&&numeric(end)&&end>=start)) {s.noThreadTicks++;continue}
++        if (end===start) continue
++        const spans=s.spans.get(key)??[]
++        spans.push({start,end,bucket:kind});s.spans.set(key,spans);s.cpuEvents++
++    }
++}
++async function sample(s: TraceState, initial=false) {
++    if (s.sampling) return s.sampling
++    s.sampling=(async()=>{
++        try {
++            const r=await s.session.send('SystemInfo.getProcessInfo')
++            for (const p of r.processInfo) {
++                if (!numeric(p.cpuTime)||!numeric(p.id)) continue
++                const type=role(p.type), prior=s.processes.get(p.id)
++                if (prior && (prior.type!==type || prior.max>p.cpuTime)) {s.sampleErrors++;continue}
++                s.processes.set(p.id,{type,base:prior?.base??(initial?p.cpuTime:0),max:p.cpuTime})
++            }
++            s.samples++
++        } catch {s.sampleErrors++}
++    })()
++    try {await s.sampling} finally {s.sampling=undefined}
++}
++async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
++    let timer: ReturnType<typeof setTimeout>|undefined
++    try {return await Promise.race([p,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error('diagnostic timeout')),ms)})])}
++    finally {if(timer)clearTimeout(timer)}
++}
++async function start() {
++    if (!active || active.state || !browser) return
++    if(tracePoisoned){active.errors.push("previous-trace-incomplete");return}
++    const current=active
++    try {
++        const session=await withTimeout(browser.newBrowserCDPSession(),3000)
++        let resolve!:()=>void
++        const complete=new Promise<void>(r=>{resolve=r})
++        const state:TraceState={session,spans:new Map(),stack:new Map(),processes:new Map(),traceProcessRole:new Map(),traceThreadRole:new Map(),
++            seen:0,cpuEvents:0,noThreadTicks:0,malformed:0,dropped:false,sampleErrors:0,samples:0,complete,completeResolve:resolve,began:false,categories:[],missingCategories:[]}
++        current.state=state
++        session.on('Tracing.dataCollected',r=>collect(state,r.value as Event[]))
++        session.on('Tracing.tracingComplete',()=>state.completeResolve())
++        await withTimeout(sample(state,true),3000)
++        const available=await withTimeout(session.send('Tracing.getCategories'),3000)
++        state.categories=REQUESTED_CATEGORIES.filter(x=>available.categories.includes(x))
++        state.missingCategories=REQUESTED_CATEGORIES.filter(x=>!available.categories.includes(x))
++        if(!state.categories.includes('toplevel')||!state.categories.includes('devtools.timeline'))throw Error('required tracing categories missing')
++        await withTimeout(session.send('Tracing.start',{categories:state.categories.join(','),options:'record-as-much-as-possible',transferMode:'ReportEvents'}),3000)
++        state.began=true
++        state.timer=setInterval(()=>void sample(state),300)
++    } catch {tracePoisoned=true;current.errors.push('trace-start-or-process-sample-failed')}
++}
++async function finish(current:NonNullable<typeof active>) {
++    const {info,state:s}=current
++    const key={project:info.project.name,file:relative(process.cwd(),info.file),titlePath:info.titlePath,testId:info.testId,retry:info.retry}
++    const report:Record<string,unknown>={case:key,traceRequested:!!s,errors:current.errors}
++    if (s) {
++        if (s.timer) clearInterval(s.timer)
++        try {await withTimeout(sample(s),3000)} catch {current.errors.push('process-final-sample-timeout')}
++        if(s.began)try {
++            await withTimeout(s.session.send('Tracing.end'),3000)
++            await withTimeout(s.complete,8000)
++        } catch {tracePoisoned=true;current.errors.push('trace-end-incomplete')}
++        if(!s.began)try{await withTimeout(s.session.send('Tracing.end'),3000)}catch{}
++        try {await withTimeout(s.session.detach(),3000)} catch {tracePoisoned=true;current.errors.push('trace-detach-failed')}
++        const processCPU:Record<string,number>={}
++        for(const p of s.processes.values())processCPU[p.type]=(processCPU[p.type]??0)+Math.max(0,p.max-p.base)
++        const byRole:Record<string,Record<string,number>>={}
++        for(const [key,spans] of s.spans){
++            const pid=Number(key.split(':')[0])
++            const process=s.processes.get(pid)?.type??s.traceProcessRole.get(pid)??'unknown'
++            const thread=s.traceThreadRole.get(key)??'unknown'
++            const group=process+'/'+thread
++            const dst=byRole[group]??={};byRole[group]=dst
++            for(const [k,v] of Object.entries(exclusive(spans)))dst[k]=(dst[k]??0)+v
++        }
++        Object.assign(report,{validTrace:s.began&&!s.dropped&&!current.errors.length,cpuCoverageComplete:false,
++            requestedCategories:REQUESTED_CATEGORIES,availableCategories:s.categories,missingCategories:s.missingCategories,
++            totalTraceEvents:s.seen,eventsWithThreadCPU:s.cpuEvents,eventsMissingThreadCPU:s.noThreadTicks,
++            truncated:s.dropped,unmatchedTraceEvents:s.malformed,processSamples:s.samples,processSampleErrors:s.sampleErrors,
++            processCPULowerBound:processCPU,attributedThreadCPU:byRole})
++    } else report.validTrace=false // non-browser or unsupported process; no guessed CPU
++    console.log('WEFT_CPU_ATTRIBUTION '+JSON.stringify(report))
++}
++export const test=process.env.WEFT_E2E_CPU_ATTRIBUTION==='1' ? original.extend<{ cpuAttributionScope:void }>({
++    // Lazy built-in fixture override: tests never asking for browser don't
++    // acquire one merely for diagnostics. A fixture-created browser is owned.
++    browser:[async ({browser:inner,browserName},use)=>{
++        if(browserName!=='chromium'){await use(inner);return}
++        browser=inner;tracePoisoned=false
++        try{await start();await use(inner)}finally{browser=undefined}
++    },{scope:'worker'}],
++    cpuAttributionScope:[async ({},use,info)=>{
++        const current={info,errors:[] as string[]}
++        active=current
++        try{await start();await use()}finally{
++            try{await finish(current)}catch{console.log('WEFT_CPU_ATTRIBUTION '+JSON.stringify({case:{testId:info.testId,titlePath:info.titlePath},validTrace:false,errors:['diagnostic-summary-failed']}))}
++            active=undefined
++        }
++    },{auto:true,timeout:25000}],
++}) : original
+--- /dev/null
++++ b/e2e/cpu-attribution-reporter.ts
+@@ -0,0 +1,76 @@
++// Opt-in local diagnostic reporter, invoked explicitly via --reporter.
++// It retains original test identity/outcome and only sanitized attribution
++// summaries. No trace args, page content, or arbitrary stdout are exported.
++import type { Reporter, FullConfig, Suite, TestCase, TestResult, FullResult } from '@playwright/test/reporter'
++import { relative, dirname, resolve } from 'node:path'
++import { realpathSync, statSync, writeFileSync } from 'node:fs'
++
++type Row={id:string,project:string,file:string,titlePath:string[],expected:string,actual?:string,retry?:number,
++    durationMs?:number,attribution?:unknown,diagnostic:string}
++const ident=(test:TestCase):Row=>({id:test.id,project:test.parent.project()?.name??'',
++    file:relative(process.cwd(),test.location.file),titlePath:test.titlePath(),expected:test.expectedStatus,diagnostic:'not-run'})
++const roles=new Set(['unknown','raster-worker','worker','compositor','renderer','gpu','browser','utility','other-thread'])
++const phases=new Set(['gc','compile','raster','layout','evaluate','other'])
++const categories=new Set(['toplevel','devtools.timeline','v8','v8.execute','disabled-by-default-v8.compile','blink','cc','gpu'])
++const diagnosticErrors=new Set(['previous-trace-incomplete','trace-start-or-process-sample-failed','process-final-sample-timeout',
++    'trace-end-incomplete','trace-detach-failed','diagnostic-summary-failed'])
++const count=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0
++function sanitized(parsed:Record<string,unknown>) {
++    const out:Record<string,unknown>={}
++    for(const k of ['traceRequested','validTrace','cpuCoverageComplete','truncated'])if(typeof parsed[k]==='boolean')out[k]=parsed[k]
++    for(const k of ['totalTraceEvents','eventsWithThreadCPU','eventsMissingThreadCPU','unmatchedTraceEvents','processSamples','processSampleErrors'])
++        if(count(parsed[k]))out[k]=parsed[k]
++    for(const k of ['requestedCategories','availableCategories','missingCategories']){
++        const values=parsed[k];if(Array.isArray(values))out[k]=values.filter(x=>categories.has(x))
++    }
++    if(Array.isArray(parsed.errors))out.errors=parsed.errors.filter(x=>diagnosticErrors.has(x))
++    if(parsed.processCPULowerBound&&typeof parsed.processCPULowerBound==='object')
++        out.processCPULowerBound=Object.fromEntries(Object.entries(parsed.processCPULowerBound).filter(([k,v])=>roles.has(k)&&count(v)))
++    if(parsed.attributedThreadCPU&&typeof parsed.attributedThreadCPU==='object'){
++        const groups:Record<string,unknown>={}
++        for(const [k,v] of Object.entries(parsed.attributedThreadCPU)){
++            const parts=k.split('/')
++            if(parts.length!==2||!parts.every(x=>roles.has(x))||!v||typeof v!=='object')continue
++            groups[k]=Object.fromEntries(Object.entries(v).filter(([phase,n])=>phases.has(phase)&&count(n)))
++        }
++        out.attributedThreadCPU=groups
++    }
++    return out
++}
++export default class CpuAttributionReporter implements Reporter{
++    private rows=new Map<string,Row>()
++    private errors:string[]=[]
++    onBegin(_config:FullConfig,suite:Suite){
++        for(const test of suite.allTests()){
++            const row=ident(test)
++            if(this.rows.has(row.id))this.errors.push('duplicate expected test ID')
++            this.rows.set(row.id,row)
++        }
++    }
++    onTestEnd(test:TestCase,result:TestResult){
++        const row=this.rows.get(test.id)
++        if(!row||row.actual!==undefined){this.errors.push('unexpected/duplicate actual test ID');return}
++        row.actual=result.status;row.retry=result.retry;row.durationMs=result.duration
++        const lines=result.stdout.map(x=>typeof x==='string'?x:x.toString('utf8')).join('').split(/\r?\n/)
++        const reports=lines.filter(x=>x.startsWith('WEFT_CPU_ATTRIBUTION '))
++        if(reports.length!==1){row.diagnostic=reports.length?'duplicate attribution':'unprofiled';return}
++        try{
++            const parsed=JSON.parse(reports[0].slice('WEFT_CPU_ATTRIBUTION '.length))
++            if(parsed?.case?.testId!==test.id){row.diagnostic='attribution ID mismatch';return}
++            // Strictly allowlisted top-level fields: fixture's trace args/URLs
++            // are discarded before attribution; unknown data not forwarded.
++            row.attribution=sanitized(parsed)
++            row.diagnostic=parsed.validTrace?'trace-transfer-complete-diagnostic-only':'incomplete-trace'
++        }catch{row.diagnostic='invalid attribution'}
++    }
++    onEnd(result:FullResult){
++        const file=resolve(process.env.WEFT_CPU_ATTRIBUTION_REPORT??'')
++        const parent=dirname(file)
++        if(!process.env.WEFT_CPU_ATTRIBUTION_REPORT||realpathSync(parent)!==parent||
++           statSync(parent).uid!==process.getuid?.()||(statSync(parent).mode&0o777)!==0o700)
++            throw Error('diagnostic requires canonical owner-private output directory')
++        writeFileSync(file,JSON.stringify({schema:1,runStatus:result.status,
++            expected:this.rows.size,actual:[...this.rows.values()].filter(r=>r.actual!==undefined).length,
++            errors:this.errors,rows:[...this.rows.values()],performanceAcceptance:false},null,2)+'\n',{flag:'wx',mode:0o600})
++    }
++}

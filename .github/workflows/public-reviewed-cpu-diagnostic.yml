@@ -1,0 +1,53 @@
+name: public-reviewed-cpu-diagnostic
+on:
+  push:
+    branches: [dot/public-reviewed-cpu-diagnostic-397bd]
+    paths:
+      - '.github/workflows/public-reviewed-cpu-diagnostic.yml'
+      - 'scripts/ci/public-cpu-diagnostic.sh'
+      - 'scripts/ci/public-cpu-attribution.patch'
+permissions: {}
+concurrency:
+  group: public-reviewed-cpu-diagnostic-397bd
+  cancel-in-progress: true
+jobs:
+  six-case-diagnostic:
+    if: github.repository == 'bxff/weft' && github.actor == 'bxff' && github.triggering_actor == 'bxff' && github.ref == 'refs/heads/dot/public-reviewed-cpu-diagnostic-397bd'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: controller
+          sparse-checkout: |
+            .github/workflows/public-reviewed-cpu-diagnostic.yml
+            scripts/ci/public-cpu-diagnostic.sh
+            scripts/ci/public-cpu-attribution.patch
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: 397bd0004900847f7656fc4d646f463d8eda87a5
+          path: work
+      - name: Verify original source and exact existing public build artifact
+        env:
+          ARTIFACT_READ_TOKEN: ${{ github.token }}
+        run: bash controller/scripts/ci/public-cpu-diagnostic.sh download
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.5.0'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.22.3'
+      - uses: ./work/.github/actions/postgres
+      - name: Prepare original exact dependencies and Chromium
+        run: bash controller/scripts/ci/public-cpu-diagnostic.sh prepare
+      - name: Run exact six paired diagnostic cases
+        run: bash controller/scripts/ci/public-cpu-diagnostic.sh run
+      - name: Clean private diagnostic scratch
+        if: always()
+        run: bash controller/scripts/ci/public-cpu-diagnostic.sh cleanup
