@@ -592,9 +592,9 @@ async fn experimental_current_metadata_drift_keeps_only_original_current_execute
         .emit_signal(None::<&str>, PATH, INTERFACE, "TestBarrier", &())
         .await
         .unwrap();
-    let signal = timeout(TIMEOUT, signals.next()).await.unwrap().unwrap().unwrap();
+    let signal = timeout(TIMEOUT, signals.next()).await.unwrap().unwrap();
     assert_eq!(signal.header().member().unwrap().as_str(), "TestBarrier");
     assert!(trigger_reload(&bus, DOC, &[PAGE.into()]).await);
-    let signal = timeout(TIMEOUT, signals.next()).await.unwrap().unwrap().unwrap();
+    let signal = timeout(TIMEOUT, signals.next()).await.unwrap().unwrap();
     assert_document_finished(&signal, DOC, &[PAGE]);
 }
