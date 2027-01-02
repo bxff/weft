@@ -68,6 +68,8 @@ async function transfer(route: 'inventory' | 'read', delivery: Delivery) {
             expect(bytes).toBeGreaterThan((delivery === 'cap' ? 10 : 3) * chunk)
             // Backpressure lets the real JSON reader consume each chunk
             // before the next interval. Never call a progress hook here.
+            // Moving reads start at 12 s, so missing the first 8 KiB
+            // would hit the idle deadline before the second chunk at 24 s.
             return new Response(new ReadableStream<Uint8Array>({
                 pull(controller) {
                     if (delivery === 'oversized') {
@@ -80,7 +82,7 @@ async function transfer(route: 'inventory' | 'read', delivery: Delivery) {
                         vi.advanceTimersByTime(1)
                     } else if (delivery === 'cancel' && delivered) parent.abort()
                     else if (delivery === 'navigation' && delivered) reader.close()
-                    else if (delivered) vi.advanceTimersByTime(12_000)
+                    else if (delivered || delivery === 'moving') vi.advanceTimersByTime(12_000)
                     if (stop.aborted) return controller.error(stop.reason)
                     if (delivered > (64 << 20) + chunk) throw Error('Unbounded renewal')
                     const from = delivery === 'oversized' ? 0 : delivered
@@ -105,7 +107,7 @@ async function transfer(route: 'inventory' | 'read', delivery: Delivery) {
             if (delivery === 'moving') {
                 expect(await exchange).toEqual([])
                 expect(delivered).toBe(bytes)
-                expect(performance.now() - start).toBe((Math.ceil(bytes / chunk) - 1) * 12_000)
+                expect(performance.now() - start).toBe(Math.ceil(bytes / chunk) * 12_000)
                 expect(pass.expired).toBe(false)
                 expect(idle.expired).toBe(true)
                 expect(await stalled).toBe('TimeoutError')
@@ -115,6 +117,7 @@ async function transfer(route: 'inventory' | 'read', delivery: Delivery) {
                 const cancelled = delivery === 'cancel' || delivery === 'navigation'
                 await expect(exchange).rejects.toMatchObject({ name: cancelled ? 'AbortError' : 'TimeoutError' })
                 expect(pass.expired).toBe(!cancelled)
+                if (cancelled) expect(delivered).toBe(chunk)
                 if (delivery === 'cap') expect(performance.now() - start).toBe(120_000)
                 if (delivery === 'stall') expect(performance.now() - start).toBe(32_000)
                 if (delivery === 'oversized') expect(delivered).toBe((64 << 20) + chunk)
@@ -149,6 +152,8 @@ async function transfer(route: 'inventory' | 'read', delivery: Delivery) {
 for (const route of ['inventory', 'read'] as const) {
     test('foreground /' + route + ' accepts signed 8 KiB chunks 12 seconds apart', () => transfer(route, 'moving'), 30_000)
     test('foreground /' + route + ' still expires 20 seconds after the last bytes', () => transfer(route, 'stall'), 30_000)
+    for (const mode of ['cancel', 'navigation'] as const)
+        test('foreground /' + route + ' leaves no partial receipt after ' + mode, () => transfer(route, mode), 30_000)
 }
-for (const mode of ['cancel', 'navigation', 'cap', 'oversized'] as const)
+for (const mode of ['cap', 'oversized'] as const)
     test('foreground interrupted transfer leaves no partial receipt, ' + mode, () => transfer('read', mode), 30_000)
