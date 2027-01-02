@@ -135,7 +135,7 @@ async fn main() {
             if flag("--no-dbus")
                 || flag("--stock-sync-binary")
                 || xochitl_dir != live_root
-                || dbus::Profile::detect(Path::new("/usr/bin/rm-sync"))? != dbus::Profile::Current
+                || !dbus::Profile::detect(Path::new("/usr/bin/rm-sync"))?.paired_supported()
             {
                 return Err(
                     "paired sync requires the live tablet and current firmware interface".into(),
@@ -360,6 +360,9 @@ async fn main() {
     let cloud_config_path = PathBuf::from(
         arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
     );
+    // Read once and retain ordinary runtime's existing error handling.
+    // Paired activation must check its capability before opening the peer.
+    let detected_profile = (!no_dbus).then(|| dbus::Profile::detect(stock_path));
     let enrollment = async {
         #[cfg(not(target_os = "linux"))]
         if flag("--paired-profile") {
@@ -370,6 +373,9 @@ async fn main() {
             let path = arg("--paired-profile")
                 .filter(|_| !no_dbus && stock_override.is_none() && xochitl_dir == live_root)
                 .ok_or("paired sync: a profile requires the live tablet service")?;
+            if !matches!(&detected_profile, Some(Ok(profile)) if profile.paired_supported()) {
+                return Err("paired sync: unsupported editor protocol".into());
+            }
             let books = paired::Peer::open(
                 Path::new(&path),
                 &cloud_config_path,
@@ -392,10 +398,8 @@ async fn main() {
         eprintln!("rmsyncd: {error}");
         std::process::exit(78);
     });
-    let dbus = if no_dbus {
-        None
-    } else {
-        let profile = match dbus::Profile::detect(stock_path) {
+    let dbus = if let Some(detected) = detected_profile {
+        let profile = match detected {
             Ok(profile) => profile,
             Err(error) => {
                 eprintln!("FIRMWARE MISMATCH: {error}");
@@ -411,7 +415,7 @@ async fn main() {
             peer: Some(peer), ..
         }) = &enrollment
         {
-            if profile != dbus::Profile::Current {
+            if !profile.paired_supported() {
                 eprintln!("paired sync: unsupported editor protocol");
                 std::process::exit(78);
             }
@@ -428,6 +432,8 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    } else {
+        None
     };
 
     if let Some(bus) = &dbus {

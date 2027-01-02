@@ -419,3 +419,182 @@ async fn legacy_profile_keeps_its_reload_sequence_and_work_request() {
     );
     assert!(message.body().deserialize::<bool>().unwrap());
 }
+
+
+#[tokio::test]
+async fn legacy_execute_dispatches_reply_before_completion_signals() {
+    let Some((_daemon, address)) = private_bus().await else {
+        return;
+    };
+    let bus = start_on(Builder::address(address.as_str()).unwrap(), Profile::Legacy)
+        .await
+        .unwrap();
+    let client = Builder::address(address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let proxy = Proxy::new(&client, SERVICE, PATH, INTERFACE).await.unwrap();
+    let xml = describe(&client).await;
+    assert_signature(&xml, "method", "execute", "s(asasasb)");
+    // Introspection has a standard DTD; parse just the exact one method
+    // element so the assertion does not depend on DTD parser policy.
+    let body = xml.split_once("<method name=\"execute\">").unwrap().1.split_once("</method>").unwrap().0;
+    let element = format!("<method name=\"execute\">{body}</method>");
+    let description = roxmltree::Document::parse(&element).unwrap();
+    let execute = description.root_element();
+    let args: Vec<_> = execute.children().filter(|node| node.has_tag_name("arg")).collect();
+    assert_eq!(args.len(), 2, "execute must advertise exactly its two input args");
+    assert!(args.iter().all(|arg| arg.attribute("direction").unwrap_or("in") == "in"));
+    let mut expected_xml = String::new();
+    Synchronizer::default().introspect_to_writer(&mut expected_xml, 0);
+    let mut wrapped_xml = String::new();
+    LegacyResponseDispatch::default().introspect_to_writer(&mut wrapped_xml, 0);
+    assert_eq!(wrapped_xml, expected_xml, "Legacy generated introspection must remain exact");
+    // Register the bus match before invoking execute. Read actual reply and
+    // subsequent signal from one ordered message stream on the same client.
+    let mut signals = proxy.receive_all_signals().await.unwrap();
+    let invalid: zbus::Result<()> = proxy.call("execute", &("wrong",)).await;
+    assert!(invalid.is_err());
+    assert!(timeout(Duration::from_millis(150), signals.next()).await.is_err(), "invalid request triggered a signal");
+    let mut messages = zbus::MessageStream::from(&client);
+    let request: ExecuteRequest = (vec![DOC.into()], vec![], vec![], false);
+    let reply = client
+        .call_method(Some(SERVICE), PATH, Some(INTERFACE), "execute", &("/test", request))
+        .await
+        .unwrap();
+    let _: () = reply.body().deserialize().unwrap();
+    let serial = reply.header().reply_serial().unwrap();
+    let mut saw_reply = false;
+    loop {
+        let message = timeout(TIMEOUT, messages.next()).await.unwrap().unwrap().unwrap();
+        let header = message.header();
+        if header.reply_serial() == Some(serial) {
+            saw_reply = true;
+        }
+        if header.sender().map(|name| name.as_str())
+            == bus.connection().unique_name().map(|name| name.as_str())
+            && header.member().is_some_and(|member| member.as_str() == "isSyncingChanged")
+        {
+            assert!(saw_reply, "legacy signal arrived before execute method reply");
+            assert!(message.body().deserialize::<bool>().unwrap());
+            break;
+        }
+    }
+}
+
+#[test]
+fn metadata_drift_requires_the_exact_verified_digest_and_complete_current_shape() {
+    let drift = CURRENT_STOCK.replace("(asasasb)", "(asasasbi)");
+    // A synthetic XML fixture is not an allowlisted native binary.
+    assert_eq!(Profile::from_stock_interface(drift.as_bytes()), None);
+    assert!(verified_execute_xml_drift(
+        "4fd7ce01da760cac730dd64fe8c1256471e01fe4a410da9af8572503b82483f8"
+    ));
+    assert!(!verified_execute_xml_drift(
+        "4fd7ce01da760cac730dd64fe8c1256471e01fe4a410da9af8572503b82483f9"
+    ));
+    assert!(!verified_execute_xml_drift(&hex::encode(Sha256::digest(
+        drift.as_bytes()
+    ))));
+    // Exercise the post-hash XML check separately, without pretending this
+    // fixture has the native original's digest.
+    let classify = |xml: &str, verified| {
+        let parsed = roxmltree::Document::parse(xml).unwrap();
+        Profile::from_interface(parsed.root_element(), verified)
+    };
+    assert_eq!(
+        classify(&drift, true),
+        Some(Profile::CurrentMetadataDrift)
+    );
+    assert_eq!(classify(&drift, false), None);
+    assert_eq!(classify(CURRENT_STOCK, true), Some(Profile::Current));
+    for member in [
+        "releaseEntryLock",
+        "authTokenChanged",
+        "networkAvailabilityChanged",
+        "setProtocolFlag",
+        "setAvailableDiskSpace",
+        "requestAbortAndCleanup",
+        "documentFinished",
+        "syncStatusChanged",
+        "syncProgressChanged",
+        "documentProgress",
+        "pathsDeleted",
+        "inactiveEntriesChanged",
+        "entryFailed",
+        "updateRequired",
+        "requestTokenRefresh",
+    ] {
+        let missing = drift.replace(member, &format!("{member}Unsupported"));
+        assert_eq!(classify(&missing, true), None, "{member}");
+    }
+    for invalid in [
+        drift.replace("type=\"(asasasbi)\"", "direction=\"out\" type=\"(asasasbi)\""),
+        drift.replace("(asasasbi)", "(asasasbii)"),
+        drift.replace(
+            "</interface>",
+            "<method name=\"execute\"><arg type=\"(asasasbi)\"/></method></interface>",
+        ),
+    ] {
+        assert_eq!(classify(&invalid, true), None, "{invalid}");
+    }
+    assert!(!Profile::CurrentMetadataDrift.paired_supported());
+    assert_eq!(
+        Profile::CurrentMetadataDrift.preflight_receipt(),
+        "weft-dbus-profile=current-metadata-drift"
+    );
+    assert!(Profile::Current.paired_supported());
+    assert_eq!(Profile::Current.preflight_receipt(), "weft-dbus-profile=current");
+    assert!(!Profile::Legacy.paired_supported());
+    assert_eq!(Profile::Legacy.preflight_receipt(), "weft-dbus-profile=legacy");
+}
+
+#[tokio::test]
+async fn experimental_current_metadata_drift_keeps_only_original_current_execute_wire() {
+    let Some((_daemon, address)) = private_bus().await else {
+        return;
+    };
+    // This exercises only the generated interface on a private bus.
+    // Installer/paired deployment remains fail-closed until native qualification.
+    let bus = start_on(
+        Builder::address(address.as_str()).unwrap(),
+        Profile::CurrentMetadataDrift,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bus.profile, Profile::CurrentMetadataDrift);
+    let client = Builder::address(address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let proxy = Proxy::new(&client, SERVICE, PATH, INTERFACE).await.unwrap();
+    let mut signals = proxy.receive_all_signals().await.unwrap();
+    let xml = describe(&client).await;
+    assert_signature(&xml, "method", "execute", "(asasasb)");
+    let request: ExecuteRequest = (vec![DOC.into()], vec![], vec![], false);
+    let _: () = proxy.call("execute", &(request.clone(),)).await.unwrap();
+    // Deliberately malformed control. Never send this as a supported revision.
+    let extra = (
+        vec![DOC.to_owned()],
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+        false,
+        0_i32,
+    );
+    let rejected: zbus::Result<()> = proxy.call("execute", &(extra,)).await;
+    assert!(rejected.is_err());
+    let _: () = proxy.call("execute", &(request,)).await.unwrap();
+    // A marker from the same service follows any synchronously emitted
+    // method signals; none of these Weft-only execute calls may emit one.
+    bus.connection()
+        .emit_signal(None::<&str>, PATH, INTERFACE, "TestBarrier", &())
+        .await
+        .unwrap();
+    let signal = timeout(TIMEOUT, signals.next()).await.unwrap().unwrap();
+    assert_eq!(signal.header().member().unwrap().as_str(), "TestBarrier");
+    assert!(trigger_reload(&bus, DOC, &[PAGE.into()]).await);
+    let signal = timeout(TIMEOUT, signals.next()).await.unwrap().unwrap();
+    assert_document_finished(&signal, DOC, &[PAGE]);
+}
