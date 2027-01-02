@@ -72,6 +72,19 @@ fn mixed_scopes_match_the_global_partition() {
 }
 
 #[test]
+fn repeated_erase_snapshots_only_keep_space_for_distinct_cuts() {
+    let mut erases = vec![erase((1, 10), 4096)];
+    for _ in 0..64 {
+        erases.extend((10..4106).map(|id| erase((1, id), 1)));
+    }
+    let cuts = EraseCuts::new(&erases, &BTreeMap::new());
+    let points = &cuts.0[&((0, 11), 1)];
+    assert!(points.iter().copied().eq(10..=4106));
+    assert!(points.capacity() <= 4 * points.len());
+    assert!(cuts.ends(&erases[0].item).eq(11..=4106));
+}
+
+#[test]
 fn a_full_width_erase_only_splits_at_witnessed_clocks() {
     let first = LIMIT - u64::from(u32::MAX);
     let rows = [
@@ -140,7 +153,9 @@ fn coincident_singletons_still_require_compatible_parents_kinds_and_links() {
             _ => second.item.links.left = (1, 9),
         }
         rows.erases = vec![erase((1, 12), 1), second];
-        assert!(rows.erase_ranges(&table, &mut Evidence::default()).is_none());
+        assert!(rows
+            .erase_ranges(&table, &mut Evidence::default())
+            .is_none());
     }
 }
 

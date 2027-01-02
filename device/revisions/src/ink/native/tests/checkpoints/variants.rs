@@ -393,7 +393,7 @@ mod emitted_runs {
     }
 
     #[test]
-    fn hidden_is_attached_and_chronological_order_and_conversions_are_not_eligible() {
+    fn hidden_is_attached_and_only_a_known_single_conversion_can_prove_ownership() {
         let mut w = page(2);
         w.data.extend(named_layer(2, 28, "Hidden", false));
         stroke(&mut w, (2, 29), END, 0, false);
@@ -418,7 +418,20 @@ mod emitted_runs {
             let edit = initial(&converted(5, clock, false, legacy, "Gamma"));
             let (cp, proof) = compare(None, &[&edit]);
             assert_eq!(binding_lines(cp.page(), false).unwrap().len(), 1);
-            assert!(proof.is_none(), "ineligible migration {clock} {legacy}");
+            if clock == 0 {
+                assert!(
+                    proof.is_none(),
+                    "a missing conversion cannot prove ownership"
+                );
+            } else {
+                assert_eq!(
+                    proof.unwrap(),
+                    BTreeMap::from([(([5; 16], 14), ([0; 16], 11))])
+                );
+                let foreign = initial(&converted(6, clock, false, legacy, "Delta"));
+                let (joined, incompatible) = compare(None, &[&edit, &foreign]);
+                assert!(joined.selected_conversion() && incompatible.is_none());
+            }
         }
     }
 

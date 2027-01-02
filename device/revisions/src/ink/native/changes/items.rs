@@ -12,6 +12,14 @@ pub(super) struct Detached {
     covered: BTreeSet<Id>,
 }
 
+impl Detached {
+    // protect_layers can reattach a deleted membership only if it knows
+    // the node. A fresh pen or a text edit cannot supply that identity.
+    pub(super) fn can_reattach(&self) -> bool {
+        self.node.is_some()
+    }
+}
+
 pub(super) fn bounded(links: &[Detached]) -> bool {
     links.len() <= MAX_RECORDS
         && links.iter().map(|d| d.covered.len()).sum::<usize>() <= MAX_RECORDS
@@ -170,22 +178,30 @@ struct Erase<'a> {
 #[cfg(test)]
 mod partition;
 
-// Only a compact erase can have an interior cut. Keep clocks local to
-// its parent and author, deduplicating repeated observations as they arrive.
+// Only a compact erase can have an interior cut. Collect the boundaries
+// once per parent and author, then scan sorted slices for every erase.
 #[derive(Default)]
-struct EraseCuts(HashMap<(Key, Slot), BTreeSet<u64>>);
+struct EraseCuts(HashMap<(Key, Slot), Vec<u64>>);
 
 impl EraseCuts {
+    fn add(points: &mut Vec<u64>, item: &Item) {
+        // A history can repeat the same erasures in many snapshots. Grow
+        // with distinct cuts, not the number of times each was observed.
+        if points.len() + 2 > points.capacity() {
+            points.sort_unstable();
+            points.dedup();
+            points.reserve(points.len().max(2));
+        }
+        points.extend([item.links.id.1, item.end()]);
+    }
+
     fn new<'a>(erases: &[Erase<'a>], values: &BTreeMap<Key, Item<'a>>) -> Self {
         let mut cuts = Self::default();
         for erase in erases {
             let item = &erase.item;
             if item.links.deleted > 1 {
-                let (slot, first) = item.links.id;
-                cuts.0
-                    .entry((item.parent, slot))
-                    .or_default()
-                    .extend([first, item.end()]);
+                let scope = (item.parent, item.links.id.0);
+                Self::add(cuts.0.entry(scope).or_default(), item);
             }
         }
         if !cuts.0.is_empty() {
@@ -194,10 +210,13 @@ impl EraseCuts {
                 .filter(|e| e.item.links.deleted == 1)
                 .map(|e| &e.item);
             for item in singles.chain(values.values()) {
-                let (slot, first) = item.links.id;
-                if let Some(points) = cuts.0.get_mut(&(item.parent, slot)) {
-                    points.extend([first, item.end()]);
+                if let Some(points) = cuts.0.get_mut(&(item.parent, item.links.id.0)) {
+                    Self::add(points, item);
                 }
+            }
+            for points in cuts.0.values_mut() {
+                points.sort_unstable();
+                points.dedup();
             }
         }
         cuts
@@ -206,9 +225,17 @@ impl EraseCuts {
     fn ends(&self, item: &Item) -> impl Iterator<Item = u64> + '_ {
         let (slot, first) = item.links.id;
         let last = item.end();
-        let inner = (item.links.deleted > 1)
-            .then(|| self.0[&(item.parent, slot)].range(first + 1..last));
-        inner.into_iter().flatten().copied().chain([last])
+        let inner = if item.links.deleted > 1 {
+            let points = &self.0[&(item.parent, slot)];
+            &points[points.partition_point(|&p| p <= first)..]
+        } else {
+            &[][..]
+        };
+        inner
+            .iter()
+            .copied()
+            .take_while(move |&p| p < last)
+            .chain([last])
     }
 }
 

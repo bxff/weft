@@ -46,6 +46,7 @@ struct Node {
     item: Item,
     next: usize,
     seen: usize,
+    linked: bool,
     right_before_left: bool,
     // Rechecking a long sibling gap can visit a node many times. Only a
     // link to an exact interval start is permanent. A split leaves the
@@ -56,6 +57,9 @@ struct Node {
 
 struct List {
     nodes: Vec<Node>,
+    // The join often supplies disjoint ranges in ID order. Their starts
+    // never move, even when an interval is split during replay.
+    sorted: usize,
     starts: BTreeMap<Id, usize>,
     positions: Vec<usize>,
     walked: usize,
@@ -66,6 +70,19 @@ struct List {
 impl List {
     fn find(&self, origin: Option<Id>) -> usize {
         let Some(id) = origin else { return END };
+        if self.sorted != 0 {
+            let end = self.nodes[..self.sorted].partition_point(|v| v.item.id <= id);
+            if end != 0 {
+                let node = &self.nodes[end - 1];
+                let start = node.item.id;
+                if start.0 == id.0 && id.1 - start.1 < node.item.len {
+                    // A physical reader can refer to a later frame. It
+                    // isn't visible until its turn in the replay.
+                    return if node.linked { end - 1 } else { END };
+                }
+            }
+            // A suffix created by a split has its own dynamic start.
+        }
         let Some((&start, &i)) = self.starts.range(..=id).next_back() else {
             return END;
         };
@@ -96,9 +113,10 @@ impl List {
     fn link(&mut self, prev: usize, i: usize) -> Result<(), &'static str> {
         let next = self.next(prev);
         let node = &mut self.nodes[i];
-        if self.starts.insert(node.item.id, i).is_some() {
+        if node.linked || (i >= self.sorted && self.starts.insert(node.item.id, i).is_some()) {
             return Err("Duplicate native sequence ID");
         }
+        node.linked = true;
         node.next = next;
         if prev == END {
             self.head = i;
@@ -125,6 +143,7 @@ impl List {
             item,
             next: END,
             seen: END,
+            linked: false,
             right_before_left: self.nodes[i].right_before_left,
             exact_left: u32::MAX,
         });
@@ -376,15 +395,27 @@ fn integrate(
     native_text: bool,
     tail_erase: Option<(Id, Id)>,
 ) -> Result<List, &'static str> {
+    // Overlapping, empty or unordered input needs the original insertion
+    // index. In particular, an unlinked start mustn't hide a compact erase.
+    let mut end = None;
+    let sorted = items.iter().all(|item| {
+        let Id(author, clock) = item.id;
+        let Some(last) = item.len.checked_sub(1).and_then(|n| clock.checked_add(n)) else {
+            return false;
+        };
+        end.replace(Id(author, last)).is_none_or(|id| id < item.id)
+    });
     let mut list = List {
         tail_erase,
         head: END,
+        sorted: if sorted { items.len() } else { 0 },
         nodes: items
             .into_iter()
             .map(|item| Node {
                 item,
                 next: END,
                 seen: END,
+                linked: false,
                 right_before_left: false,
                 exact_left: u32::MAX,
             })
@@ -965,6 +996,99 @@ mod tests {
             left,
             right,
             len: 1,
+        }
+    }
+
+    #[test]
+    fn unlinked_starts_never_mask_a_split_or_provide_a_future_origin() {
+        let mut first = item(id(1, 1), Some(id(1, 2)), None);
+        let second = item(id(1, 2), None, None);
+        assert_eq!(file_sequence(vec![first, second]).unwrap(), [0, 1]);
+        first.left = None;
+        first.len = 4;
+        let collision = item(id(1, 3), Some(id(1, 2)), Some(id(1, 3)));
+        assert_eq!(
+            file_sequence(vec![first, collision]),
+            Err("Duplicate native sequence ID")
+        );
+        let split = item(id(1, 5), Some(id(1, 2)), Some(id(1, 3)));
+        let mut list = integrate(vec![first, split], &mut [0, 1], &[], false, None).unwrap();
+        assert_eq!(list.find(Some(id(1, 1))), 0);
+        assert_eq!(list.find(Some(id(1, 2))), 0);
+        assert_eq!(list.find(Some(id(1, 4))), 2);
+        let suffix = list.split(2, id(1, 3)).unwrap();
+        assert_eq!(list.find(Some(id(1, 3))), 2);
+        assert_eq!(list.find(Some(id(1, 4))), suffix);
+        assert_eq!(list.find(Some(id(1, 5))), 1);
+    }
+
+    #[test]
+    fn two_interior_edits_split_a_stored_run_in_either_backing_order() {
+        let a = Item {
+            len: 8,
+            ..item(id(1, 1), None, None)
+        };
+        let b = item(id(1, 9), None, None);
+        let x = item(id(2, 10), Some(id(1, 2)), Some(id(1, 3)));
+        let y = item(id(2, 11), Some(id(1, 5)), Some(id(1, 6)));
+        let slices = |items: &[Item], stored: &[usize]| {
+            sequence_runs(items, stored)
+                .unwrap()
+                .into_iter()
+                .map(|r| (items[r.index].id, r.offset, r.len))
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            (b.id, 0, 1),
+            (a.id, 0, 2),
+            (x.id, 0, 1),
+            (a.id, 2, 3),
+            (y.id, 0, 1),
+            (a.id, 5, 3),
+        ];
+        assert_eq!(slices(&[a, b, x, y], &[1, 0]), expected);
+        assert_eq!(slices(&[y, x, b, a], &[2, 3]), expected);
+    }
+
+    #[test]
+    fn physical_and_chronological_replay_are_independent_of_index_storage_order() {
+        // Give the same delivery to the ordered input and to a reverse
+        // backing array. Keep the same IDs, links, widths and arrival order.
+        let mut seed = 0xa4b1_d4c3_024e_c2a9_u64;
+        let mut next = |n| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for trial in 0..256 {
+            let count = 2 + next(52) as usize;
+            let mut rows = Vec::new();
+            for at in 0..count {
+                let key = id((at / 14 + 1) as u8, 5 * (at % 14) as u64 + 1);
+                let mut origin = || match next(6) {
+                    0 | 1 => None,
+                    2 => Some(id(9, next(100))),
+                    _ => Some(id(1 + next(4) as u8, 1 + next(70))),
+                };
+                let row = item(key, origin(), origin());
+                rows.push(Item {
+                    len: 1 + next(5),
+                    ..row
+                });
+            }
+            let reversed = rows.iter().copied().rev().collect::<Vec<_>>();
+            let mut order: Vec<_> = (0..count).collect();
+            for i in 1..count {
+                order.swap(i, next(i as u64 + 1) as usize);
+            }
+            for (strict, text) in [(false, true), (true, false)] {
+                let mut back: Vec<_> = order.iter().map(|&i| count - 1 - i).collect();
+                let expected = replay(reversed.clone(), &mut back, None, strict, text, None)
+                    .map(|v| v.into_iter().map(|i| count - 1 - i).collect::<Vec<_>>());
+                let actual = replay(rows.clone(), &mut order.clone(), None, strict, text, None);
+                assert_eq!(actual, expected, "trial {trial} strict {strict}");
+            }
         }
     }
 

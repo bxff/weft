@@ -3,6 +3,7 @@
 //! resolving the rest of that page again. This proof lives for one cache entry.
 use super::*;
 
+mod column;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +21,8 @@ struct Tail {
     clock: u64,
     first: Portable,
     prefix: usize,
+    // Canonical root text precedes all scene items, even on first insertion.
+    column: Option<usize>,
     offset: usize,
     remaining: usize,
     plain: bool,
@@ -230,7 +233,7 @@ impl Tail {
         // move witnesses can also name clocks outside the encoded page.
         let clock = evidence.clock;
         require(
-            evidence.detached.is_empty()
+            !evidence.detached.iter().any(items::Detached::can_reattach)
                 && evidence
                     .winners
                     .iter()
@@ -244,9 +247,11 @@ impl Tail {
         let mut previous = None;
         let mut high = false;
         let mut candidate = None;
+        let mut compact = false;
         for (index, record) in page.order.iter().enumerate().rev() {
             let Record::Item(id) = *record else { continue };
             let item = &page.items[&id];
+            compact |= item.links.deleted > 1;
             let end = previous.replace(item.parent) != Some(item.parent);
             let origin = match item.value {
                 Value::Line(_, stamp, None) => stamp == id,
@@ -312,8 +317,15 @@ impl Tail {
                 && read_block(&mut body)?.header[3] == 0,
         )?;
         let prefix = raw.len() - body.len();
-        for _ in 2..index {
+        let mut column = prefix;
+        for record in &page.order[2..index] {
             read_block(&mut body)?;
+            if matches!(
+                record,
+                Record::Raw(_) | Record::Info | Record::Layer(_) | Record::Tree(_)
+            ) {
+                column = raw.len() - body.len();
+            }
         }
         let frame = read_block(&mut body)?;
         let mut data = frame.payload;
@@ -329,6 +341,9 @@ impl Tail {
             first,
             clock,
             prefix,
+            // Legacy layer crossings can only be certified on a page with
+            // neither text nor images. Adding its first root needs full replay.
+            column: (!compact || page.text.is_some() || !page.images.is_empty()).then_some(column),
             offset: raw.len() - body.len(),
             remaining: MAX_RECORDS.checked_sub(page.record_count())?,
             plain,
@@ -471,12 +486,21 @@ impl Emission {
                         ..Default::default()
                     },
         )?;
-        let added = usize::try_from(clock - tail.clock).ok()?;
-        tail.remaining = tail.remaining.checked_sub(added)?;
         let prefix = &page.page()[..tail.prefix];
         let mut data = records.bytes.strip_prefix(prefix)?;
-        require(!data.is_empty() && data.len() <= MAX_BYTES - page.page().len())?;
         let table = authors(prefix)?;
+        if data.get(7) == Some(&7) {
+            read_block(&mut data)?;
+            require(data.is_empty() && records.bytes.len() <= MAX_BYTES)?;
+            tail.extend_column(&mut page, edits, table)?;
+            // Removing text can lower the cache budget for unchanged ink.
+            let limit = (page.page().len() / (8 * size_of::<PenRun>())).max(64);
+            require(self.runs.capacity() <= limit)?;
+            return Some((page, self));
+        }
+        require(!data.is_empty() && data.len() <= MAX_BYTES - page.page().len())?;
+        let added = usize::try_from(clock - tail.clock).ok()?;
+        tail.remaining = tail.remaining.checked_sub(added)?;
         let slots = Slots::new(&table, &table)?;
         tail.retire(&mut page, &slots, &mut data)?;
         let mut out = Writer::default();

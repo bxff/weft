@@ -4,7 +4,9 @@ use crate::ink::native::tests::{read, stroke};
 
 mod boundaries;
 mod frontier;
+mod imported;
 mod retire;
+mod text;
 
 fn rewrite(raw: &[u8], change: impl FnOnce(&mut Page<'_>)) -> Vec<u8> {
     let mut page = read(raw);

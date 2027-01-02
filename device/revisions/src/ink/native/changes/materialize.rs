@@ -517,7 +517,8 @@ fn compose(
                 || opaque
                 || !page.unbound.is_empty()
                 || source.checkpoint
-                || source.migration.legacy
+                || (matches!(winner.conversion(), Conversion::Independent(_))
+                    && source.migration != winner)
                 || !source.omitted.is_empty())
         {
             runs = None;

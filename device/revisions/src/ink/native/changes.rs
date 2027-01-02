@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 
+#[cfg(test)]
+mod duplicates;
 mod extension;
 pub(crate) use extension::{Emission, PenEdit};
 mod items;
@@ -1652,12 +1654,25 @@ fn combine<'a>(
 ) -> Option<NativeCheckpoint> {
     let mut groups = BTreeMap::<Conversion, Vec<Source>>::new();
     let mut budget = MAX_INPUT;
-    let mut seen = HashSet::new();
+    // Different lengths or clocks prove the observations are distinct.
+    // Don't hash an entire seed page to discover this. A match still
+    // compares the complete observation, including hidden witnesses.
+    let mut first = HashMap::new();
+    let mut collisions = HashSet::new();
     for (records, initial, checkpoint) in inputs {
-        if !seen.insert((records, initial, checkpoint)) {
-            continue;
+        let input = (records, initial, checkpoint);
+        let key = (records.bytes.len(), records.evidence.clock);
+        match first.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(input);
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                if *entry.get() == input || !collisions.insert(input) {
+                    continue;
+                }
+            }
         }
-        require(seen.len() <= MAX_RECORDS)?;
+        require(first.len() + collisions.len() <= MAX_RECORDS)?;
         budget = budget
             .checked_sub(records.bytes.len())?
             .checked_sub(checkpoint.map_or(0, |(m, _, _)| m.hidden.len()))?;
@@ -1682,7 +1697,10 @@ fn combine<'a>(
     let mut frames = Vec::new();
     let mut omitted = Vec::new();
     let mut chronological = false;
-    if groups.len() != 1 || !groups.contains_key(&Conversion::Native) {
+    // A converted page can be extended while every source belongs to the
+    // same conversion. A missing ID or a join across conversions still
+    // requires ordinary replay to determine which ink survives.
+    if groups.len() != 1 || groups.contains_key(&Conversion::Missing) {
         runs = None;
     }
     for sources in groups.into_values() {
