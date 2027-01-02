@@ -2,6 +2,7 @@
 //! deletions generated while resolving rival moves for native display.
 use super::*;
 use crate::order::membership_rank;
+use indexmap::map::Entry;
 use std::borrow::Cow;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -176,6 +177,8 @@ struct Erase<'a> {
 }
 
 #[cfg(test)]
+mod ordered;
+#[cfg(test)]
 mod partition;
 
 // Only a compact erase can have an interior cut. Collect the boundaries
@@ -195,7 +198,7 @@ impl EraseCuts {
         points.extend([item.links.id.1, item.end()]);
     }
 
-    fn new<'a>(erases: &[Erase<'a>], values: &BTreeMap<Key, Item<'a>>) -> Self {
+    fn new<'a>(erases: &[Erase<'a>], values: &Items<'a>) -> Self {
         let mut cuts = Self::default();
         for erase in erases {
             let item = &erase.item;
@@ -241,7 +244,7 @@ impl EraseCuts {
 
 #[derive(Default)]
 pub(super) struct ItemsById<'a> {
-    values: BTreeMap<Key, Item<'a>>,
+    values: Items<'a>,
     erases: Vec<Erase<'a>>,
     generated: BTreeSet<Id>,
     winners: BTreeMap<Id, Id>,
@@ -399,6 +402,10 @@ impl<'a> ItemsById<'a> {
             old.header = old.header.max(link.header);
             old.covered.extend(&link.covered);
         }
+        // Even overlapping sources need space for the largest input, but
+        // a second snapshot may contain exactly the same insertions.
+        self.values
+            .reserve(page.items.len().saturating_sub(self.values.len()));
         for (&key, item) in &page.items {
             let mut item = moves.remove(&key).unwrap_or(*item);
             let id = resolved(key, table);
@@ -428,31 +435,34 @@ impl<'a> ItemsById<'a> {
             if let Some(original) = origin(&item) {
                 self.moved(resolved(original, table), id)?;
             }
-            if let Some(old) = self.values.get_mut(&key) {
-                require(
-                    old.parent == item.parent
-                        && old.links == item.links
-                        && old.header[3] == item.header[3],
-                )?;
-                if old.value != item.value {
-                    // Only a real observed tombstone can remove a payload
-                    // dispute. An invented deletion hiding a rival move
-                    // cannot stand in for that observation.
-                    require(
-                        origin(old) == origin(&item)
-                            && matches!(
-                                (old.value, item.value),
-                                (Value::Line(..), Value::Line(..))
-                                    | (Value::Glyph(_), Value::Glyph(_))
-                                    | (Value::Image(_), Value::Image(_))
-                            ),
-                    )?;
-                    self.disputed.insert(key);
+            let old = match self.values.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(item);
+                    continue;
                 }
-                old.header = old.header.max(item.header);
-            } else {
-                self.values.insert(key, item);
+                Entry::Occupied(slot) => slot.into_mut(),
+            };
+            require(
+                old.parent == item.parent
+                    && old.links == item.links
+                    && old.header[3] == item.header[3],
+            )?;
+            if old.value != item.value {
+                // Only a real observed tombstone can remove a payload
+                // dispute. An invented deletion hiding a rival move
+                // cannot stand in for that observation.
+                require(
+                    origin(old) == origin(&item)
+                        && matches!(
+                            (old.value, item.value),
+                            (Value::Line(..), Value::Line(..))
+                                | (Value::Glyph(_), Value::Glyph(_))
+                                | (Value::Image(_), Value::Image(_))
+                        ),
+                )?;
+                self.disputed.insert(key);
             }
+            old.header = old.header.max(item.header);
         }
         require(
             hidden.is_empty()
@@ -487,7 +497,9 @@ impl<'a> ItemsById<'a> {
                     tomb.links.left = (slot, start - 1)
                 }
                 let mut inferred = erased.implicit || erased.item.links.deleted > 1;
-                if let Some(peer) = self.values.get(&key) {
+                let entry = self.values.entry(key);
+                if let Entry::Occupied(slot) = &entry {
+                    let peer = slot.get();
                     require(
                         peer.parent == tomb.parent
                             && peer.end() == end
@@ -523,7 +535,7 @@ impl<'a> ItemsById<'a> {
                 } else {
                     implicit.remove(&key);
                 }
-                self.values.insert(key, tomb);
+                entry.insert_entry(tomb);
                 start = end;
             }
         }
@@ -537,7 +549,8 @@ impl<'a> ItemsById<'a> {
         let mut retired = Vec::new();
         for (&id, &original) in &self.origins {
             let key = (*slots.get(&id.0)?, id.1);
-            let (&first, item) = self.values.range(..=key).next_back()?;
+            let end = self.values.partition_point(|&k, _| k <= key);
+            let (&first, item) = self.values.get_index(end.checked_sub(1)?)?;
             require(first.0 == key.0 && key.1 < item.end())?;
             check_placement(*item, original, table)?;
             if item.value == Value::Empty && self.winners.get(&original) != Some(&id) {
@@ -632,9 +645,15 @@ impl<'a> ItemsById<'a> {
         if self.detached.is_empty() {
             return Some(());
         }
+        // A detached link without a known node cannot be rescued. Still
+        // walk every nested group to reject cycles.
+        let can_rescue = self.detached.values().any(Detached::can_reattach);
         let mut children = BTreeMap::<Key, Vec<(Id, Option<Key>)>>::new();
         let mut active = BTreeSet::new();
         for (&key, item) in &self.values {
+            if !can_rescue && !matches!(item.value, Value::Group(_)) {
+                continue;
+            }
             let id = resolved(key, table);
             if item.header[3] == 6 || item.links.deleted != 0 || self.detached.contains_key(&id) {
                 continue;
@@ -772,6 +791,9 @@ impl<'a> ItemsById<'a> {
             }
         }
         self.erase_ranges(table, evidence)?;
+        // One index from ingestion to output. Sort only after partitioning
+        // erases, for predecessor queries and deterministic hidden frames.
+        self.values.sort_unstable_keys();
         // All deletions here are observed. Only after resolving payload
         // disputes may the display hide a losing move or layer membership.
         require(self.disputed.iter().all(|key| {
@@ -810,7 +832,7 @@ impl<'a> ItemsById<'a> {
         evidence.detached = self.detached.into_values().collect();
         require(bounded(&evidence.detached))?;
         Some((
-            self.values.into_iter().collect(),
+            self.values,
             MoveEvidence {
                 hidden: moves.data,
                 retired,

@@ -31,7 +31,7 @@ fn mixed_scopes_match_the_global_partition() {
     };
     for round in 0..96 {
         let mut erases = Vec::new();
-        let mut values = BTreeMap::new();
+        let mut values = Items::new();
         for _ in 0..128 {
             let id = ((next() % 3) as Slot, 10 + next() % 32);
             let span = if round % 4 == 0 || next() % 3 == 0 {
@@ -77,7 +77,7 @@ fn repeated_erase_snapshots_only_keep_space_for_distinct_cuts() {
     for _ in 0..64 {
         erases.extend((10..4106).map(|id| erase((1, id), 1)));
     }
-    let cuts = EraseCuts::new(&erases, &BTreeMap::new());
+    let cuts = EraseCuts::new(&erases, &Items::new());
     let points = &cuts.0[&((0, 11), 1)];
     assert!(points.iter().copied().eq(10..=4106));
     assert!(points.capacity() <= 4 * points.len());
@@ -93,7 +93,7 @@ fn a_full_width_erase_only_splits_at_witnessed_clocks() {
         erase((1, LIMIT - 1), 1),
         erase((2, first + 50), 1),
     ];
-    let cuts = EraseCuts::new(&rows, &BTreeMap::new());
+    let cuts = EraseCuts::new(&rows, &Items::new());
     assert!(cuts.ends(&rows[0].item).eq([first + 1, LIMIT - 1, LIMIT]));
 }
 

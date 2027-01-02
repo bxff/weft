@@ -186,7 +186,7 @@ impl Writer {
         if code != 0 {
             self.data.push(code)
         }
-        if author != 0 {
+        if author != 0 && (self.relative_slots || self.used.last() != Some(&author)) {
             let (i, _) = self.used.insert_full(author);
             if self.relative_slots {
                 // There are at most Slot::MAX non-system authors.
