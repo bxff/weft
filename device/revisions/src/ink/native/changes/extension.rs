@@ -5,6 +5,7 @@ use super::*;
 
 mod append;
 mod column;
+mod layer;
 #[cfg(test)]
 mod tests;
 
@@ -137,6 +138,15 @@ impl Tail {
             }
         }
         require(old.is_empty() && retired.is_empty())?;
+        let count = removed.len();
+        Self::record_erasures(page, removed)?;
+        let end = start + revised.data.len();
+        page.view.bytes.splice(start..self.offset, revised.data);
+        self.offset = end;
+        Some(count)
+    }
+
+    fn record_erasures(page: &mut NativeCheckpoint, removed: Vec<Key>) -> Option<()> {
         // Checkpoints distinguish observed ordinary erasures from the
         // hidden losers of a move. These are local keys, in slot order.
         if matches!(page.rules, CheckpointRules::Original) {
@@ -150,13 +160,9 @@ impl Tail {
         };
         let plain = moves.plain.get_or_insert_with(Vec::new);
         require(plain.len() + removed.len() <= MAX_RECORDS)?;
-        let count = removed.len();
         plain.extend(removed);
         plain.sort_unstable();
-        let end = start + revised.data.len();
-        page.view.bytes.splice(start..self.offset, revised.data);
-        self.offset = end;
-        Some(count)
+        Some(())
     }
 
     // The cursor counts allocated IDs, even if the newest stroke was
@@ -500,27 +506,26 @@ impl Emission {
         let edit = edits.last()?;
         let records = &edit.records;
         let clock = records.evidence.clock;
+        require(edit.rules == RULES && !edit.initial && clock >= tail.clock && clock < LIMIT)?;
+        let evidence = &records.evidence;
         require(
-            edit.rules == RULES
-                && !edit.initial
-                && clock >= tail.clock
-                && clock < LIMIT
-                && records.evidence
-                    == Evidence {
-                        clock,
-                        ..Default::default()
-                    },
+            evidence.generated.is_empty()
+                && evidence.implicit.is_empty()
+                && evidence.detached.is_empty()
+                && evidence.pinned.is_empty()
+                && evidence.text == text::TextOrder::default(),
         )?;
         let prefix = &page.page()[..tail.prefix];
         let mut data = records.bytes.strip_prefix(prefix)?;
         require(!data.is_empty() && records.bytes.len() <= MAX_BYTES)?;
         let table = authors(prefix)?;
         if data.get(7) == Some(&7) {
+            require(evidence.winners.is_empty())?;
             read_block(&mut data)?;
             require(data.is_empty())?;
             tail.extend_column(&mut page, edits, table)?;
         } else {
-            tail.append(&mut page, &mut self.runs, data, table, clock)?;
+            tail.append(&mut page, &mut self.runs, data, table, evidence)?;
         }
         // A shorter registry or text column can shrink the page even
         // while adding ink. Bound the allocation after every edit.

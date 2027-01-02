@@ -146,11 +146,76 @@ fn extending_a_middle_run_survives_erasing_the_winner_and_replaying_the_loser() 
     history.push(erase);
     assert_eq!(after, native_apply(None, &history).unwrap());
     assert_eq!(after, native_apply(Some(&after), &history).unwrap());
+    let all = history.iter().collect::<Vec<_>>();
+    let (edited, emission) = proof
+        .clone()
+        .extend(page.clone(), &all)
+        .expect("erase across layers");
+    assert_eq!(edited, after);
+    assert_eq!(emission.runs, joined(&all).1.runs);
+    // Missing or incorrect origin evidence must still be resolved with the
+    // original observations. The pen alone no longer contains that origin.
+    for replace in [false, true] {
+        let mut altered = history.last().unwrap().clone();
+        if replace {
+            altered.records.evidence.winners[0].0 .1 += 1;
+        } else {
+            altered.records.evidence.winners.clear();
+        }
+        let mut edits = all.clone();
+        *edits.last_mut().unwrap() = &altered;
+        assert!(proof.clone().extend(page.clone(), &edits).is_none());
+    }
     let view = read(after.page());
     for id in [(1, 22), (3, 23), (2, 128)] {
         assert_eq!(view.items[&id].links.deleted, 1);
     }
     assert_eq!(view.items[&(2, 129)].links.left, (2, 128));
+}
+
+#[test]
+fn changing_existing_order_uses_the_same_links_as_a_full_replay() {
+    let raw = blank(&[[1; 16], [2; 16]]).data;
+    let mut history = vec![
+        native_changes(None, &raw).unwrap(),
+        append(&raw, END, 14..=83),
+    ];
+    let (mut page, mut proof) = joined(&history.iter().collect::<Vec<_>>());
+    for (left, right) in [(17, 18), (17, 18), (45, 46), (17, 84)] {
+        let id = page.max_clock() + 1;
+        let mut edit = append(page.page(), (2, left), id..=id);
+        edit.records.bytes = rewrite(&edit.records.bytes, |p| {
+            p.items[&(2, id)].links.right = (2, right);
+        });
+        history.push(edit);
+        let all = history.iter().collect::<Vec<_>>();
+        let (expected, order) = joined(&all);
+        PEN_READS.set(0);
+        (page, proof) = proof.extend(page, &all).expect("insert inside the layer");
+        assert_eq!(PEN_READS.get(), 1, "decoded unchanged point payloads");
+        assert_eq!(page, expected);
+        assert_eq!(proof.runs, order.runs);
+    }
+    let mut erased = page.page().to_vec();
+    let retire = HashSet::from([([2; 16], 16), ([2; 16], 84), ([2; 16], 85)]);
+    retire_lines(&mut erased, retire).unwrap();
+    let erase = native_changes(Some(page.page()), &erased).unwrap();
+    history.push(erase);
+    let all = history.iter().collect::<Vec<_>>();
+    let (expected, order) = joined(&all);
+    (page, proof) = proof.extend(page, &all).expect("older erases");
+    assert_eq!(page, expected);
+    assert_eq!(proof.runs, order.runs);
+    let next = append(page.page(), (2, 83), 88..=89);
+    history.push(next);
+    let all = history.iter().collect::<Vec<_>>();
+    let (expected, order) = joined(&all);
+    (page, proof) = proof.extend(page, &all).expect("draw after erase");
+    assert_eq!(page, expected);
+    assert_eq!(proof.runs, order.runs);
+    let restored = postcard::from_bytes(&postcard::to_allocvec(&page).unwrap()).unwrap();
+    history.reverse();
+    assert_eq!(native_apply(Some(&restored), &history).unwrap(), page);
 }
 
 #[test]

@@ -1,5 +1,48 @@
 use super::*;
 
+#[test]
+fn a_link_into_another_layer_can_invalidate_a_legacy_erase() {
+    let mut fields = Fields::default();
+    fields.blank(&[[1; 16], [2; 16], [3; 16]], None);
+    fields.layer((3., 24.), (0., 13.), false);
+    let mut encoded = Fields::default();
+    encode_page(&fields, &mut encoded).unwrap();
+    let mut w = Writer {
+        data: encoded.bytes,
+        ..Default::default()
+    };
+    // The old layer's backwards right origin only works while pen 2:15
+    // is an independent terminal pen, with no external references.
+    stroke(&mut w, (1, 14), END, 0, true);
+    stroke(&mut w, (3, 15), (1, 14), 0, true);
+    stroke(&mut w, (1, 17), (3, 16), 0, true);
+    stroke(&mut w, (2, 15), (1, 14), 1, false);
+    stroke(&mut w, (2, 20), (1, 17), 1, false);
+    stroke(&mut w, (3, 21), END, 1, false);
+    let raw = rewrite(&w.data, |p| {
+        p.items[&(3, 15)].links.deleted = 2;
+        p.items[&(1, 17)].links.right = (1, 14);
+        p.items[&(3, 21)].parent = (3, 24);
+    });
+    let seed = native_changes(None, &raw).unwrap();
+    let lead = append(&raw, (2, 20), 30..=30);
+    let (page, proof) = joined(&[&seed, &lead]);
+    assert!(proof.can_extend());
+    for left in [END, (2, 15)] {
+        let mut edit = append(page.page(), left, 31..=31);
+        edit.records.bytes = rewrite(&edit.records.bytes, |p| {
+            let next = &mut p.items[&(2, 31)];
+            next.parent = (3, 24);
+            next.links.right = (3, 21);
+        });
+        let all = [&seed, &lead, &edit];
+        let expected = apply_borrowed(None, &all);
+        assert_eq!(expected.is_some(), left == END);
+        let actual = proof.clone().extend(page.clone(), &all);
+        assert_eq!(actual.map(|p| p.0), expected);
+    }
+}
+
 fn compare_new_layer_edit(
     page: NativeCheckpoint,
     proof: Emission,

@@ -9,10 +9,14 @@ impl Tail {
         runs: &mut Vec<PenRun>,
         mut data: &[u8],
         mut table: Table,
-        clock: u64,
+        change: &Evidence,
     ) -> Option<()> {
+        let clock = change.clock;
         require(clock - self.clock <= self.remaining as u64)?;
         let slots = Slots::new(&table, &table)?;
+        if !change.winners.is_empty() || !self.in_suffix(data, &slots)? {
+            return self.revise(page, runs, data, &table, change, &slots);
+        }
         let retired = self.retire(page, &slots, &mut data)?;
         let mut budget = MAX_RECORDS.checked_sub(2 + retired)?; // dictionary and migration
         let mut out = Writer::default();

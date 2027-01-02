@@ -440,26 +440,36 @@ fn emitted_runs(
         require(item.links.deleted == 0 && attached.get(&item.parent) == Some(&true))?;
         let id = portable(key)?;
         let parent = portable(item.parent)?;
-        if let Some(prev) = out.last_mut() {
-            if prev.parent == parent && prev.last.0 == id.0 && prev.last.1 + 1 == id.1 {
-                prev.last = id;
-                continue;
-            }
-        }
-        require(out.len() < limit)?;
-        if out.len() == out.capacity() && out.len() > limit / 2 {
-            out.try_reserve_exact(limit - out.len()).ok()?;
-        }
-        out.push(PenRun {
-            first: id,
-            last: id,
-            parent,
-        });
+        record_pen(&mut out, id, parent, limit)?;
     }
     require(!out.is_empty() && count == scene.items.len())?;
     out.sort_unstable_by_key(|r| r.first);
     require(out.windows(2).all(|pair| pair[0].last < pair[1].first))?;
     Some(out)
+}
+
+pub(super) fn record_pen(
+    out: &mut Vec<PenRun>,
+    id: Portable,
+    parent: Portable,
+    limit: usize,
+) -> Option<()> {
+    if let Some(prev) = out.last_mut() {
+        if prev.parent == parent && prev.last.0 == id.0 && prev.last.1 + 1 == id.1 {
+            prev.last = id;
+            return Some(());
+        }
+    }
+    require(out.len() < limit)?;
+    if out.len() == out.capacity() && out.len() > limit / 2 {
+        out.try_reserve_exact(limit - out.len()).ok()?;
+    }
+    out.push(PenRun {
+        first: id,
+        last: id,
+        parent,
+    });
+    Some(())
 }
 
 pub(super) fn join(

@@ -37,23 +37,35 @@ fn recent_erases_require_the_exact_insertion_and_do_not_refund_clocks_or_records
     assert!(remaining
         .extend(after.clone(), &[&seed, &lead, &draw, &erase, &erase])
         .is_none());
-    assert_eq!(native_apply(Some(&after), &[erase.clone()]).unwrap(), after);
+    assert_eq!(
+        native_apply(Some(&after), std::slice::from_ref(&erase)).unwrap(),
+        after
+    );
 
-    // A full join can expand a compact erase, or erase an older pen. Neither
-    // is evidence for an explicit singleton from the proved append window.
+    // An older singleton needs the original row and parent order. After
+    // revisiting that layer, a new stroke must still extend the live run.
     let old = change(&page, &[126], 0);
+    let (revised, earlier) = attempt(&old).expect("exact older erase");
+    let mut all = vec![&seed, &lead, &draw, &old];
+    let (expected, emission) = joined(&all);
+    assert_eq!(revised, expected);
+    assert_eq!(earlier.runs, emission.runs);
+    let next = change(&revised, &[], 2);
+    all.push(&next);
+    let (result, ranges) = earlier.extend(revised, &all).unwrap();
+    let (expected, emission) = joined(&all);
+    assert_eq!(result, expected);
+    assert_eq!(ranges.runs, emission.runs);
+
+    // Only complete composition may infer the interior of a compact erase.
     let mut compact = erase.clone();
     compact.records.bytes = rewrite(&compact.records.bytes, |p| {
         p.items[&(2, 127)].links.deleted = 2;
     });
     let pair = change(&page, &[127, 128], 0);
-    for edit in [&old, &compact] {
-        assert!(attempt(edit).is_none());
-        let full = apply_borrowed(None, &[&seed, &lead, &draw, edit]).unwrap();
-        if edit == &compact {
-            assert_eq!(full, attempt(&pair).unwrap().0);
-        }
-    }
+    assert!(attempt(&compact).is_none());
+    let full = apply_borrowed(None, &[&seed, &lead, &draw, &compact]).unwrap();
+    assert_eq!(full, attempt(&pair).unwrap().0);
     for case in [
         "parent",
         "left",
@@ -221,4 +233,74 @@ fn mixed_recent_erases_match_signed_reopen_and_reverse_delivery() -> Result<(), 
         assert_eq!(current(peer)?.as_deref(), Some(page.page()));
     }
     Ok(())
+}
+
+// Vary the physical order independently of allocation order. Keep using
+// the incremental state after every assertion so an incorrect run, slot
+// or offset can affect a later operation. Replay has no access to it.
+#[test]
+fn mixed_layer_histories_match_restart_and_delivery_in_reverse() {
+    for mut state in [19_u32, 371, 1803] {
+        let mut pick = |len: usize| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as usize % len
+        };
+        let raw = blank(&[[1; 16], [2; 16]]).data;
+        let mut history = vec![
+            native_changes(None, &raw).unwrap(),
+            append(&raw, END, 14..=83),
+        ];
+        let (mut page, mut proof) = joined(&history.iter().collect::<Vec<_>>());
+        let mut live = (14..=82).collect::<Vec<u64>>();
+        let mut last = 83;
+        for step in 0..20 {
+            let id = page.max_clock() + 1;
+            let mut bytes = page.page().to_vec();
+            if step % 3 != 0 {
+                let mut retired = HashSet::new();
+                for _ in 0..=pick(3) {
+                    let idx = pick(live.len());
+                    retired.insert(([2; 16], live.swap_remove(idx)));
+                }
+                retire_lines(&mut bytes, retired).unwrap();
+            }
+            if step % 4 == 3 {
+                // The pen at the physical end need not have the largest ID.
+                let mut w = Writer {
+                    data: bytes,
+                    ..Default::default()
+                };
+                stroke(&mut w, (2, id), (2, last), 3, false);
+                live.push(last);
+                last = id;
+                bytes = w.data;
+            } else if step % 3 != 1 {
+                // Adjacent original bounds can already contain both new
+                // siblings and erased pens.
+                let left = 14 + pick(68) as u64;
+                let mut w = Writer {
+                    data: bytes,
+                    ..Default::default()
+                };
+                stroke(&mut w, (2, id), (2, left), 3, false);
+                bytes = rewrite(&w.data, |p| p.items[&(2, id)].links.right = (2, left + 1));
+                live.push(id);
+            }
+            let edit = native_changes(Some(page.page()), &bytes).unwrap();
+            let cold = native_apply(Some(&page), std::slice::from_ref(&edit)).unwrap();
+            history.push(edit);
+            let all = history.iter().collect::<Vec<_>>();
+            let (expected, order) = joined(&all);
+            (page, proof) = proof
+                .extend(page, &all)
+                .unwrap_or_else(|| panic!("step {step}"));
+            assert_eq!(page, expected);
+            assert_eq!(page, cold);
+            assert_eq!(proof.runs, order.runs);
+        }
+        let restored = postcard::from_bytes(&postcard::to_allocvec(&page).unwrap()).unwrap();
+        history.reverse();
+        assert_eq!(native_apply(Some(&restored), &history).unwrap(), page);
+        assert_eq!(native_apply(None, &history).unwrap(), page);
+    }
 }
