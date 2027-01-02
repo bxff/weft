@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="218" viewBox="0 0 480 218"
+     role="img" aria-labelledby="gesture-title" aria-describedby="gesture-desc"
+     font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" text-anchor="middle"
+     fill="currentColor" stroke-width="1.2">
+  <title id="gesture-title">One drag with four pauses</title>
+  <desc id="gesture-desc">The older timer persisted the four intermediate positions while the pointer was down, plus the final position. With gesture completion the browser writes once on release. Undo returns to the original position.</desc>
+  <defs>
+    <g id="gesture-write">
+      <rect x="-12" y="-12" width="24" height="24" fill="var(--gray-2, #edf0f4)" stroke="currentColor"/>
+      <path d="m-6 0 4 5 9-10" fill="none" stroke="currentColor"/>
+    </g>
+  </defs>
+  <g fill="none" stroke="var(--gray-8, #526073)">
+    <path d="M32 42V61M448 42V61"/>
+    <path d="M32 52H448m-7-5 7 5-7 5"/>
+    <path d="M115 48V172M198 48V172M282 48V172M365 48V172" stroke-dasharray="3 4"/>
+  </g>
+  <text x="5" y="25" text-anchor="start">Press</text>
+  <text x="240" y="25">Four pauses</text>
+  <text x="475" y="25" text-anchor="end">Lift</text>
+  <text x="9" y="87" text-anchor="start" fill="var(--gray-8, #526073)">Timer</text>
+  <use href="#gesture-write" x="115" y="81"/>
+  <use href="#gesture-write" x="198" y="81"/>
+  <use href="#gesture-write" x="282" y="81"/>
+  <use href="#gesture-write" x="365" y="81"/>
+  <use href="#gesture-write" x="448" y="81"/>
+  <path d="M0 111H480" stroke="var(--gray-8, #526073)" opacity=".45"/>
+  <text x="9" y="149" text-anchor="start">Gesture</text>
+  <g stroke="var(--gray-8, #526073)" fill="var(--gray-2, #edf0f4)">
+    <circle cx="115" cy="143" r="5"/><circle cx="198" cy="143" r="5"/>
+    <circle cx="282" cy="143" r="5"/><circle cx="365" cy="143" r="5"/>
+  </g>
+  <use href="#gesture-write" x="448" y="143" color="var(--blue, #2456c4)"/>
+  <text x="240" y="204">5 saves → 1 save</text>
+</svg>

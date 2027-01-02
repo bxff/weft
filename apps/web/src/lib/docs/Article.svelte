@@ -22,7 +22,21 @@
 </svelte:head>
 
 <h1 class="wf-page-title">{data.title}</h1>
-<div class="wf-article-body" bind:this={article}>
-    <!-- eslint-disable-next-line svelte/no-at-html-tags (build-time rendered markdown) -->
-    {@html data.html}
+<div bind:this={article}>
+    {#each data.html.split(/<!-- sync-chart:(usb|display|browser) -->/) as part, i}
+        {#if i % 2}
+            {#await import('./SyncTraces.svelte')}
+                <p>Loading measurements…</p>
+            {:then module}
+                <module.default kind={part} />
+            {:catch}
+                <p>The interactive chart could not load.</p>
+            {/await}
+        {:else}
+            <div class="wf-article-body">
+                <!-- eslint-disable-next-line svelte/no-at-html-tags (build-time rendered markdown) -->
+                {@html part}
+            </div>
+        {/if}
+    {/each}
 </div>

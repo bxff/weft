@@ -145,6 +145,94 @@ The drawing file uses DEFLATE. The movement can travel as raw bytes, LZ4 or DEFL
 
 In the JSON request, encrypted header and body bytes use Base64. Public keys, signatures and fingerprints use hex. The recorded first drag’s **1,330-byte request body** included 508 bytes of encrypted header and body, 258 bytes of identifiers, signatures and two small counters, 428 extra bytes for binary-to-text conversion and 136 bytes of JSON structure. This excludes the original object, HTTP headers, retries and the return trip.
 
+## Why a small move still does work
+
+Moving the selection changes the pose of each shape. The tablet stores lines in their new positions. A native move can therefore retire old placements and add replacements even when the screen still shows 748 strokes. In a separate test the file grew from 342,946 bytes after the paste to 363,256 after Move, 383,452 after Undo and 403,648 after Redo.
+
+![Four pauses caused five writes. Waiting for release writes one final position.](./figures/gesture.svg)
+
+Weft used to wait for 180 ms of silence. A drag with four 460 ms pauses sent five signed changes. Using the editor’s completion events sent one. A stopped pointer can still be down, but a finished Cut or Delete is ready to save. A crash during an unfinished gesture can lose its preview. The editor can report a local save once the transaction commits.
+
+### Which IDs could be shorter?
+
+A writer and sequence number identify one save. A single save can create hundreds of shapes. A browser shape can own several native lines, and moving it can replace their identities without changing the shape ID. The fractional index orders shapes. It has a different job from the shape ID. On the tablet a short file-local author slot and a counter identify a stroke. Two files can assign different slots to the same writer.
+
+The unpacked browser overlay after a move was 935,139 bytes. The wire format already packs a regular tldraw ID into 16 bytes and a tag. Changing the editor's IDs would also need to preserve references from groups, bound arrows, Undo and other offline writers.
+
+| Part of the expanded overlay | Bytes |
+| --- | ---: |
+| Editable properties, including paths | 360,196 |
+| Five version fields together | 308,924 |
+| Native bindings and part hashes | 101,446 |
+| Shape IDs | 29,172 |
+| Browser indexes | 17,152 |
+
+The five stamps track the shape and independent changes to order, opacity, placement and properties. That allows a move and a style change to coexist. Storing a common stamp once and encoding only overrides is a plausible representation change. The reader must reproduce older histories, interrupted edits and independently changed fields before that is safe.
+
+The largest fields were the editable paths and their version information. These measurements describe a fully expanded view, separate from the signed message below. Packing repeated stamps could save more space than replacing every shape ID.
+
+<details>
+<summary>All ten fields in a 1,074-byte drag</summary>
+
+This later recording uses the compact drawing instruction. It differs from the original 1,330-byte recording above. Sizes include each quoted field name, its colon and the encoded value.
+
+| Field | Bytes | Who needs it |
+| --- | ---: | --- |
+| `writer` | 75 | The writer's public verification key names its sequence. |
+| `seq` | 7 | A counter locates the save in that sequence. |
+| `commitment` | 79 | Readers compare the original edit even after re-encryption. |
+| `signature` | 142 | The writer authenticates that commitment in this stream and slot. |
+| `generation` | 14 | The relay can reject packaging for an obsolete key generation. |
+| `sealer` | 75 | The packager's public key. Ordinary append requires it to equal the writer. |
+| `seal` | 137 | The packager authenticates the encrypted header, body and object references. |
+| `header` | 179 | Encrypted revision details for history, including an edit digest. |
+| `body` | 265 | The encrypted instruction, including placement data in this example. |
+| `objects` | 78 | A one-element list lets the relay keep the required encrypted drawing without opening it. |
+| Framing | 23 | One entry inside `saves`. |
+| **Total** | **1,074** | No image or drawing upload accompanied this move. |
+
+**The key does.** The ordinary append repeats 64 hex characters in `sealer`. Deriving the field would save 76 bytes including one comma in this example. The current JSON reader requires all ten fields. A compatible shorter transport could restore the field before checking both signatures. Replacement packaging can use a different signing device. A forward key change usually keeps historical keys available and affects future saves. It does not require every prior edit to be repackaged.
+
+**The signatures answer different questions.** A version vector describes which slots are present. Two readers can both have slot 2 yet disagree about its contents. The original commitment and signature distinguish those histories. The packaging signature binds the ciphertext the relay is holding today. A move followed by Undo can also produce the original visible page with a different history. A fingerprint of the latest page would lose that distinction.
+
+**The object ID is visible on purpose.** A relay without decryption keys must still know which files to retain. In this compact instruction the sole object is implicit. The encrypted body does not need to name that file again.
+
+This save contributes 96 bytes of original evidence, 287 bytes of metadata and 191 bytes of body to three [packed arrays](/docs/relay#find-the-bytes-in-postgresql). The **574 bytes** are calculated from the encoding. They exclude shared columns, offsets, indexes, row overhead and the existing drawing.
+
+</details>
+
+<details>
+<summary>What the browser stores locally</summary>
+
+The browser uses one strict IndexedDB transaction for a new outbox save. In the first recording the move submitted these value sizes.
+
+| Local value | Bytes | Lifetime |
+| --- | ---: | --- |
+| Signed save | 1,062 | The browser can reopen the local change before upload. |
+| Original signed receipt | 199 | Stays independently checkable if the cached body is later evicted. |
+| Pending marker | 130 | Identifies the exact packaging awaiting confirmation. A late acknowledgement cannot clear a different package. |
+| Writer state | 270 | Reserves the next sequence and writer clock across tabs. |
+| Native author state | 194 | Reserves native counters shared by views of the same lineage. |
+| Change marker | 32 | Detects a concurrent local change before a fast upload. |
+| Drawing, already present | 46,448 | The old code submitted it again on every move. |
+
+This list counts selected typed-array payloads. It excludes keys, the modification date, storage engine overhead and unrelated transactions. The outbox marker does **not** hold another whole drawing. A repeated put to one key also does not establish that two copies remain on disk.
+
+The new browser remembers the last single object key. Only a write of that key triggers a comparison. Inside the same transaction it reads the current bytes and skips the put if they match. A missing or damaged entry receives the complete verified bytes. An abort rolls back the object, counters, receipt and outbox together. Losing the hint simply costs another write.
+
+| Gesture | Original object bytes written | With comparison |
+| --- | ---: | ---: |
+| Paste | 46,448 | 46,463 |
+| Move | 46,448 | 0 |
+| Undo | 46,448 | 0 |
+| Redo | 46,448 | 0 |
+
+These were independent fresh profiles. The original ciphertext sizes differed slightly. Each run issued one object PUT over HTTP. Reuse avoids three local writes. It still reads and compares the object and does not remove the CPU cost of reconstructing the move.
+
+</details>
+
+Compare the [measured time for each stage](/docs/sync-timing) with the amount of data transferred.
+
 ## Check it yourself
 
 The [native tests](https://github.com/bxff/weft/blob/main/device/revisions/src/log/shapes/tests/motion.rs) check signed saves, damaged and missing objects, reverse delivery, re-encryption and restart. The [browser tests](https://github.com/bxff/weft/blob/main/e2e/tablet-delivery.e2e.ts) paste generated paths, resize, move, reconnect and undo while comparing the browser’s export to the receiver’s native file.

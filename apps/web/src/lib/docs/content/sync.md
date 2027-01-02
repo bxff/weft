@@ -67,6 +67,56 @@ When you resize the rectangle, [`projectShape`](https://github.com/bxff/weft/blo
 
 On read, `renderSceneShapes` uses the [overlay’s stroke references](https://github.com/bxff/weft/blob/main/device/revisions/src/overlay.rs) to skip the nine strokes when drawing loose ink. It rebuilds the editable rectangle once. If a tablet edit detaches the shape, the browser can show the surviving ink.
 
+### What happens when you drag the rectangle?
+
+Before you let go, the browser can already draw the rectangle in its new place. The tablet needs a saved edit and an updated native page. Here is what the paired editor does, from movement to reload.
+
+1. **Follow the pointer.** tldraw updates the selection while you drag. Weft collects the changed shapes until the gesture ends. A drag across 50 positions can produce one edit. Pointer release ends the group. A completed keyboard command can also finish a group. A pending local write may still need to finish first.
+2. **Describe the edit.** Weft reads the final transform, the parent layer, the visible stacking order and any connected shapes, such as an arrow attached to the rectangle. It maps the browser’s shape ID to the nine native strokes. A moved browser drawing can get new native placements. An existing tablet pen stroke carries a reference to the placement it moved from. These edits have different effects even though both look like a drag.
+3. **Reserve the writer.** Weft runs saves in order for the open notebook. It asks the browser for shared access while a key change would need exclusive access. The browser must run the callback on its main thread. A long interval here can mean that the browser was drawing. It takes a separate check of the writer state in storage to reserve the next save number and the page’s native counters.
+4. **Build the browser’s page.** Weft reads the current page and its shape links. It applies the edit to a private draft, serializes the result and checks the changed records. Even a small move can still make a page-sized byte array. An unchanged record can keep its checked pen samples in their original encoding. If another writer has advanced the page, Weft must reconsider the draft against the new state.
+5. **Save on this computer.** Weft derives the change from the old and new records. It compresses when useful, encrypts and signs it. One IndexedDB transaction records the sealed save, its receipt, required objects, counters and a marker for upload. The browser checks the accepted page and reconnects the changed shapes to the IDs actually assigned. A successful local save can survive going offline.
+6. **Send the missing data.** If there is one pending save and both histories are current, the browser can submit it immediately. With a backlog or a changed history, the devices compare the missing ranges first. The relay checks permission and the expected history, stores the encrypted records, commits and alerts readers. The browser keeps the pending save until it can verify the result. A relay acknowledgement and a tablet reload are two different events.
+7. **Open the signed change on the tablet.** The receiver checks the writer and sequence, verifies the signature, gets any missing encrypted objects, decrypts and checks the records and their dependencies. It writes the journal. For an eligible current page, it can start building the native result during this write.
+8. **Account for local handwriting.** The receiver checks the notebook’s files and any interrupted installation. If you added ink while disconnected, it preserves that edit before installing the browser change. A missing picture can hold the affected page. Other notebooks have their own work queues.
+9. **Prepare the replacement.** The tablet uses the signed change to produce the complete native page. It can borrow the journal’s finished bytes and start a private file while checking the old page and recording the pending replacement. The current version stays visible during this work. Pictures go in before pages that use them.
+10. **Install and reload.** Weft checks again for a newer pen save, atomically replaces the file, flushes the directory and verifies the installed bytes and file identity. It updates the tablet index where required. The receiver then sends `document_finished` over D-Bus with the changed paths. The stock editor still has to read and draw the page. Weft checks the files again and records the reload receipt after the signal.
+
+The [sync benchmarks](/docs/sync-timing) separate the gesture, the work after release, the signal and the receipt. The [drawing save](/docs/drawing-moves) shows the actual IDs, byte counts and storage records for a pasted sketch.
+
+### Why sort anything?
+
+Suppose A and C are already on a layer. Two offline devices each insert a mark between them. One receives B first and the other receives D first. Simply appending in arrival order could put a blue mark over a yellow mark on one device and underneath it on the other.
+
+Each mark has an author, a counter and references to its neighbors. Weft follows those links and uses a consistent order for concurrent records. An erased mark can still be a neighbor. Its place in the sequence survives even though it paints nothing. The original points along each stroke stay in pen order.
+
+There are three separate costs.
+
+- **Drawing order.** When the existing order is still valid, a new tail stroke can use it directly. An interior edit can require walking record headers across the page and ordering IDs in the affected layer. One large layer can contain almost the entire page.
+- **Which marks survive.** A move can retire one placement and create another. An erase can cover a range of IDs. Weft orders the boundaries of those ranges together so the receiver can tell which marks remain. Receiving two saves with the same native stroke should leave that stroke visible once.
+- **Writing the file.** A general reconstruction maps authors to local numbers, resolves earlier moves and deletions, orders records and writes the page in the native format. A text edit can change the size of the text block near the front of the file and shift the pen bytes that follow it. The tablet still needs a complete file even when none of the old points changed.
+
+<details>
+<summary>When does Weft still rebuild a whole page?</summary>
+
+An append, an erasure, a text change or an image placement can reuse earlier work when the receiver can establish all affected IDs, neighbors, authors and attachments. It can still need a full reconstruction for a move of existing native ink, overlapping offline edits, changed author tables, complex text, or a restart without a usable previous result. A general reconstruction can also happen for an ordinary edit that the incremental code cannot yet describe. Seeing one in the benchmark does not establish that the user created a conflict.
+
+Reconstruction has the same obligation to retain every supported stroke and attachment. If the reader cannot safely preserve a native record, it holds that page for recovery. Some data cannot be recovered by recomputing it, such as a missing image file.
+
+</details>
+
+### Which checkpoint is on the clock?
+
+| Record | What it lets Weft do | When it matters |
+| --- | --- | --- |
+| Signed history checkpoint | A new reader can start with a checked summary of a particular history. | The tablet considers publishing it while idle. Ordinary moves can finish before it runs. |
+| Previous native result | Reuse a page with evidence about old moves, erasures and formatting that the visible file cannot fully describe. | A matching result saves work. A cold reader may need to reconstruct it. |
+| Journal and pending installation | Remember which signed edits arrived, which file was there and which replacement was intended. | The receiver needs recoverable records before exposing the replacement. |
+
+Imagine the browser adds a label. You draw an arrow under it on the tablet, then restart offline. If Weft installed the label before recording the replacement, it might find the arrow on a page it could no longer identify. Repeating the install could lose the arrow or apply the label twice. That is why the receiver overlaps private writes but waits to publish.
+
+The [Mac companion](/docs/mac) follows a separate route. Its bundled editor can save a draft offline. Sending that draft to the reMarkable app and confirming that the app picked it up are separate steps. The paired browser timings do not measure that handoff.
+
 ## When both devices edit
 
 Suppose two people move the same photo while offline. In this example, placement A wins. Someone then erases A. Even if B arrives last, the photo must stay gone.
