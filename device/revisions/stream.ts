@@ -1300,7 +1300,10 @@ export class Stream {
         return this.cache.append(a => {
             const { batch, ...report } = build(a)
             timing?.end('preparePage')
-            const outgoing = this.log.prepare(string({ ...a, generation: this.generation, now: Date.now(), kind }), batch, basis)
+            // Native clocks belong to the browser transaction. Rust signs
+            // the edit with only the writer reservation.
+            const { seed, seq, previous } = a
+            const outgoing = this.log.prepare(string({ seed, seq, previous, generation: this.generation, now: Date.now(), kind }), batch, basis)
             timing?.end('seal')
             return { ...unpack(outgoing), ...report }
         }, () => !this.signal.aborted && (!active || active()), delivery, known)

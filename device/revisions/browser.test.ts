@@ -59,6 +59,33 @@ test('tabs share one encrypted counter, while drafts share native reservations o
     expect((await other.append(commit)).save.writer).not.toBe(x.save.writer)
 })
 
+test('an unchanged native floor still checks other tabs without rewriting the whole author table', async () => {
+    const db = new MemoryStorage()
+    const writes: string[] = []
+    const log = new LocalLog(db, stream, undefined, {
+        open: wrap.open,
+        seal(bytes) {
+            const record = JSON.parse(new TextDecoder().decode(bytes))
+            if (record.lineage === stream && record.native) writes.push(record.authorUuid)
+            return wrap.seal(bytes)
+        },
+    })
+    const other = new LocalLog(db, draft, stream, wrap)
+    const second = crypto.randomUUID()
+    const save = (at: Allocation) => ({ ...commit(at), native: { [page]: 13, [second]: 5 } })
+    await log.append(save)
+    const original = await log.author()
+    await log.append(save)
+    expect(writes).toEqual([original])
+    await other.append(commit)
+    await expect(log.append(save)).rejects.toThrow('Invalid native clock')
+    const next = await log.append(at => ({ ...commit(at), native: { [page]: 16, [second]: 6 } }))
+    expect(next.save.seq).toBe(3)
+    expect(writes).toEqual([original, original])
+    expect(await other.draftClock(second)).toEqual({ authorUuid: original, clockFloor: 6 })
+    expect(await other.draftClock(page)).toEqual({ authorUuid: original, clockFloor: 16 })
+})
+
 test('a private branch keeps its owner hint until the exact last acknowledgement, including after rekey', async () => {
     const db = new MemoryStorage(), owner = id(71)
     const main = new LocalLog(db, stream, undefined, wrap)

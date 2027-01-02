@@ -194,14 +194,15 @@ export class LocalLog {
                 const old = modified && Number(new TextDecoder().decode(modified))
                 if (!old || result.modified > old) writes.push([date, encode(result.modified)])
             }
-            if (native || (!author && delivery === 'outbox')) {
-                for (const [page, end] of Object.entries(native ?? {})) {
-                    if (!uuid.test(page) || !counter(end) || end < (state.native[page] ?? 0))
-                        throw Error('Invalid native clock')
-                    state.native[page] = end
-                }
-                writes.push([this.authorKey, this.wrapper.seal(encode(state))])
+            let changed = !author && (delivery === 'outbox' || !!native)
+            for (const [page, end] of Object.entries(native ?? {})) {
+                if (!uuid.test(page) || !counter(end) || end < (state.native[page] ?? 0))
+                    throw Error('Invalid native clock')
+                if (state.native[page] === end) continue
+                changed = true
+                state.native[page] = end
             }
+            if (changed) writes.push([this.authorKey, this.wrapper.seal(encode(state))])
             if (!active()) throw Error('Writer closed')
             // Another tab may write while a conditional request is in flight.
             // Burn its counters even on rejection, but only a relay receipt
