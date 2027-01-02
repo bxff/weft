@@ -74,6 +74,26 @@ export class RmDocument {
         }), this.clockFloor)
     }
 
+    /** A text edit writes only the root records and author tables. Keep
+     * every other record in place for clock allocation and unknown authors.
+     * Only the text and author records in this view may be mutated. */
+    forkForTextEdits(): RmDocument {
+        this.assertWritable()
+        const editable = (b: RmBlock) => b.type === 'authorIds' || b.type === 'rootText'
+        const records = this.blocks.filter(editable)
+        const copies = readBlocks(writeBlocks(records))
+        const blocks = this.blocks.map(block => {
+            if (!editable(block)) return block
+            const copy = copies.next()
+            if (copy.done || copy.value.type !== block.type) throw Error('Invalid native text record')
+            return copy.value
+        })
+        if (!copies.next().done) throw Error('Unexpected native text record')
+        // Planning starts from the on-disk IDs, just like a fresh parse.
+        // The final commit applies the writer's actual reservation once.
+        return new RmDocument(blocks)
+    }
+
     /** Keep new IDs above reservations made by another tab or draft.
      * The journal owns this floor. It is never written into the native file. */
     reserveThrough(clock: number): void {

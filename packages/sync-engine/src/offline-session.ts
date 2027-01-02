@@ -33,6 +33,9 @@ export class OfflineSession {
 
     get localRevision() { return this.base.revision }
     get pendingCount() { return this.pending.length }
+    /** A background reader would have to build a second copy of the edit
+     * the journal is already applying. Failed drafts remain readable. */
+    get applyingDraft() { return this.queued > 0 && this.pending.length > 0 && !this.view }
     get viewKey() { return this.generation }
     get document() { return this.current().doc }
     get canEditText() { return !this.document.readOnly && textFits(this.document) }
@@ -49,8 +52,18 @@ export class OfflineSession {
         return ids?.get(op)
     }
 
-    // Planning formatting after an insertion needs the just-minted character
-    // IDs. Never mutate the committed page, even when planning fails.
+    // Formatting refers to the newly inserted characters. Plan against just
+    // the writable column. A pending pen edit can also allocate IDs, so the
+    // combined draft must include it in the original order.
+    textForFormatting() {
+        if (this.view || !this.pending.length || this.pending.some(op => op.type !== 'edit-root-text')) {
+            return requireTextLayout(this.document)
+        }
+        const doc = this.base.doc.forkForTextEdits()
+        applyOps(doc, { shapes: [] }, this.pending, { authorUuid: this.journal.authorUuid })
+        return requireTextLayout(doc)
+    }
+
     private current() {
         if (!this.pending.length) return this.base
         if (!this.view) {

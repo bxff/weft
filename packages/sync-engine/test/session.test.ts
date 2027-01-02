@@ -183,7 +183,7 @@ test('a failed rich text plan keeps earlier ink and retries the draft once again
     const { session, journal, fail } = open()
     const compose = () => session.applyStableLocalBatch(stage => {
         stage({ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'α🖋\nTitle' }] })
-        const line = rootTextCharPositions(session.document.rootTextBlock!.text).find(c => c.offset === -1)!
+        const line = rootTextCharPositions(session.textForFormatting()!).find(c => c.offset === -1)!
         stage({ type: 'edit-root-text', styles: [[crdtIdKey(line.id), ParagraphStyle.HEADING]] })
     })
     fail(true)
@@ -199,6 +199,69 @@ test('a failed rich text plan keeps earlier ink and retries the draft once again
     expect(journal.overlay.shapes).toHaveLength(1)
     expect(pageText(journal.doc)).toBe('α🖋\nTitle')
     expect(linearizeRootText(journal.doc.rootTextBlock!.text)[1]?.style).toBe(ParagraphStyle.HEADING)
+})
+
+test('formatting reads the newly assigned text positions without copying or mutating old ink', async () => {
+    const { session, journal } = open()
+    await session.apply([stroke(1)])
+    const before = journal.doc
+    const bytes = before.serialize()
+    const block = before.blocks.find(b => b.type === 'sceneLineItem')!
+    if (block.type !== 'sceneLineItem' || !block.line) throw Error('Missing pen')
+    const line = block.line
+    const points = line.points
+    let anchor = ''
+    await session.applyStableLocalBatch(stage => {
+        stage({ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'α🖋\nSubtitle' }] })
+        Object.defineProperty(line, 'points', { configurable: true, get() { throw Error('Unrelated pen samples read') } })
+        try {
+            const draft = session.textForFormatting()!
+            const separator = rootTextCharPositions(draft).find(c => c.offset === -1)!
+            expect(separator.id.part2).toBeGreaterThan(before.maxClock())
+            anchor = crdtIdKey(separator.id)
+            stage({ type: 'edit-root-text', styles: [[anchor, ParagraphStyle.HEADING]] })
+            expect(before.rootTextBlock).toBeNull()
+        } finally {
+            Object.defineProperty(line, 'points', { value: points, configurable: true, writable: true })
+        }
+    })
+    expect(before.serialize()).toEqual(bytes)
+    expect(pageText(journal.doc)).toBe('α🖋\nSubtitle')
+    expect(journal.doc.rootTextBlock!.text.styles.get(anchor)?.value).toBe(ParagraphStyle.HEADING)
+    expect(journal.overlay.shapes).toHaveLength(1)
+})
+
+test('a temporary reservation on the displayed page cannot displace a new paragraph style', async () => {
+    const { journal, session } = open()
+    journal.doc.reserveThrough(5000)
+    await session.applyStableLocalBatch(stage => {
+        stage({ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'a\nb' }] })
+        const separator = rootTextCharPositions(session.textForFormatting()!).find(c => c.offset === -1)!
+        stage({ type: 'edit-root-text', styles: [[crdtIdKey(separator.id), ParagraphStyle.HEADING]] })
+    })
+    expect(linearizeRootText(journal.doc.rootTextBlock!.text)[1]!.style).toBe(ParagraphStyle.HEADING)
+})
+
+test('a failed text plan cannot change the saved column, its authors, styles or deleted IDs', async () => {
+    const { session, journal } = open()
+    createRootText(journal.doc)
+    insertText(journal.doc, null, 'one\ntwo', { authorUuid: tablet })
+    const original = journal.doc.serialize()
+    const first = rootTextCharPositions(journal.doc.rootTextBlock!.text)[0]!
+    await expect(session.applyStableLocalBatch(stage => {
+        stage({
+            type: 'edit-root-text', deleteKeys: [crdtIdKey(first.id)],
+            inserts: [{ afterKey: null, text: '新' }],
+            styles: [['0:0', ParagraphStyle.HEADING]],
+        })
+        const draft = session.textForFormatting()!
+        expect(linearizeRootText(draft)[0]!.style).toBe(ParagraphStyle.HEADING)
+        expect(journal.doc.serialize()).toEqual(original)
+        throw Error('Invalid inline marks')
+    })).rejects.toThrow('Invalid inline marks')
+    expect(journal.doc.serialize()).toEqual(original)
+    expect(session.pendingCount).toBe(0)
+    expect(session.localRevision).toBe('0')
 })
 
 test('opaque native text prevents writing a new column or part of a batch', async () => {

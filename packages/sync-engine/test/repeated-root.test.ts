@@ -3,8 +3,10 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
     type TextItem, type RootTextBlock, END_MARKER, RmDocument, crdtId, createRootText, deleteText, insertText,
-    lww, rootTextCharPositions, writeBlocks,
+    lww, rootTextCharPositions, writeBlocks, crdtIdKey, ParagraphStyle, Pen, PenColor,
 } from '@weft/rm-format'
+import { applyOps } from '../src/apply-ops'
+import { OfflineSession, type PageJournal } from '../src/offline-session'
 import { editPageText, pageText, parseTextPage, PageTextError } from '../src/page-text'
 
 const authorUuid = 'ff000000-0000-4000-8000-000000000001'
@@ -66,6 +68,64 @@ test('shared clocks use the first payload and keep deletions from either root', 
     }
     expect(pageText(parseTextPage(page(root(row(40, 'AX')), whole)))).toBe('AXCD')
     expect(pageText(parseTextPage(page(whole, root(row(40, 'AX')))))).toBe('ABCD')
+})
+
+test('formatting after a repeated root matches full replay across a failed write and a new writer', async () => {
+    const first = root(row(40, 'A🌱B'))
+    const second = root({ ...row(50, 'X', 2), leftId: id(42), rightId: id(43) })
+    first.text.styles.set('0:0', lww(id(71), ParagraphStyle.PLAIN))
+    second.text.styles.set('0:0', lww(crdtId(2, 71), ParagraphStyle.HEADING))
+    const doc = parseTextPage(page(first, second))
+    const ink = doc.appendLine({
+        kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, thicknessScale: 1,
+        startingLength: 0, timestamp: END_MARKER, moveId: null,
+        points: [{ x: 10, y: 10, width: 40, speed: 1, pressure: 42, direction: 1 }],
+    }, { authorUuid })
+    // A stamp in the old ink refers to a writer missing from the table.
+    // appendLine gives new lines their own ID, so model that old stamp here.
+    ink.line!.timestamp = crdtId(3, 599)
+    const original = doc.serialize()
+    const planned = '00000001-0000-4000-8000-000000000003'
+    const writer = '00000001-0000-4000-8000-000000000004'
+    const before = parseTextPage(original)
+    const untouched = (d: RmDocument) => writeBlocks(d.blocks.filter(b => b.type !== 'rootText' && b.type !== 'authorIds'))
+    const unchanged = untouched(before)
+    let attempts = 0
+    const journal: PageJournal = {
+        revision: 'start', doc: before, authorUuid: planned, overlay: { shapes: [] },
+        async commit(parent, ops) {
+            expect(parent).toBe('start')
+            const saved = parseTextPage(original)
+            applyOps(saved, { shapes: [] }, ops, { authorUuid: writer, plannedAuthor: planned, clockFloor: 900 })
+            if (!attempts++) throw Error('Storage full')
+            return { revision: 'signed', doc: parseTextPage(saved.serialize()), overlay: { shapes: [] } }
+        },
+    }
+    const session = new OfflineSession(journal, () => {})
+    const compose = () => session.applyStableLocalBatch(stage => {
+        stage({ type: 'edit-root-text', inserts: [{ afterKey: '1:43', text: '🦉\nNext' }] })
+        const text = session.textForFormatting()!
+        const full = session.document.rootTextBlock!.text
+        expect(rootTextCharPositions(text)).toEqual(rootTextCharPositions(full))
+        expect(text.styles).toEqual(full.styles)
+        const newline = rootTextCharPositions(text).find(c => c.offset === -1)!
+        expect(newline.id.part1).toBeGreaterThan(3)
+        expect(newline.id.part2).toBeGreaterThan(599)
+        stage({ type: 'edit-root-text', styles: [[crdtIdKey(newline.id), ParagraphStyle.HEADING]] })
+    })
+    await expect(compose()).rejects.toThrow('Storage full')
+    expect(before.serialize()).toEqual(original)
+    expect(before.blocks.filter(b => b.type === 'rootText')).toHaveLength(2)
+    await compose()
+    const saved = session.document
+    expect(pageText(saved)).toBe('A🌱XB🦉\nNext')
+    expect(untouched(saved)).toEqual(unchanged)
+    const text = saved.rootTextBlock!.text
+    const separator = rootTextCharPositions(text).find(c => c.offset === -1)!
+    expect(separator.id.part2).toBeGreaterThan(900)
+    expect(saved.authorTable().get(separator.id.part1)).toBe(writer)
+    expect(text.styles.get(crdtIdKey(separator.id))?.value).toBe(ParagraphStyle.HEADING)
+    expect(before.serialize()).toEqual(original)
 })
 
 test('width and paragraph registers resolve separately by clock, wire UUID and physical order', () => {
@@ -144,6 +204,7 @@ test('captured repeated roots preserve text identities or remain untouched', () 
         if (text === undefined) {
             expect(() => parseTextPage(bytes, true), name).toThrow(PageTextError)
             expect(() => doc.rootTextBlock, name).toThrow()
+            expect(() => doc.forkForTextEdits().rootTextBlock, name).toThrow()
             if (name === 'different-left-0' || name === 'different-left-1') {
                 const first = doc.blocks.find(b => b.type === 'rootText')!
                 const view = parseTextPage(bytes, 'preview')
@@ -152,11 +213,13 @@ test('captured repeated roots preserve text identities or remain untouched', () 
                 expect(view.rootTextBlock!.textItems, name).toEqual(first.textItems)
                 expect(() => deleteText(view, [first.textItems[0]!.itemId]), name).toThrow()
                 expect(() => view.forkForInkEdits(), name).toThrow()
+                expect(() => view.forkForTextEdits(), name).toThrow()
                 expect(bytes.equals(view.serialize()), name).toBeTrue()
             } else expect(() => parseTextPage(bytes, 'preview'), name).toThrow(PageTextError)
         } else {
             expect(pageText(doc), name).toBe(text)
             const positions = rootTextCharPositions(doc.rootTextBlock!.text)
+            expect(rootTextCharPositions(doc.forkForTextEdits().rootTextBlock!.text), name).toEqual(positions)
             expect(positions.map(({ id }) => `${id.part1}:${id.part2}`).join(' '), name).toBe(ids)
         }
         expect(bytes.equals(doc.serialize()), name).toBeTrue()
