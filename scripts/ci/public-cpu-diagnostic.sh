@@ -100,29 +100,71 @@ PY
   echo "Verified exact original public source and source-bound build artifact."
   ;;
  prepare)
+  stage=private-directory
+  trap 'rc=$?; printf "PREPARE_FAIL %s exit=%s\n" "$stage" "$rc"; exit "$rc"' ERR
+  printf 'PREPARE_BEGIN %s\n' "$stage"
   check_private
+  printf 'PREPARE_PASS %s\n' "$stage"
+  stage=source
+  printf 'PREPARE_BEGIN %s\n' "$stage"
   verify_source
-  test "$(bun --version)" = 1.5.0
-  test "$(node --version)" = v22.22.3
+  printf 'PREPARE_PASS %s\n' "$stage"
+  stage=bun-version
+  printf 'PREPARE_BEGIN %s\n' "$stage"
+  test "$(bun --version 2>"$private/bun-version.log")" = 1.5.0
+  printf 'PREPARE_PASS %s\n' "$stage"
+  stage=node-version
+  printf 'PREPARE_BEGIN %s\n' "$stage"
+  test "$(node --version 2>"$private/node-version.log")" = v22.22.3
+  printf 'PREPARE_PASS %s\n' "$stage"
+  stage=postgres-tools
+  printf 'PREPARE_BEGIN %s\n' "$stage"
   for x in postgres initdb pg_ctl pg_basebackup pg_combinebackup pg_verifybackup pg_waldump pg_dump pg_restore psql; do
-    "$WEFT_TEST_PG_BIN/$x" --version | grep -E ' 18[.]7( |$)' >/dev/null
+    "$WEFT_TEST_PG_BIN/$x" --version 2>>"$private/pg-versions.log" | grep -E ' 18[.]7( |$)' >/dev/null
   done
+  printf 'PREPARE_PASS %s\n' "$stage"
   cd "$work"
-  if ! bun install --frozen-lockfile >"$private/deps.log" 2>&1; then echo 'Original frozen dependency setup failed.';exit 1;fi
-  test "$(node -p "require('@playwright/test/package.json').version")" = 1.65.2
+  stage=frozen-dependencies
+  printf 'PREPARE_BEGIN %s\n' "$stage"
+  if ! bun install --frozen-lockfile >"$private/deps.log" 2>&1; then printf 'PREPARE_FAIL %s exit=1\n' "$stage"; echo 'Original frozen dependency setup failed.';exit 1;fi
+  printf 'PREPARE_PASS %s\n' "$stage"
+  stage=playwright-version
+  printf 'PREPARE_BEGIN %s\n' "$stage"
+  test "$(node -p "require('@playwright/test/package.json').version" 2>"$private/playwright-version.log")" = 1.65.2
+  printf 'PREPARE_PASS %s\n' "$stage"
   export PLAYWRIGHT_BROWSERS_PATH="$private/chromium"
-  if ! bash scripts/install-ci-chromium.sh >"$private/chromium.log" 2>&1; then echo 'Original Chromium setup failed.';exit 1;fi
+  stage=chromium-install
+  printf 'PREPARE_BEGIN %s\n' "$stage"
+  if ! bash scripts/install-ci-chromium.sh >"$private/chromium.log" 2>&1; then printf 'PREPARE_FAIL %s exit=1\n' "$stage"; echo 'Original Chromium setup failed.';exit 1;fi
+  printf 'PREPARE_PASS %s\n' "$stage"
   # Locked full Chromium1255 executable version, not an arbitrary system browser.
-  node - <<'JS'
+  stage=chromium-core-metadata
+  printf 'PREPARE_BEGIN %s\n' "$stage"
+  node - >"$private/core-metadata.log" 2>&1 <<'JS'
 const path=require("node:path"), fs=require("node:fs")
-const p=path.join(path.dirname(require.resolve("playwright-core/package.json")),"browsers.json")
+const { createRequire }=require("node:module")
+const testPkg=require.resolve("@playwright/test/package.json")
+const testRequire=createRequire(testPkg)
+const playwrightPkg=testRequire.resolve("playwright/package.json")
+const playwrightRequire=createRequire(playwrightPkg)
+const corePkg=playwrightRequire.resolve("playwright-core/package.json")
+for(const file of [testPkg,playwrightPkg,corePkg])if(JSON.parse(fs.readFileSync(file)).version!=="1.65.2")process.exit(1)
+const p=path.join(path.dirname(corePkg),"browsers.json")
 const chromium=JSON.parse(fs.readFileSync(p)).browsers.find(x=>x.name==="chromium")
 if(chromium.revision!=="1255"||chromium.browserVersion!=="159.0.8154.6")process.exit(1)
 JS
+  printf 'PREPARE_PASS %s\n' "$stage"
+  stage=chromium-executable-path
+  printf 'PREPARE_BEGIN %s\n' "$stage"
   chrome="$private/chromium/chromium-1255/chrome-linux64/chrome"
   test -x "$chrome" || chrome="$private/chromium/chromium-1255/chrome-linux/chrome"
   test -x "$chrome"
-  "$chrome" --version | grep -F '159.0.8154.6' >/dev/null
+  printf 'PREPARE_PASS %s\n' "$stage"
+  stage=chromium-executable-version
+  printf 'PREPARE_BEGIN %s\n' "$stage"
+  "$chrome" --version 2>"$private/chromium-version.log" | grep -F '159.0.8154.6' >/dev/null
+  printf 'PREPARE_PASS %s\n' "$stage"
+  trap - ERR
   echo 'Exact original runtime/toolchain and Chromium setup passed.'
   ;;
  run)
