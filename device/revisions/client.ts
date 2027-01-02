@@ -3,7 +3,7 @@
 import { unsafeRestoreText } from './offline'
 import { BrowserStorage, inputTurn, LocalLog, notifyBrowser, type BrowserField } from './browser'
 import { BookImportError, importBook, inspectInk, type BookImport, type BookSource } from './import-book'
-import { RmDocument } from '../../packages/rm-format/src/index'
+import { HEADER_V6, RmDocument, writeBlocks } from '../../packages/rm-format/src/index'
 import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
@@ -299,6 +299,15 @@ function samePage(a: Uint8Array, b: Uint8Array) {
     for (let i = 0; i < count; i++) if (left[i] !== right[i]) return false
     for (let i = count * 4; i < a.length; i++) if (a[i] !== b[i]) return false
     return true
+}
+
+// Frames encode independently. The codec proves the remaining records have
+// the same bytes and decoding context as the already round-tripped parent.
+function checkedFrames(before: Uint8Array, after: Uint8Array, saved: RmDocument) {
+    const span = EditSet.changed_frames(before, after)
+    if (!span || saved.blocks.length !== span[4]) return false
+    const bytes = writeBlocks(saved.blocks.slice(span[0], span[1])).subarray(HEADER_V6.length)
+    return samePage(bytes, after.subarray(span[2], span[3]))
 }
 
 function parseOverlay(data?: Uint8Array): OverlayDocument {
@@ -3781,7 +3790,7 @@ export class Notebook {
         const shapes=page+'/overlay'
         // Always read and parse the selected parent. Only the redundant
         // encode can be reused, and only for the exact bytes checked below.
-        const known = author && inkOnly && before && this.#roundTrip && samePage(before, this.#roundTrip)
+        const known = author && before && this.#roundTrip && samePage(before, this.#roundTrip)
         const raw = known ? before : base.serialize()
         if (before && !known && !samePage(before, raw)) throw Error('Unsupported native page')
         // A tldraw paste can have several placements of one file, along with
@@ -3857,7 +3866,8 @@ export class Notebook {
                 return () => {
                     const saved = parseTextPage(after, inkOnly)
                     if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
-                    if (!samePage(after, saved.serialize())) throw Error('Native page did not round-trip')
+                    const verified = author && before && originalPage === raw && checkedFrames(before, after, saved)
+                    if (!verified && !samePage(after, saved.serialize())) throw Error('Native page did not round-trip')
                     const changed=!samePage(originalPage,after)
                     if(!next&&!changed) throw noop
                     timing?.end('checkPage')
@@ -3909,14 +3919,14 @@ export class Notebook {
         // Reuse the round-trip checks only for byte-identical results.
         const [{ ink }, overlay] = await Promise.all([
             this.nativeBytes(revision, page), this.read(revision, shapes)])
-        const identical = checked && samePage(ink, checked.bytes)
+        const identical = checked && samePage(ink, checked.bytes) ? checked : undefined
         // A returned document is mutable. Keep one private byte witness
         // from an accepted native page, never an editor object or a proposal.
-        this.#roundTrip = identical && author && before && inkOnly && !this.closed && stream === this.active
+        this.#roundTrip = identical && author && before && !this.closed && stream === this.active
             ? new Uint8Array(ink) : undefined
         return {
             revision, ...checked?.bindings,
-            doc: identical ? checked.doc : parseTextPage(ink, inkOnly),
+            doc: identical?.doc ?? parseTextPage(ink, inkOnly),
             overlay: checked && sameBytes(overlay ?? null, checked.encoded ?? null) ? checked.overlay : parseOverlay(overlay),
         }
     }

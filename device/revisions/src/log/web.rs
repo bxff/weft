@@ -131,6 +131,59 @@ impl EditSet {
     pub fn put(&mut self, key: String, old: Option<Vec<u8>>, next: Option<Vec<u8>>) -> R<()> {
         self.0.put(key, old, next)
     }
+    /// Bound every change by complete frames in the freshly decoded proposal.
+    /// Return half-open block and byte ranges, then the total block count.
+    pub fn changed_frames(before: &[u8], after: &[u8]) -> Option<Vec<u32>> {
+        use crate::codec::{prelude_frame, read_frame, Reader, HEADER};
+        let len = u32::try_from(after.len()).ok()?;
+        let mut old = before.strip_prefix(HEADER)?;
+        let mut next = after.strip_prefix(HEADER)?;
+        let mut leading = true;
+        let mut index = 0;
+        while !next.is_empty() {
+            let mut rest = next;
+            let frame = read_frame(&mut rest)?;
+            if !Reader::PaperPro329.accepts_header(frame.header, leading) {
+                return None;
+            }
+            let Some(prior) = old.strip_prefix(&next[..next.len() - rest.len()]) else {
+                break;
+            };
+            leading &= prelude_frame(frame.header[3], frame.header[1]);
+            old = prior;
+            next = rest;
+            index += 1;
+        }
+        // Migration decoding depends on the prelude. A later registration
+        // can change the interpretation of even an earlier text record.
+        if leading {
+            return None;
+        }
+        let body = |data: &mut &[u8]| {
+            let header = read_frame(data)?.header;
+            (!matches!(header[3], 0 | 9) && Reader::PaperPro329.accepts_header(header, false))
+                .then_some(())
+        };
+        let (first, start) = (index, len - next.len() as u32);
+        let (mut last, mut end) = (first, start);
+        // A common suffix can begin only at equal distances from the end.
+        // Advance the longer side until aligned, then compare entire frames.
+        while !old.is_empty() || !next.is_empty() {
+            let (a, b) = (old, next);
+            if a.len() >= b.len() {
+                body(&mut old)?;
+            }
+            if b.len() >= a.len() {
+                body(&mut next)?;
+                index += 1;
+            }
+            if a[..a.len() - old.len()] != b[..b.len() - next.len()] {
+                last = index;
+                end = len - next.len() as u32;
+            }
+        }
+        Some(vec![first, last, start, end, index])
+    }
     pub fn resolve(&mut self, key: String, old: Option<Vec<u8>>, next: Option<Vec<u8>>) -> R<()> {
         self.0.resolve(key, old, next)
     }
