@@ -482,3 +482,119 @@ async fn legacy_execute_dispatches_reply_before_completion_signals() {
         }
     }
 }
+
+#[test]
+fn metadata_drift_requires_the_exact_verified_digest_and_complete_current_shape() {
+    let drift = CURRENT_STOCK.replace("(asasasb)", "(asasasbi)");
+    // A synthetic XML fixture is not an allowlisted native binary.
+    assert_eq!(Profile::from_stock_interface(drift.as_bytes()), None);
+    assert!(verified_execute_xml_drift(
+        "4fd7ce01da760cac730dd64fe8c1256471e01fe4a410da9af8572503b82483f8"
+    ));
+    assert!(!verified_execute_xml_drift(
+        "4fd7ce01da760cac730dd64fe8c1256471e01fe4a410da9af8572503b82483f9"
+    ));
+    assert!(!verified_execute_xml_drift(&hex::encode(Sha256::digest(
+        drift.as_bytes()
+    ))));
+    // Exercise the post-hash XML check separately, without pretending this
+    // fixture has the native original's digest.
+    let classify = |xml: &str, verified| {
+        let parsed = roxmltree::Document::parse(xml).unwrap();
+        Profile::from_interface(parsed.root_element(), verified)
+    };
+    assert_eq!(
+        classify(&drift, true),
+        Some(Profile::CurrentMetadataDrift)
+    );
+    assert_eq!(classify(&drift, false), None);
+    assert_eq!(classify(CURRENT_STOCK, true), Some(Profile::Current));
+    for member in [
+        "releaseEntryLock",
+        "authTokenChanged",
+        "networkAvailabilityChanged",
+        "setProtocolFlag",
+        "setAvailableDiskSpace",
+        "requestAbortAndCleanup",
+        "documentFinished",
+        "syncStatusChanged",
+        "syncProgressChanged",
+        "documentProgress",
+        "pathsDeleted",
+        "inactiveEntriesChanged",
+        "entryFailed",
+        "updateRequired",
+        "requestTokenRefresh",
+    ] {
+        let missing = drift.replace(member, &format!("{member}Unsupported"));
+        assert_eq!(classify(&missing, true), None, "{member}");
+    }
+    for invalid in [
+        drift.replace("type=\"(asasasbi)\"", "direction=\"out\" type=\"(asasasbi)\""),
+        drift.replace("(asasasbi)", "(asasasbii)"),
+        drift.replace(
+            "</interface>",
+            "<method name=\"execute\"><arg type=\"(asasasbi)\"/></method></interface>",
+        ),
+    ] {
+        assert_eq!(classify(&invalid, true), None, "{invalid}");
+    }
+    assert!(!Profile::CurrentMetadataDrift.paired_supported());
+    assert_eq!(
+        Profile::CurrentMetadataDrift.preflight_receipt(),
+        "weft-dbus-profile=current-metadata-drift"
+    );
+    assert!(Profile::Current.paired_supported());
+    assert_eq!(Profile::Current.preflight_receipt(), "weft-dbus-profile=current");
+    assert!(!Profile::Legacy.paired_supported());
+    assert_eq!(Profile::Legacy.preflight_receipt(), "weft-dbus-profile=legacy");
+}
+
+#[tokio::test]
+async fn experimental_current_metadata_drift_keeps_only_original_current_execute_wire() {
+    let Some((_daemon, address)) = private_bus().await else {
+        return;
+    };
+    // This exercises only the generated interface on a private bus.
+    // Installer/paired deployment remains fail-closed until native qualification.
+    let bus = start_on(
+        Builder::address(address.as_str()).unwrap(),
+        Profile::CurrentMetadataDrift,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bus.profile, Profile::CurrentMetadataDrift);
+    let client = Builder::address(address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let proxy = Proxy::new(&client, SERVICE, PATH, INTERFACE).await.unwrap();
+    let mut signals = proxy.receive_all_signals().await.unwrap();
+    let xml = describe(&client).await;
+    assert_signature(&xml, "method", "execute", "(asasasb)");
+    let request: ExecuteRequest = (vec![DOC.into()], vec![], vec![], false);
+    let _: () = proxy.call("execute", &(request.clone(),)).await.unwrap();
+    // Deliberately malformed control. Never send this as a supported revision.
+    let extra = (
+        vec![DOC.to_owned()],
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+        false,
+        0_i32,
+    );
+    let rejected: zbus::Result<()> = proxy.call("execute", &(extra,)).await;
+    assert!(rejected.is_err());
+    let _: () = proxy.call("execute", &(request,)).await.unwrap();
+    // A marker from the same service follows any synchronously emitted
+    // method signals; none of these Weft-only execute calls may emit one.
+    bus.connection()
+        .emit_signal(None::<&str>, PATH, INTERFACE, "TestBarrier", &())
+        .await
+        .unwrap();
+    let signal = timeout(TIMEOUT, signals.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(signal.header().member().unwrap().as_str(), "TestBarrier");
+    assert!(trigger_reload(&bus, DOC, &[PAGE.into()]).await);
+    let signal = timeout(TIMEOUT, signals.next()).await.unwrap().unwrap().unwrap();
+    assert_document_finished(&signal, DOC, &[PAGE]);
+}

@@ -4,6 +4,7 @@ mod current;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{fs, io, path::Path};
@@ -16,6 +17,17 @@ use zbus::{
 const SERVICE: &str = "no.remarkable.sync";
 const PATH: &str = "/Synchronizer";
 const STOCK_INTERFACE: &str = "no.remarkable.sync.Synchronizer";
+// Exact original RM1 3.30.0.119 rm-sync. Its Qt metadata advertises an
+// extra integer, but the actual native serializer still sends (asasasb).
+// Permit the exact build only in native experimental Weft-only runtime;
+// installer and paired mode remain blocked until native signed qualification.
+const RM1_3300119_EXECUTE_XML_DRIFT: &str =
+    "4fd7ce01da760cac730dd64fe8c1256471e01fe4a410da9af8572503b82483f8";
+
+fn verified_execute_xml_drift(digest: &str) -> bool {
+    digest == RM1_3300119_EXECUTE_XML_DRIFT
+}
+
 type ExecuteRequest = (Vec<String>, Vec<String>, Vec<String>, bool);
 type EntryId = (Vec<u8>,);
 type Paths = (Vec<Vec<u8>>,);
@@ -32,6 +44,7 @@ pub(crate) enum StockControl {
 pub enum Profile {
     Legacy,
     Current,
+    CurrentMetadataDrift,
 }
 
 impl Profile {
@@ -41,6 +54,7 @@ impl Profile {
     fn from_stock_interface(stock: &[u8]) -> Option<Self> {
         const OPEN: &[u8] = b"<interface";
         const CLOSE: &[u8] = b"</interface>";
+        let verified_xml_drift = verified_execute_xml_drift(&hex::encode(Sha256::digest(stock)));
         let mut profile = None;
         for mut remaining in stock.split(|&byte| byte == 0) {
             while let Some(start) = remaining
@@ -69,7 +83,7 @@ impl Profile {
                 {
                     continue;
                 }
-                let detected = Self::from_interface(node)?;
+                let detected = Self::from_interface(node, verified_xml_drift)?;
                 if profile.is_some_and(|previous| detected != previous) {
                     return None;
                 }
@@ -79,14 +93,21 @@ impl Profile {
         profile
     }
 
-    fn from_interface(node: roxmltree::Node<'_, '_>) -> Option<Self> {
+    fn from_interface(node: roxmltree::Node<'_, '_>, verified_xml_drift: bool) -> Option<Self> {
         let has = |kind, name, types: &[&str]| member_matches(node, kind, name, types);
         let compatible_reload = has("signal", "documentFinished", &["(ay)", "a(ay)", "a(ay)"])
             || has("signal", "documentFinished", &["(ay)", "(aay)", "(aay)"]);
         if !compatible_reload {
             return None;
         }
-        if has("method", "execute", &["(asasasb)"])
+        let execute = if has("method", "execute", &["(asasasb)"]) {
+            Some(Self::Current)
+        } else if verified_xml_drift && has("method", "execute", &["(asasasbi)"]) {
+            Some(Self::CurrentMetadataDrift)
+        } else {
+            None
+        };
+        if execute.is_some()
             && has("method", "releaseEntryLock", &["(ay)"])
             && (has("method", "authTokenChanged", &["(bay(is))"])
                 || has("method", "authTokenChanged", &["(bay((i)s))"]))
@@ -104,7 +125,7 @@ impl Profile {
             && has("signal", "updateRequired", &[])
             && has("signal", "requestTokenRefresh", &[])
         {
-            return Some(Self::Current);
+            return execute;
         }
         if has("method", "execute", &["s", "(asasasb)"])
             && has("method", "releaseEntryLock", &["s"])
@@ -123,10 +144,17 @@ impl Profile {
             .ok_or_else(|| io::Error::other("unrecognized stock sync D-Bus interface"))
     }
 
+    pub fn paired_supported(self) -> bool {
+        self == Self::Current
+    }
+
     pub fn preflight_receipt(self) -> &'static str {
         match self {
             Self::Current => "weft-dbus-profile=current",
             Self::Legacy => "weft-dbus-profile=legacy",
+            // Neither the existing installer nor paired preflight accepts
+            // this diagnostic receipt. Do not turn ABI evidence into deployment.
+            Self::CurrentMetadataDrift => "weft-dbus-profile=current-metadata-drift",
         }
     }
 }
@@ -376,8 +404,10 @@ async fn start_current(builder: Builder<'_>, service: current::Synchronizer) -> 
 
 async fn start_on(builder: Builder<'_>, profile: Profile) -> zbus::Result<Bus> {
     let builder = builder.name(SERVICE)?;
-    if profile == Profile::Current {
-        return start_current(builder, current::Synchronizer::default()).await;
+    if matches!(profile, Profile::Current | Profile::CurrentMetadataDrift) {
+        let mut bus = start_current(builder, current::Synchronizer::default()).await?;
+        bus.profile = profile;
+        return Ok(bus);
     }
 
     let conn = builder
@@ -393,7 +423,9 @@ pub async fn trigger_reload(bus: &Bus, doc_id: &str, changed_paths: &[String]) -
     let _timing = crate::timing::RELOAD.start();
     let result = match bus.profile {
         Profile::Legacy => emit_full_sync_sequence(bus.connection(), doc_id, changed_paths).await,
-        Profile::Current => current::emit_reload(bus.connection(), doc_id, changed_paths).await,
+        Profile::Current | Profile::CurrentMetadataDrift => {
+            current::emit_reload(bus.connection(), doc_id, changed_paths).await
+        }
     };
     if let Err(e) = result {
         eprintln!("dbus x reload emit error: {e}");
