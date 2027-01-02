@@ -114,7 +114,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Check the opened file through EOF. A short read is not necessarily EOF,
 /// and neither the length nor an unchanged timestamp proves equality.
-fn same_file_bytes(mut reader: impl Read, bytes: &[u8]) -> io::Result<bool> {
+pub(crate) fn same_file_bytes(mut reader: impl Read, bytes: &[u8]) -> io::Result<bool> {
     let mut buffer = [0; 64 * 1024];
     for expected in bytes.chunks(buffer.len()) {
         let block = &mut buffer[..expected.len()];
@@ -123,11 +123,7 @@ fn same_file_bytes(mut reader: impl Read, bytes: &[u8]) -> io::Result<bool> {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
             Err(e) => return Err(e),
         }
-        // Fixed-width comparisons were faster than equality on arbitrary
-        // slices on the tablet. Include the last partial block as well.
-        let (actual, end) = block.as_chunks::<32>();
-        let (wanted, tail) = expected.as_chunks::<32>();
-        if end != tail || !actual.iter().zip(wanted).all(|(a, b)| a == b) {
+        if !same_block(block, expected) {
             return Ok(false);
         }
     }
@@ -137,6 +133,14 @@ fn same_file_bytes(mut reader: impl Read, bytes: &[u8]) -> io::Result<bool> {
             result => return result.map(|n| n == 0),
         }
     }
+}
+
+// Fixed-width comparisons were faster than equality on arbitrary slices
+// on the tablet. Include the last partial block as well.
+pub(crate) fn same_block(a: &[u8], b: &[u8]) -> bool {
+    let (actual, end) = a.as_chunks::<32>();
+    let (wanted, tail) = b.as_chunks::<32>();
+    actual.len() == wanted.len() && end == tail && actual.iter().zip(wanted).all(|(a, b)| a == b)
 }
 
 pub(crate) fn installed_hash(

@@ -212,6 +212,23 @@ pub(crate) fn hash_payload(
     allow_empty: bool,
     mut output: Option<&mut File>,
 ) -> io::Result<String> {
+    let (digest, size) = hash_blocks(input, limit, |bytes, _, _| {
+        if let Some(file) = &mut output {
+            file.write_all(bytes)?;
+        }
+        Ok(())
+    })?;
+    if size == 0 && !allow_empty {
+        return Err(invalid("empty capture page"));
+    }
+    Ok(digest)
+}
+
+pub(crate) fn hash_blocks(
+    input: impl Read,
+    limit: u64,
+    mut observe: impl FnMut(&[u8], u64, &Sha256) -> io::Result<()>,
+) -> io::Result<(String, u64)> {
     let mut reader = input.take(limit + 1);
     let mut hasher = Sha256::new();
     let mut size = 0;
@@ -227,14 +244,9 @@ pub(crate) fn hash_payload(
         }
         let bytes = &buffer[..count];
         hasher.update(bytes);
-        if let Some(file) = &mut output {
-            file.write_all(bytes)?;
-        }
+        observe(bytes, size, &hasher)?;
     }
-    if size == 0 && !allow_empty {
-        return Err(invalid("empty capture page"));
-    }
-    Ok(hex::encode(hasher.finalize()))
+    Ok((hex::encode(hasher.finalize()), size))
 }
 
 fn check_payload(

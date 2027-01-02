@@ -14,7 +14,7 @@ use weft_revisions::{
     codec::Reader,
     ink::{framed, tablet_page_compatible},
     journal::{DeliveryFile, OriginalInk},
-    log::FileTarget,
+    log::{FileTarget, FileView},
     Delivery,
 };
 
@@ -176,6 +176,123 @@ struct Prepared<'a> {
     files: BTreeMap<&'a str, DeliveryFile>,
 }
 
+// The first read still checks the full file against the journal. If its
+// tail is byte-identical to the immutable replacement, only its prefix
+// needs a digest on the second read. Keep no copy of the predecessor.
+struct Predecessor {
+    prefix: u64,
+    digest: [u8; 32],
+    tail: usize,
+}
+
+// The comparison and its exact immutable replacement travel together.
+// Drop the view as soon as this one page has been checked for publication.
+type CheckedFile = (Predecessor, FileView);
+
+impl Predecessor {
+    fn read(
+        input: impl io::Read,
+        length: u64,
+        replacement: &[u8],
+    ) -> io::Result<(String, Option<Self>)> {
+        let mut prefix = 0;
+        let mut state = Sha256::new();
+        let (digest, size) =
+            crate::native_capture::hash_blocks(input, MAX_PAGE_BYTES, |block, end, hasher| {
+                let remaining = length.checked_sub(end).ok_or_else(invalid)?;
+                let matched = replacement
+                    .len()
+                    .checked_sub(remaining as usize)
+                    .and_then(|stop| {
+                        stop.checked_sub(block.len())
+                            .map(|start| &replacement[start..stop])
+                    })
+                    .is_some_and(|expected| crate::store::same_block(block, expected));
+                if !matched {
+                    prefix = end;
+                    state = hasher.clone();
+                }
+                Ok(())
+            })?;
+        if size != length {
+            return Err(invalid());
+        }
+        Ok((
+            digest,
+            (prefix < size).then(|| Self {
+                prefix,
+                digest: state.finalize().into(),
+                tail: (size - prefix) as usize,
+            }),
+        ))
+    }
+
+    fn matches(&self, mut file: impl io::Read, replacement: &[u8]) -> io::Result<bool> {
+        let offset = replacement
+            .len()
+            .checked_sub(self.tail)
+            .ok_or_else(invalid)?;
+        let mut hash = Sha256::new();
+        let count = io::copy(&mut io::Read::take(&mut file, self.prefix), &mut hash)?;
+        if count != self.prefix || <[u8; 32]>::from(hash.finalize()) != self.digest {
+            return Ok(false);
+        }
+        crate::store::same_file_bytes(file, &replacement[offset..])
+    }
+}
+
+#[test]
+fn preflight_rechecks_all_predecessor_bytes_even_across_short_reads() -> io::Result<()> {
+    use std::io::Read;
+    struct Pieces<'a>(&'a [u8], usize);
+    impl Read for Pieces<'_> {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            let n = b.len().min(self.1);
+            self.0.read(&mut b[..n])
+        }
+    }
+
+    let old: Vec<_> = (0..200_003).map(|n| (n % 239) as u8).collect();
+    for mut new in [
+        [&[7u8, 8][..], old.as_slice()].concat(),
+        old[3..].to_vec(),
+        old.clone(),
+    ] {
+        // Separate edits on opposite sides of a block boundary.
+        new[1024] ^= 1;
+        new[69_732] ^= 1;
+        for chunk in [503, 65_536] {
+            let (digest, proof) = Predecessor::read(Pieces(&old, chunk), old.len() as u64, &new)?;
+            assert_eq!(digest, sha256_hex(&old));
+            let proof = proof.expect("the exact tail remains shared");
+            assert!(proof.prefix > 65_536);
+            assert!(proof.tail > 65_536);
+            assert!(proof.matches(Pieces(&old, 17), &new)?);
+            let cut = proof.prefix as usize;
+            for at in [0, 1024, 65_536, cut - 1, cut, cut + 32, old.len() - 1] {
+                let mut pen = old.clone();
+                pen[at] ^= 1;
+                assert!(!proof.matches(Pieces(&pen, 709), &new)?);
+            }
+            assert!(!proof.matches(&old[..cut - 1], &new)?);
+            assert!(!proof.matches(&old[..old.len() - 1], &new)?);
+            assert!(!proof.matches(old.as_slice().chain(&[42][..]), &new)?);
+        }
+    }
+    let mut changed_end = old.clone();
+    *changed_end.last_mut().unwrap() ^= 1;
+    let len = old.len() as u64;
+    assert!(Predecessor::read(&old[..], len, &changed_end)?.1.is_none());
+    assert!(Predecessor::read(&old[..], len - 1, &old).is_err());
+    assert!(Predecessor::read(&old[..], len + 1, &old).is_err());
+    let inserted = [&[15][..], old.as_slice()].concat();
+    let proof = Predecessor::read(&old[..], len, &inserted)?.1.unwrap();
+    assert_eq!(proof.prefix, 0);
+    assert!(proof.matches(&old[..], &inserted)?);
+    assert!(!proof.matches(&inserted[..], &inserted)?);
+    Ok(())
+}
+
 fn group_pages(changes: &[Change<'_>]) -> io::Result<Files> {
     let mut pages = Files::new();
     for c in changes
@@ -320,6 +437,10 @@ impl Change<'_> {
     }
 
     fn installed(&self) -> io::Result<bool> {
+        self.check_current(false).map(|(installed, _)| installed)
+    }
+
+    fn check_current(&self, fresh: bool) -> io::Result<(bool, Option<CheckedFile>)> {
         #[cfg(test)]
         exit_after("check-target");
         let limit = if matches!(self.target_file, Target::Source) {
@@ -327,11 +448,21 @@ impl Change<'_> {
         } else {
             MAX_PAGE_BYTES
         };
-        let value = Self::current(&self.path, limit)?;
+        let replacement =
+            fresh && self.prior.is_some() && matches!(self.target_file, Target::Ink(_));
+        let (value, proof) =
+            if let Some(view) = replacement.then(|| self.target.resident()).flatten() {
+                let file = Self::open_current(&self.path, limit)?.ok_or_else(invalid)?;
+                let length = file.metadata()?.len();
+                let (value, proof) = Predecessor::read(&file, length, view.bytes())?;
+                (Some(value), proof.map(|p| (p, view)))
+            } else {
+                (Self::current(&self.path, limit)?, None)
+            };
         let expected = if let Target::RetireAsset(_, staged) = &self.target_file {
             if !restore::absent(staged)? {
                 return if value.is_none() {
-                    Ok(false)
+                    Ok((false, None))
                 } else {
                     Err(invalid())
                 };
@@ -341,12 +472,33 @@ impl Change<'_> {
             Some(self.target.digest())
         };
         if value.as_deref() == expected {
-            Ok(true)
+            Ok((true, None))
         } else if self.continued.is_none() && value == self.prior {
-            Ok(false)
+            Ok((false, proof))
         } else {
             Err(invalid())
         }
+    }
+
+    fn ready_for_publish(&self, proof: Option<CheckedFile>) -> io::Result<bool> {
+        let Some((proof, view)) = proof else {
+            return self.installed();
+        };
+        #[cfg(test)]
+        exit_after("check-target");
+        let file = Self::open_current(&self.path, MAX_PAGE_BYTES)?.ok_or_else(invalid)?;
+        let stamp = FileStamp::from_metadata(&file.metadata()?);
+        #[cfg(test)]
+        exit_after("compare-tail");
+        if proof.matches(&file, view.bytes())? {
+            crate::store::verify_installed_page_path(&self.path, &stamp)?;
+            return Ok(false);
+        }
+        // A third version can never authorize replacement. Only an
+        // independently installed exact target may be kept and synced.
+        #[cfg(test)]
+        exit_after("recheck-target");
+        self.target_on_disk()?.then_some(true).ok_or_else(invalid)
     }
 
     // After giving the editor its turn we can accept only the target.
@@ -357,6 +509,10 @@ impl Change<'_> {
         }
         #[cfg(test)]
         exit_after("check-target");
+        self.target_on_disk()
+    }
+
+    fn target_on_disk(&self) -> io::Result<bool> {
         let file = Self::open_current(&self.path, MAX_PAGE_BYTES)?.ok_or_else(invalid)?;
         let meta = file.metadata()?;
         if meta.len() > MAX_PAGE_BYTES || installed_hash(&file, meta.len(), &self.target)?.is_none()
@@ -573,8 +729,11 @@ impl Notebook {
         store.check_editor_lock(doc)?;
         timing.enter(Stage::Replay);
         let replay = crate::timing::REPLAY.start();
-        let Prepared { mut changes, pages, mut files } =
-            tokio::task::block_in_place(|| self.prepare(store, &delivery, resume))?;
+        let Prepared {
+            mut changes,
+            pages,
+            mut files,
+        } = tokio::task::block_in_place(|| self.prepare(store, &delivery, resume))?;
         local.verify_document(&self.document)?;
         if delivery.committed {
             timing.enter(Stage::Receipt);
@@ -774,6 +933,7 @@ impl Notebook {
                     .filter_map(|c| files.get(c.key).map(|p| (c, p.bytes())))
                     .max_by_key(|(_, bytes)| bytes.len())
             };
+            let mut predecessors = BTreeMap::new();
             let stage = || {
                 for change in &changes {
                     if !resume && matches!(change.target_file, Target::Source) {
@@ -794,8 +954,14 @@ impl Notebook {
                             return Err(invalid());
                         }
                     }
-                    if !links.contains_key(&change.path) && change.installed()? && !resume {
-                        return Err(invalid());
+                    if !links.contains_key(&change.path) {
+                        let (installed, prior) = change.check_current(!resume)?;
+                        if installed && !resume {
+                            return Err(invalid());
+                        }
+                        if let Some(proof) = prior {
+                            predecessors.insert(change.key, proof);
+                        }
                     }
                 }
                 verify_session()?;
@@ -900,7 +1066,7 @@ impl Notebook {
                     if document_files(&store.xochitl_dir, doc)? != catalogue {
                         return Err(invalid());
                     }
-                    if c.installed()? {
+                    if c.ready_for_publish(predecessors.remove(c.key))? {
                         // An independent writer installed the exact target.
                         // Verify that file is durable before preserving it;
                         // a failed sync must leave the delivery pending.
@@ -1462,8 +1628,7 @@ impl Notebook {
                 }
                 digest
             };
-            let Some((file, target)) = log.delivery_file(&delivery.source, key, !resume)?
-            else {
+            let Some((file, target)) = log.delivery_file(&delivery.source, key, !resume)? else {
                 if prior.is_none() {
                     continue;
                 }
@@ -1593,6 +1758,10 @@ impl Notebook {
         if !pages.added.is_subset(&added) {
             return Err(invalid());
         }
-        Ok(Prepared { changes, pages, files: prepared })
+        Ok(Prepared {
+            changes,
+            pages,
+            files: prepared,
+        })
     }
 }

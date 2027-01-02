@@ -115,3 +115,95 @@ async fn large_page_stages_one_pen_privately_and_recovers_a_later_save_offline()
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_save_in_a_shared_tail_blocks_publication() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // The remote writer inserts a recorded pen between 68 and 70.
+    // Both pages already contain 70 and a long, identical run after it.
+    let cuts = recordings();
+    let recording = drawing(cuts[13]);
+    let pens = &recording.pens[drawing(cuts[0]).pens.len()..];
+    let mut insert = cuts[1].strip_prefix(cuts[0]).unwrap().to_vec();
+    assert_eq!(&insert[11..20], &[0x2f, 1, 69, 0x3f, 1, 68, 0x4f, 0, 0]);
+    insert[18..20].copy_from_slice(&[1, 70]);
+    let mut common = cuts[2].strip_prefix(cuts[1]).unwrap().to_vec();
+    assert_eq!(&common[14..17], &[0x3f, 1, 69]);
+    common[16] = 68;
+    for n in 71..=340 {
+        append(&mut common, pens[n as usize % 11].0, 1, n, n as f32);
+    }
+    let with_pen = [cuts[0], &insert, &common].concat();
+    let without = [cuts[0], &common].concat();
+    let prior = ink::native_apply(None, &[ink::native_changes(None, &without).unwrap()]).unwrap();
+    let prior = prior.page();
+    let mut raced = prior.to_vec();
+    // Change a sample of the last pen in place without changing file size.
+    let sample = raced.len() - 3 - 14;
+    raced[sample] ^= 1;
+    assert!(drawing(prior) != drawing(&raced));
+
+    for independently_installed in [false, true] {
+        let mut f = Fixture::with_install("notebook", prior, &with_pen, None)?;
+        let mut probe = ReloadProbe::start().await;
+        f.state.dbus = probe.as_ref().map(ReloadProbe::bus);
+        let root = f._temp.path().canonicalize()?;
+        let page = f.page();
+        let inode = fs::metadata(&page)?.ino();
+        let index = root.join("native/.tree");
+        fs::write(&index, tree(prior))?;
+        assert!(prior.len() > 131072 && f.projection.ends_with(&prior[65536..]));
+        let later = if independently_installed {
+            f.projection.clone()
+        } else {
+            raced.clone()
+        };
+        let written = later.clone();
+        let path = page.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let events = seen.clone();
+        let hook = move |point: &str| {
+            if point == "stage" {
+                fs::write(&path, &written).unwrap();
+                if independently_installed {
+                    crate::store::fail_directory_sync_once(path.parent().unwrap());
+                }
+            }
+            if matches!(point, "stage" | "compare-tail" | "recheck-target") {
+                events.lock().unwrap().push(point.to_owned());
+            }
+        };
+        let result = delivery::EDIT_DURING_INSTALL
+            .scope(Box::new(hook), f.step(&mut Worker::default()))
+            .await;
+        let error = result.unwrap_err();
+        if independently_installed {
+            assert_eq!(error.to_string(), "injected asset directory sync failure");
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["stage", "compare-tail", "recheck-target"]
+        );
+        assert_eq!(fs::metadata(&page)?.ino(), inode);
+        assert!(fs::read(&page)? == later);
+        assert_eq!(fs::read(&index)?, tree(prior));
+        drop(f.book);
+        if let Some(bus) = &mut probe {
+            bus.silent().await;
+        }
+        assert!(open(&root)?.delivery(WRITER, true)?.is_some());
+        if independently_installed {
+            // The next offline worker must finish exactly once, even
+            // though the target already exists from another writer.
+            for _ in 0..2 {
+                advance(&root, None).await?;
+                assert!(fs::read(&page)? == f.projection);
+                assert_eq!(fs::metadata(&page)?.ino(), inode);
+                assert_eq!(fs::read(&index)?, tree(&f.projection));
+                assert!(open(&root)?.delivery(WRITER, true)?.is_none());
+            }
+        }
+    }
+    Ok(())
+}
