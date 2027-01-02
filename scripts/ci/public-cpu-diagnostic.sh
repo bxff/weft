@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 source_sha=397bd0004900847f7656fc4d646f463d8eda87a5
 source_tree=a8d7d87ddcb7647072efad9627dc30898ddec8f4
-patch_sha=45d07c9519d1be46dbcadfe01eb77ed5f1a1eff6a89959b9d53c311d720dec03
+patch_sha=ce0f1f7b18376f47239b8f5c8cf0c14470f52c81320586727f0b065f6e2b9035
 artifact_id=18196067636
 artifact_sha=1fab0cdfe241b7a0d37eb488b0d74e58ee0fcc06e0a15ab0e02314880a17619a
 private="$RUNNER_TEMP/weft-public-cpu-diag"
@@ -172,9 +172,9 @@ JS
   verify_source
   cd "$work"
   export PLAYWRIGHT_BROWSERS_PATH="$private/chromium"
-  # Explicit source file selection and anchored original title suffix.
-  files=(e2e/branches.spec.ts e2e/canvas-paste.spec.ts e2e/covers.spec.ts e2e/editor-bindings.spec.ts e2e/editor.spec.ts)
-  selector='changing the library key retains active and archived branches, accepts pending edits and closes old links$|editable Mermaid mind map survives reopening$|a cover probe cannot fetch a later photo on another sheet or replay a missing checkpoint$|a stale browser label inside a compact tablet erase survives reconnect and cold replay$|a sketch rectangle keeps interior ink in the native download after reopening$|a last-opened refresh cannot overwrite a page link after Back$'
+  # One original case per CLI process. Both arms have identical fresh process isolation.
+  files=(e2e/branches.spec.ts)
+  selector='changing the library key retains active and archived branches, accepts pending edits and closes old links$'
   discover() {
     WEFT_E2E_FULL_CHROMIUM=1 PLAYWRIGHT_JSON_OUTPUT_FILE="$private/$1.json" \
       node node_modules/@playwright/test/cli.js test "${files[@]}" --grep "$selector" --list --reporter=json \
@@ -187,7 +187,8 @@ JS
   python3 - "$private" <<'PY'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1])
-ids={"43bc7ad693383452645a-d55743bc3d4a5e4c2efa","889ebbc214e70255d1d6-1add143e29e6203c935f","292e9b0b6e67325d9561-847320b8f1e9db93fe67","cd4df0dbd245c9007c48-813c30424f3c4ae1aae7","d2f56d7d370f0ba02e91-c1c2ba1af4746f63cfcd","d2f56d7d370f0ba02e91-891146766a81a0ec9aa9"}
+ids={"43bc7ad693383452645a-d55743bc3d4a5e4c2efa"}
+expected_title="changing the library key retains active and archived branches, accepts pending edits and closes old links"
 def inventory(path):
  r=json.load(open(path)); out=[]
  def walk(s,desc):
@@ -197,7 +198,7 @@ def inventory(path):
     out.append((x["id"],x["file"]," › ".join(p+[x["title"]]),t["projectName"],t["expectedStatus"]))
   for c in s.get("suites",[]):walk(c,p)
  for s in r["suites"]:walk(s,[])
- assert len(out)==6 and {x[0] for x in out}==ids and all(x[4]=="passed" for x in out)
+ assert len(out)==1 and {x[0] for x in out}==ids and all(x[4]=="passed" and pathlib.Path(x[1]).name=="branches.spec.ts" and x[2]==expected_title for x in out)
  return sorted(out)
 a=inventory(p/"original-list.json")
 assert a==inventory(p/"patched-list.json")
@@ -226,8 +227,9 @@ e,r=(json.load(open(p)) for p in sys.argv[1:])
 wanted={(pathlib.Path(x[1]).name,x[2]) for x in e}
 rows=r["rows"]
 actual={(pathlib.Path(x["file"]).name,x["titlePath"][-1]) for x in rows}
-assert len(rows)==6 and len({x["id"] for x in rows})==6
-assert actual==wanted and r["expected"]==r["actual"]==6 and not r["errors"]
+assert len(rows)==1 and {x["id"] for x in rows}=={x[0] for x in e}
+assert rows[0]["project"]==e[0][3]
+assert actual==wanted and r["expected"]==r["actual"]==1 and not r["errors"]
 assert r["runStatus"]=="passed" and all(x["actual"]=="passed" and x["expected"]=="passed" for x in rows)
 PY
     fi
@@ -247,7 +249,8 @@ valid=True;ids=None
 # Fixed diagnostic markers contain only protocol stages/counts, never case labels or values.
 def marker(arm,stage,count,total):
  print(f"aggregate arm={arm} stage={stage} count={count} total={total}",file=sys.stderr)
-print("## Public Linux six-case CPU attribution (diagnostic only)")
+print("## Public Linux isolated single-case CPU attribution (diagnostic only)")
+print("Fresh CLI/browser process in both arms. Not comparable to original six-case aggregate throughput.")
 print("Not MBA timing, not full CI, not an optimization result.")
 print("Source 397bd0004900847f7656fc4d646f463d8eda87a5; build artifact 18196067636.")
 for arm in ("control","profile"):
@@ -256,7 +259,7 @@ for arm in ("control","profile"):
   r=json.load(open(d/"report.json")); rows=r["rows"]
   actual={(pathlib.Path(x["file"]).name,x["titlePath"][-1]) for x in rows}
   current_ids={x["id"] for x in rows}
-  ok=(len(rows)==6 and len(current_ids)==6 and actual==wanted and r["expected"]==r["actual"]==6 and
+  ok=(len(rows)==1 and current_ids=={x[0] for x in expected} and actual==wanted and rows[0]["project"]==expected[0][3] and r["expected"]==r["actual"]==1 and
       not r["errors"] and r["runStatus"]=="passed" and int((d/"exit.txt").read_text())==0 and
       all(x["actual"]=="passed" and x["expected"]=="passed" for x in rows))
   if ids is None:ids=current_ids
@@ -266,25 +269,27 @@ for arm in ("control","profile"):
   wall,user,syscpu,rss=map(float,(d/"time.txt").read_text().split())
   assert all(math.isfinite(x) and x>=0 for x in (wall,user,syscpu,rss))
   marker(arm,"time",1,1)
-  print(f"Cases {sum(x.get('actual')=='passed' for x in rows)}/6 passed; exact identity and result valid: {ok}.")
+  print(f"Cases {sum(x.get('actual')=='passed' for x in rows)}/1 passed; exact identity and result valid: {ok}.")
   print(f"Observed process-tree wall {wall:.2f}s; user+system CPU lower bound {user+syscpu:.2f}s; max RSS {rss:.0f} KiB.")
   if arm=="profile":
    stage="trace-flags"
    trace_ok=sum((x.get("attribution") or {}).get("validTrace") is True for x in rows)
    coverage_ok=sum((x.get("attribution") or {}).get("cpuCoverageComplete") is False for x in rows)
-   marker(arm,"valid-trace",trace_ok,6)
-   marker(arm,"incomplete-coverage-flag",coverage_ok,6)
-   marker(arm,"trace-requested",sum((x.get("attribution") or {}).get("traceRequested") is True for x in rows),6)
-   marker(arm,"truncated",sum((x.get("attribution") or {}).get("truncated") is True for x in rows),6)
+   marker(arm,"valid-trace",trace_ok,1)
+   marker(arm,"incomplete-coverage-flag",coverage_ok,1)
+   marker(arm,"trace-requested",sum((x.get("attribution") or {}).get("traceRequested") is True for x in rows),1)
+   marker(arm,"truncated",sum((x.get("attribution") or {}).get("truncated") is True for x in rows),1)
+   marker(arm,"local-limit-exceeded",sum((x.get("attribution") or {}).get("localLimitExceeded") is True for x in rows),1)
+   marker(arm,"protocol-data-loss",sum((x.get("attribution") or {}).get("protocolDataLoss") is True for x in rows),1)
    for reason in ("unprofiled","duplicate attribution","attribution ID mismatch","invalid attribution","incomplete-trace","trace-transfer-complete-diagnostic-only"):
-    marker(arm,"report-"+reason.replace(" ","-"),sum(x.get("diagnostic")==reason for x in rows),6)
-   for reason in ("previous-trace-incomplete","trace-start-or-process-sample-failed","process-final-sample-timeout","trace-end-incomplete","trace-detach-failed","diagnostic-summary-failed"):
-    marker(arm,"error-"+reason,sum(reason in ((x.get("attribution") or {}).get("errors") or []) for x in rows),6)
+    marker(arm,"report-"+reason.replace(" ","-"),sum(x.get("diagnostic")==reason for x in rows),1)
+   for reason in ("previous-trace-incomplete","trace-session-create-failed","trace-initial-sample-timeout","trace-get-categories-failed","trace-required-categories-missing","trace-start-command-failed","process-final-sample-timeout","trace-end-command-failed","trace-end-transfer-incomplete","trace-start-cleanup-failed","trace-detach-failed","diagnostic-summary-failed"):
+    marker(arm,"error-"+reason,sum(reason in ((x.get("attribution") or {}).get("errors") or []) for x in rows),1)
    stage="numeric-counters"
    counts=collections.Counter(); proc=collections.Counter(); phases=collections.Counter()
    for x in rows:
     a=x.get("attribution") or {}
-    ok=ok and a.get("validTrace") is True and a.get("cpuCoverageComplete") is False
+    ok=ok and a.get("validTrace") is True and a.get("cpuCoverageComplete") is False and a.get("traceRequested") is True and a.get("truncated") is False and a.get("localLimitExceeded") is False and a.get("protocolDataLoss") is False
     for k in ("processSamples","processSampleErrors","eventsWithThreadCPU","eventsMissingThreadCPU","unmatchedTraceEvents"):
      n=a.get(k,0);assert isinstance(n,(int,float)) and math.isfinite(n) and n>=0;counts[k]+=n
     for k,v in a.get("processCPULowerBound",{}).items():

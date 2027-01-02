@@ -11,7 +11,7 @@ concurrency:
   group: public-reviewed-cpu-diagnostic-397bd
   cancel-in-progress: true
 jobs:
-  six-case-diagnostic:
+  single-case-diagnostic:
     if: github.repository == 'bxff/weft' && github.actor == 'bxff' && github.triggering_actor == 'bxff' && github.ref == 'refs/heads/dot/public-reviewed-cpu-diagnostic-397bd'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -46,7 +46,7 @@ jobs:
       - uses: ./work/.github/actions/postgres
       - name: Prepare original exact dependencies and Chromium
         run: bash controller/scripts/ci/public-cpu-diagnostic.sh prepare
-      - name: Run exact six paired diagnostic cases
+      - name: Run exact isolated paired diagnostic case
         run: bash controller/scripts/ci/public-cpu-diagnostic.sh run
       - name: Clean private diagnostic scratch
         if: always()

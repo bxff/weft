@@ -152,7 +152,7 @@
      await context.setOffline(true)
 --- /dev/null
 +++ b/e2e/cpu-attribution-fixture.ts
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,208 @@
 +// Diagnostic-only source-copy fixture. No production code, assertions or timing
 +// behavior changed. Never enable for public forks, shared BrowserServer, or
 +// acceptance timing. Raw Chrome trace args/URLs/script sources are not saved.
@@ -221,7 +221,7 @@
 +    traceProcessRole: Map<number,string>;
 +    traceThreadRole: Map<string,string>;
 +    seen: number; cpuEvents: number; noThreadTicks: number; malformed: number;
-+    dropped: boolean; sampleErrors: number; samples: number;
++    dropped: boolean; localLimitExceeded: boolean; protocolDataLoss: boolean; sampleErrors: number; samples: number;
 +    sampling?: Promise<void>; timer?: ReturnType<typeof setInterval>;
 +    complete: Promise<void>; completeResolve: () => void; began: boolean;
 +    categories: string[]; missingCategories: string[];
@@ -231,7 +231,7 @@
 +let active: { info: TestInfo; state?: TraceState; errors: string[] }|undefined
 +function collect(s: TraceState, events: Event[]) {
 +    for (const e of events) {
-+        if (++s.seen > LIMIT) { s.dropped=true; return }
++        if (++s.seen > LIMIT) { s.dropped=true; s.localLimitExceeded=true; return }
 +        if (!numeric(e.pid)) continue
 +        if (e.ph==='M' && e.name==='process_name') {
 +            s.traceProcessRole.set(e.pid,role(e.args?.name)); continue
@@ -286,24 +286,29 @@
 +    if (!active || active.state || !browser) return
 +    if(tracePoisoned){active.errors.push("previous-trace-incomplete");return}
 +    const current=active
++    let phase='trace-session-create-failed'
 +    try {
 +        const session=await withTimeout(browser.newBrowserCDPSession(),3000)
 +        let resolve!:()=>void
 +        const complete=new Promise<void>(r=>{resolve=r})
 +        const state:TraceState={session,spans:new Map(),stack:new Map(),processes:new Map(),traceProcessRole:new Map(),traceThreadRole:new Map(),
-+            seen:0,cpuEvents:0,noThreadTicks:0,malformed:0,dropped:false,sampleErrors:0,samples:0,complete,completeResolve:resolve,began:false,categories:[],missingCategories:[]}
++            seen:0,cpuEvents:0,noThreadTicks:0,malformed:0,dropped:false,localLimitExceeded:false,protocolDataLoss:false,sampleErrors:0,samples:0,complete,completeResolve:resolve,began:false,categories:[],missingCategories:[]}
 +        current.state=state
 +        session.on('Tracing.dataCollected',r=>collect(state,r.value as Event[]))
-+        session.on('Tracing.tracingComplete',r=>{ if(r.dataLossOccurred!==false)state.dropped=true; state.completeResolve() })
++        session.on('Tracing.tracingComplete',r=>{ if(r.dataLossOccurred!==false){state.dropped=true;state.protocolDataLoss=true}; state.completeResolve() })
++        phase='trace-initial-sample-timeout'
 +        await withTimeout(sample(state,true),3000)
++        phase='trace-get-categories-failed'
 +        const available=await withTimeout(session.send('Tracing.getCategories'),3000)
 +        state.categories=REQUESTED_CATEGORIES.filter(x=>available.categories.includes(x))
 +        state.missingCategories=REQUESTED_CATEGORIES.filter(x=>!available.categories.includes(x))
++        phase='trace-required-categories-missing'
 +        if(!state.categories.includes('toplevel')||!state.categories.includes('devtools.timeline'))throw Error('required tracing categories missing')
++        phase='trace-start-command-failed'
 +        await withTimeout(session.send('Tracing.start',{categories:state.categories.join(','),options:'record-as-much-as-possible',transferMode:'ReportEvents'}),3000)
 +        state.began=true
 +        state.timer=setInterval(()=>void sample(state),300)
-+    } catch {tracePoisoned=true;current.errors.push('trace-start-or-process-sample-failed')}
++    } catch {tracePoisoned=true;current.errors.push(phase)}
 +}
 +async function finish(current:NonNullable<typeof active>) {
 +    const {info,state:s}=current
@@ -312,11 +317,13 @@
 +    if (s) {
 +        if (s.timer) clearInterval(s.timer)
 +        try {await withTimeout(sample(s),3000)} catch {current.errors.push('process-final-sample-timeout')}
++        let endPhase='trace-end-command-failed'
 +        if(s.began)try {
 +            await withTimeout(s.session.send('Tracing.end'),3000)
++            endPhase='trace-end-transfer-incomplete'
 +            await withTimeout(s.complete,8000)
-+        } catch {tracePoisoned=true;current.errors.push('trace-end-incomplete')}
-+        if(!s.began)try{await withTimeout(s.session.send('Tracing.end'),3000)}catch{}
++        } catch {tracePoisoned=true;current.errors.push(endPhase)}
++        if(!s.began)try{await withTimeout(s.session.send('Tracing.end'),3000)}catch{current.errors.push('trace-start-cleanup-failed')}
 +        try {await withTimeout(s.session.detach(),3000)} catch {tracePoisoned=true;current.errors.push('trace-detach-failed')}
 +        const processCPU:Record<string,number>={}
 +        for(const p of s.processes.values())processCPU[p.type]=(processCPU[p.type]??0)+Math.max(0,p.max-p.base)
@@ -332,7 +339,7 @@
 +        Object.assign(report,{validTrace:s.began&&!s.dropped&&!current.errors.length,cpuCoverageComplete:false,
 +            requestedCategories:REQUESTED_CATEGORIES,availableCategories:s.categories,missingCategories:s.missingCategories,
 +            totalTraceEvents:s.seen,eventsWithThreadCPU:s.cpuEvents,eventsMissingThreadCPU:s.noThreadTicks,
-+            truncated:s.dropped,unmatchedTraceEvents:s.malformed,processSamples:s.samples,processSampleErrors:s.sampleErrors,
++            truncated:s.dropped,localLimitExceeded:s.localLimitExceeded,protocolDataLoss:s.protocolDataLoss,unmatchedTraceEvents:s.malformed,processSamples:s.samples,processSampleErrors:s.sampleErrors,
 +            processCPULowerBound:processCPU,attributedThreadCPU:byRole})
 +    } else report.validTrace=false // non-browser or unsupported process; no guessed CPU
 +    console.log('WEFT_CPU_ATTRIBUTION '+JSON.stringify(report))
@@ -356,7 +363,7 @@
 +}) : original
 --- /dev/null
 +++ b/e2e/cpu-attribution-reporter.ts
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,77 @@
 +// Opt-in local diagnostic reporter, invoked explicitly via --reporter.
 +// It retains original test identity/outcome and only sanitized attribution
 +// summaries. No trace args, page content, or arbitrary stdout are exported.
@@ -371,12 +378,13 @@
 +const roles=new Set(['unknown','raster-worker','worker','compositor','renderer','gpu','browser','utility','other-thread'])
 +const phases=new Set(['gc','compile','raster','layout','evaluate','other'])
 +const categories=new Set(['toplevel','devtools.timeline','v8','v8.execute','disabled-by-default-v8.compile','blink','cc','gpu'])
-+const diagnosticErrors=new Set(['previous-trace-incomplete','trace-start-or-process-sample-failed','process-final-sample-timeout',
-+    'trace-end-incomplete','trace-detach-failed','diagnostic-summary-failed'])
++const diagnosticErrors=new Set(['previous-trace-incomplete','trace-session-create-failed','trace-initial-sample-timeout','trace-get-categories-failed',
++    'trace-required-categories-missing','trace-start-command-failed','process-final-sample-timeout','trace-end-command-failed',
++    'trace-end-transfer-incomplete','trace-start-cleanup-failed','trace-detach-failed','diagnostic-summary-failed'])
 +const count=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0
 +function sanitized(parsed:Record<string,unknown>) {
 +    const out:Record<string,unknown>={}
-+    for(const k of ['traceRequested','validTrace','cpuCoverageComplete','truncated'])if(typeof parsed[k]==='boolean')out[k]=parsed[k]
++    for(const k of ['traceRequested','validTrace','cpuCoverageComplete','truncated','localLimitExceeded','protocolDataLoss'])if(typeof parsed[k]==='boolean')out[k]=parsed[k]
 +    for(const k of ['totalTraceEvents','eventsWithThreadCPU','eventsMissingThreadCPU','unmatchedTraceEvents','processSamples','processSampleErrors'])
 +        if(count(parsed[k]))out[k]=parsed[k]
 +    for(const k of ['requestedCategories','availableCategories','missingCategories']){
