@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import {
-    END_MARKER, HEADER_V6, Pen, PenColor, RmDocument, tombstoneItem, writeBlocks,
+    END_MARKER, HEADER_V6, Pen, PenColor, RmDocument, tombstoneItem, writeBlocks, lineBottom, sameLineSamples,
     type Point, type SceneLineItemBlock,
 } from '../src/index'
 
@@ -209,6 +209,76 @@ test('a nonfinite sample makes the whole stroke opaque without affecting the nex
 function deferred(data: Uint8Array) {
     return RmDocument.parse(data, { strictFraming: true, deferPoints: true })
 }
+
+test('sizing and comparing a saved page leaves untouched strokes packed, including empty strokes', () => {
+    const a = { ...point(1), x: -0, y: -83.25 }
+    const b = { ...point(2), y: -34.5 }
+    const bytes = page([a, b, point(200)], []).serialize()
+    const [x, empty] = rows(deferred(bytes)).map(row => row.line!)
+    const [y] = rows(deferred(bytes)).map(row => row.line!)
+    const [plain] = rows(RmDocument.parse(bytes)).map(row => row.line!)
+    expect(lineBottom(empty!)).toBe(-Infinity)
+    expect(lineBottom(x!)).toBe(b.y)
+    expect(sameLineSamples(x!, y!)).toBe(true)
+    expect(sameLineSamples(x!, plain!)).toBe(true)
+    expect(sameLineSamples(plain!, y!)).toBe(true)
+    expect(Object.getOwnPropertyDescriptor(x!, 'points')?.get).toBeDefined()
+    expect(Object.getOwnPropertyDescriptor(y!, 'points')?.get).toBeDefined()
+    x!.points[0]!.x = 0
+    expect(sameLineSamples(x!, y!)).toBe(true)
+    x!.points[0]!.y = 99.25
+    expect(lineBottom(x!)).toBe(99.25)
+    expect(sameLineSamples(y!, x!)).toBe(false)
+    expect(lineBottom(y!)).toBe(-34.5)
+    for (const key of ['x', 'y', 'speed', 'width', 'direction', 'pressure'] as const) {
+        const edited = plain!.points[1]!
+        edited[key] += .25
+        expect(sameLineSamples(plain!, y!)).toBe(false)
+        edited[key] -= .25
+    }
+    // Accessing an old shape may call the same WASM codec again.
+    Object.defineProperty(plain!.points[1]!, 'x', { get() {
+        deferred(bytes).serialize()
+        return b.x
+    } })
+    expect(sameLineSamples(plain!, y!)).toBe(true)
+    expect(Object.getOwnPropertyDescriptor(y!, 'points')?.get).toBeDefined()
+})
+
+test('indexed edits, missing points and a getter exposing the other line cannot hide a change', () => {
+    const bytes = page([point(1), point(2)]).serialize()
+    const read = () => rows(RmDocument.parse(bytes))[0]!.line!
+    const packed = rows(deferred(bytes))[0]!.line!
+    const altered = read()
+    const before = read().points
+    Object.defineProperty(altered.points, Symbol.iterator, { value: () => before[Symbol.iterator]() })
+    altered.points[0]!.x++
+    expect(sameLineSamples(altered, packed)).toBe(false)
+    expect(sameLineSamples(packed, altered)).toBe(false)
+    const sparse = read()
+    Reflect.deleteProperty(sparse.points, 0)
+    expect(sameLineSamples(sparse, read())).toBe(false)
+    expect(sameLineSamples(read(), sparse)).toBe(false)
+    expect(sameLineSamples(sparse, packed)).toBe(false)
+    const other = read()
+    Object.defineProperty(other.points[1]!, 'pressure', { get() {
+        packed.points[0]!.speed = 77
+        return point(2).pressure
+    } })
+    expect(sameLineSamples(other, packed)).toBe(false)
+})
+
+test('a restored older pen with fractional channels differs from its new v2 placement', () => {
+    const source = page([{ ...point(1), speed: 3.75, width: 2.5, pressure: 127.5 }])
+    rows(source)[0]!.version.current = 1
+    const older = rows(deferred(source.serialize()))[0]!.line!
+    const newer = page(older.points)
+    const saved = rows(deferred(newer.serialize()))[0]!.line!
+    expect(sameLineSamples(older, saved)).toBe(false)
+    expect(sameLineSamples(saved, older)).toBe(false)
+    expect(sameLineSamples(saved, rows(RmDocument.parse(newer.serialize()))[0]!.line!)).toBe(true)
+    expect(saved.points[0]).toMatchObject({ speed: 3, width: 2, pressure: 127 })
+})
 
 test('unchanged sample payloads survive different writer fields, source reuse and another codec call', () => {
     const a = Array.from({ length: 1025 }, (_, i) => point(i))

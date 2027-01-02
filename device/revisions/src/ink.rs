@@ -85,7 +85,7 @@ fn pen_payload(data: &mut &[u8], version: u8, native: bool) -> Option<()> {
         return Some(());
     }
     require(version >= 2)?;
-    crate::codec::check_samples(points).ok()
+    crate::codec::check_samples(points).ok().map(drop)
 }
 
 mod native;

@@ -325,9 +325,61 @@ function unpackPoints(v: Float64Array, p: number, count: number) {
 // Require both the original line and property getter. A line can be
 // copied or have 'points' replaced or deleted. Once the array is exposed
 // even a nested point may be changed through an alias, so never reuse it.
-const samples = new WeakMap<Line, { get: () => Point[]; bytes: Uint8Array }>()
+const samples = new WeakMap<Line, { get: () => Point[]; bytes: Uint8Array; bottom: number }>()
 
-function deferSamples(line: Line, bytes: Uint8Array) {
+function unexposed(line: Line) {
+    const data = samples.get(line)
+    return data && Object.getOwnPropertyDescriptor(line, 'points')?.get === data.get ? data : undefined
+}
+
+/** Compare actual display coordinates and channels, including fractional
+ * v1 values. Re-encoding a mutable line as v2 would truncate those values. */
+export function sameLineSamples(a: Line, b: Line): boolean {
+    const left = unexposed(a), right = unexposed(b)
+    if (left && right) {
+        const x = left.bytes, y = right.bytes
+        if (x.length !== y.length || left.bottom !== right.bottom) return false
+        let i = 0
+        while (i < x.length && x[i] === y[i]) i++
+        if (i === x.length) return true
+        // Signed zero can have two different encodings.
+    } else if (left || right) {
+        const raw = (left ?? right)!
+        const points = (left ? b : a).points
+        // A caller-supplied property can recursively run the codec. Do
+        // not hold a view into its scratch memory while reading the array.
+        const v = transfer(raw.bytes, [], api => api.unpack_samples()).numbers.slice()
+        if (points.length !== v[0]) return false
+        let j = 1
+        for (let i = 0; i < v[0]!; i++) {
+            const p = points[i]
+            if (!p || Math.fround(p.x) !== v[j++] || Math.fround(p.y) !== v[j++] ||
+                p.speed !== v[j++] || p.width !== v[j++] || p.direction !== v[j++] || p.pressure !== v[j++]) return false
+        }
+        if (unexposed(left ? a : b) === raw) return j === v.length && points.length === v[0]
+    }
+    const x = a.points, y = b.points
+    const count = x.length
+    if (count !== y.length) return false
+    for (let i = 0; i < count; i++) {
+        const p = x[i], q = y[i]
+        if (!p || !q || Math.fround(p.x) !== Math.fround(q.x) || Math.fround(p.y) !== Math.fround(q.y) ||
+            p.speed !== q.speed || p.width !== q.width || p.direction !== q.direction || p.pressure !== q.pressure) return false
+    }
+    return x.length === count && y.length === count
+}
+
+/** Maximum sample Y, before applying a text anchor. Empty lines cannot
+ * extend a page. An exposed point can be mutated without any notification. */
+export function lineBottom(line: Line) {
+    const data = unexposed(line)
+    if (data) return data.bytes.length ? data.bottom : -Infinity
+    let bottom = -Infinity
+    for (const point of line.points) if (point.y > bottom) bottom = point.y
+    return bottom
+}
+
+function deferSamples(line: Line, bytes: Uint8Array, bottom: number) {
     let points: Point[]
     function expose(value: Point[]) {
         points = value
@@ -353,7 +405,7 @@ function deferSamples(line: Line, bytes: Uint8Array) {
         if (Object.isFrozen(this)) throw new TypeError('Cannot assign to frozen line')
         expose(value)
     }
-    samples.set(line, { get, bytes })
+    samples.set(line, { get, bytes, bottom })
     Object.defineProperty(line, 'points', { enumerable: true, configurable: true, get, set })
 }
 
@@ -459,11 +511,12 @@ class View {
                     const tool = this.n(), color = this.n(), thicknessScale = this.n(), startingLength = this.n()
                     const count = this.n()
                     const raw = count === -1 ? this.bytes() : undefined
+                    const bottom = raw ? this.n() : 0
                     const points = raw ? [] : unpackPoints(this.model.numbers, this.scalar, count)
                     if (!raw) this.scalar += count * 6
                     line = { kind: 'line', tool, color, thicknessScale, startingLength, points,
                         timestamp: this.id(), moveId: this.n() ? this.id() : null }
-                    if (raw) deferSamples(line, raw)
+                    if (raw) deferSamples(line, raw, bottom)
                 }
                 const block: SceneLineItemBlock = { ...fields, type: 'sceneLineItem', line,
                     extraValueData: present ? this.bytes() : EMPTY }
@@ -842,10 +895,11 @@ class Projection {
         this.n(line.color)
         this.n(line.thicknessScale)
         this.n(line.startingLength)
-        const packed = version >= 2 && samples.get(line)
-        if (packed && Object.getOwnPropertyDescriptor(line, 'points')?.get === packed.get) {
+        const packed = version >= 2 && unexposed(line)
+        if (packed) {
             this.n(-1)
             this.bytes(packed.bytes)
+            this.n(packed.bottom)
             return
         }
         const points = line.points

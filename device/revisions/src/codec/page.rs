@@ -105,18 +105,23 @@ impl Fields {
 /// Version 2 has two floats followed by four bounded integer channels.
 /// Preserve the browser reader's distinction between partial and invalid
 /// records even when the caller won't need the individual points.
-pub fn check_samples(bytes: &[u8]) -> Result<()> {
+#[inline]
+pub fn check_samples(bytes: &[u8]) -> Result<f32> {
     if !bytes.len().is_multiple_of(14) {
         return Err(LEFTOVER);
     }
+    let mut bottom = f32::MIN;
     for sample in bytes.chunks_exact(14) {
-        for value in sample[..8].chunks_exact(4) {
-            if !f32::from_le_bytes(value.try_into().unwrap()).is_finite() {
-                return Err(INVALID);
-            }
+        let x = f32::from_le_bytes(sample[..4].try_into().unwrap());
+        let y = f32::from_le_bytes(sample[4..8].try_into().unwrap());
+        if !x.is_finite() || !y.is_finite() {
+            return Err(INVALID);
+        }
+        if y > bottom {
+            bottom = y;
         }
     }
-    Ok(())
+    Ok(bottom)
 }
 
 pub fn unpack_samples(bytes: &[u8], output: &mut Fields) -> Result<()> {
@@ -784,7 +789,12 @@ impl<'a, const READ: bool> Stream<'a, READ> {
                     {
                         s.number(-1.)?;
                         let bytes = s.blob(s.input.len())?;
-                        check_samples(bytes)?;
+                        // Keep the extent alongside the private sample blob.
+                        // It cannot change a file or override its coordinates.
+                        let bottom = f64::from(check_samples(bytes)?);
+                        if s.number(bottom)? != bottom {
+                            return Err(INVALID);
+                        }
                         if !READ {
                             s.output.bytes.extend(bytes);
                         }
