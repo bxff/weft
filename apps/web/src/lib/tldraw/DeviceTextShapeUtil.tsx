@@ -204,6 +204,20 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
                     <HTMLContainer
                         data-weft-column-width-ink={widthInk}
                         data-weft-layout-generation={layoutGen}
+                        onKeyDownCapture={event => {
+                            // Escape can go down on the canvas and up in a text field.
+                            // The canvas then sees a fresh Escape as a held key. Finish
+                            // through onEditEnd, leaving ordinary keys and menus to the SDK.
+                            const editor = this.editor
+                            if (event.key !== 'Escape' || event.repeat || event.nativeEvent.isComposing ||
+                                event.nativeEvent.keyCode === 229 || editor.getRichTextEditor()?.view.composing ||
+                                event.defaultPrevented || editor.wasEventAlreadyHandled(event) ||
+                                !editor.inputs.keys.has('Escape') || editor.menus.getOpenMenus().length ||
+                                editor.getEditingShapeId() !== shape.id) return
+                            event.preventDefault()
+                            editor.markEventAsHandled(event)
+                            editor.complete()
+                        }}
                         style={{
                             width: shape.props.w,
                             height: h,
