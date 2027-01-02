@@ -194,13 +194,27 @@ test('resume reads only uncovered bodies, including a gap before each batch and 
     })
 
 declare global {
-    interface Window { trusted: typeof import('../apps/web/src/lib/trusted-browser') }
+    interface Window {
+        trusted: typeof import('../apps/web/src/lib/trusted-browser')
+        timings: typeof import('../apps/web/src/lib/local-timing')
+        timing: typeof import('../packages/sync-engine/src/local-timing')
+        historyLog: import('../apps/web/src/lib/local-timing').TimingHistory
+        finishTimingRead(): Promise<number>
+    }
+}
+
+async function timedProfile(page: Page) {
+    await setup(page)
+    await page.addScriptTag({ content: `
+        window.timing = ${source('packages/sync-engine/src/local-timing.ts')}({})
+        window.timings = ${source('apps/web/src/lib/local-timing.ts')}({}, () => window.timing)
+        window.trusted = ${source('apps/web/src/lib/trusted-browser.ts')}({}, () => window.timings)
+    ` })
 }
 
 test('stale tabs cannot undo verification progress or regrant offline access after rotation or sign-out',
     async ({ page }) => {
-        await setup(page)
-        await page.addScriptTag({ content: 'window.trusted = ' + source('apps/web/src/lib/trusted-browser.ts') + '({})' })
+        await timedProfile(page)
         const outcome = await page.evaluate(async () => {
             const { browserDevice, cacheAccess, saveRotation, clearBrowserAccess } = window.trusted
             const current = () => true
@@ -223,6 +237,145 @@ test('stale tabs cannot undo verification progress or regrant offline access aft
         expect(outcome).toEqual({ staleStep: false, staleKey: false, staleFinish: false, staleGrant: false,
             staleReport: false, cleared: true, resumable: true, unrelated: true })
     })
+
+test('local timings roll over, survive reload and reject extra fields on both sides of storage', async ({ page }) => {
+    await timedProfile(page)
+    const limit = await page.evaluate(async () => {
+        const { openTimingHistory, timingLimit } = window.timings
+        const history = openTimingHistory()
+        const row = { at: 0, kind: 'draw', result: 'saved', stages: [['storage', 4]], note: 'private' }
+        for (let i = 0; i < timingLimit + 16; i++) {
+            history.record({ ...row, at: i })
+            if (i % 32 === 31) await history.read()
+        }
+        history.record({ ...row, result: 'private' })
+        history.record({ ...row, stages: [['private', 1]] })
+        const { rows } = await history.read()
+        if (rows.length !== timingLimit || rows.some((entry, i) => entry.at !== timingLimit + 15 - i || 'note' in entry))
+            throw Error('Incorrect history ring')
+        history.close()
+        await new Promise<void>((resolve, reject) => {
+            const open = indexedDB.open('weft-local-timing')
+            open.onerror = () => reject(open.error)
+            open.onsuccess = () => {
+                const tx = open.result.transaction('history', 'readwrite')
+                open.result.close()
+                const store = tx.objectStore('history')
+                const all = store.getAll()
+                all.onsuccess = () => {
+                    if (all.result.length !== timingLimit + 1 || JSON.stringify(all.result).includes('private')) return tx.abort()
+                    // Simulate a stale version with a stray field and an invalid entry.
+                    store.put({ ...row, at: 99_999 }, 15)
+                    store.put({ ...row, kind: 'private' }, 14)
+                }
+                tx.oncomplete = () => resolve()
+                tx.onabort = () => reject(Error('Unbounded or unsanitized history'))
+            }
+        })
+        return timingLimit
+    })
+    await timedProfile(page)
+    expect(await page.evaluate(async () => {
+        const history = window.timings.openTimingHistory()
+        const { rows } = await history.read()
+        history.close()
+        return [rows.length, rows[0]?.at, JSON.stringify(rows).includes('private')]
+    })).toEqual([limit - 1, 99_999, false])
+})
+
+test('late operations and a stale tab cannot restore cleared, paused or signed-out history', async ({ page, context }) => {
+    const stale = await context.newPage()
+    for (const tab of [page, stale]) {
+        await timedProfile(tab)
+        await tab.evaluate(async () => {
+            // The durable transaction must protect a tab that missed every notification.
+            Object.defineProperty(window, 'BroadcastChannel', { value: undefined })
+            const owner = await window.trusted.browserDevice('fixture', () => true)
+            window.historyLog = window.timings.openTimingHistory(owner.epoch)
+            await window.historyLog.read()
+        })
+    }
+    const draw = (tab: Page) => tab.evaluate(() => window.timing.startTiming('draw')?.finish('saved', 'storage'))
+    // Halt a real queued batch before it can start a transaction. A clear
+    // from another tab must win even after that batch is allowed to finish.
+    await stale.evaluate(() => new Promise<void>(started => {
+        const estimate = navigator.storage.estimate.bind(navigator.storage)
+        let release: () => void
+        navigator.storage.estimate = () => new Promise(resolve => {
+            release = () => resolve({ quota: 1 << 30, usage: 0 })
+            started()
+        })
+        window.timing.startTiming('draw')?.finish('saved', 'storage')
+        const pending = window.historyLog.read()
+        window.finishTimingRead = async () => {
+            navigator.storage.estimate = estimate
+            release()
+            return (await pending).rows.length
+        }
+    }))
+    await page.evaluate(async () => {
+        const running = window.timing.startTiming('paste')
+        await window.historyLog.clear()
+        running?.finish('saved', 'storage')
+    })
+    expect(await stale.evaluate(() => window.finishTimingRead())).toBe(0)
+    expect((await page.evaluate(() => window.historyLog.read())).rows).toEqual([])
+    await page.evaluate(() => window.historyLog.pause(true))
+    await draw(stale)
+    const paused = await stale.evaluate(() => window.historyLog.read())
+    expect(paused.paused).toBe(true)
+    expect(paused.rows).toEqual([])
+    await page.evaluate(() => window.historyLog.pause(false))
+    await stale.evaluate(() => window.historyLog.read())
+    await draw(stale)
+    expect((await stale.evaluate(() => window.historyLog.read())).rows).toHaveLength(1)
+    await draw(stale)
+    await page.evaluate(async () => {
+        await window.trusted.clearBrowserAccess('fixture')
+        window.historyLog.close()
+        const fresh = await window.trusted.browserDevice('fixture', () => true)
+        window.historyLog = window.timings.openTimingHistory(fresh.epoch)
+        await window.historyLog.read()
+    })
+    await draw(stale)
+    expect(await stale.evaluate(() => window.historyLog.read().then(() => 'opened', () => 'closed'))).toBe('closed')
+    expect((await page.evaluate(() => window.historyLog.read())).rows).toEqual([])
+})
+
+test('timing pressure and failed timing writes leave the local outbox untouched', async ({ page }) => {
+    await timedProfile(page)
+    const result = await page.evaluate(async () => {
+        const history = window.timings.openTimingHistory()
+        await history.read()
+        await window.appendFixture()
+        const before = await window.localLog.pending()
+        const estimate = navigator.storage.estimate.bind(navigator.storage)
+        const put = IDBObjectStore.prototype.put
+        let limited = false, failed = false
+        try {
+            navigator.storage.estimate = async () => ({ quota: 1_000_000, usage: 999_999 })
+            window.timing.startTiming('draw')?.finish('saved', 'storage')
+            const low = await history.read()
+            limited = low.limited && !low.rows.length
+            navigator.storage.estimate = async () => ({ quota: 1 << 30, usage: 0 })
+            IDBObjectStore.prototype.put = function (this: IDBObjectStore, ...args: Parameters<typeof put>) {
+                if (this.name === 'history') throw new DOMException('Full', 'QuotaExceededError')
+                return put.apply(this, args)
+            }
+            window.timing.startTiming('edit')?.finish('saved', 'storage')
+            failed = await history.read().then(() => false, () => true)
+            await window.appendFixture()
+        } finally {
+            IDBObjectStore.prototype.put = put
+            navigator.storage.estimate = estimate
+        }
+        const after = await window.localLog.pending()
+        const { rows } = await history.read()
+        history.close()
+        return { limited, failed, rows: rows.length, count: after.length, retained: JSON.stringify(before[0]) === JSON.stringify(after[0]) }
+    })
+    expect(result).toEqual({ limited: true, failed: true, rows: 0, count: 2, retained: true })
+})
 
 test('a move reuses identical drawing bytes and atomically restores an evicted or damaged object', async ({ page }) => {
     await setup(page)

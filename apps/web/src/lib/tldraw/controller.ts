@@ -4,6 +4,7 @@
  */
 
 import { readViewerInkArgb, paperProMaskColor, supportsPaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
+import { startTiming, type Timing, type TimingKind } from '../../../../../packages/sync-engine/src/local-timing'
 
 import {
     AssetRecordType,
@@ -24,11 +25,13 @@ import {
     type TLInstance,
     type TLAssetId,
     type TLImageShape,
+    type TLRecord,
     type TLShapePartial,
     type Editor,
     type ShapeUtil,
     type TLDrawShape,
     type TLEventInfo,
+    type TLUiEventHandler,
     type TLShape,
     type TLShapeId,
     type TLRichText,
@@ -72,6 +75,9 @@ import {
     Pen,
     PenColor,
     type Line,
+    lineBottom,
+    sameLineSamples,
+    type RmDocument,
     type SceneLineItemBlock,
     type CrdtId,
     type GlyphRange,
@@ -112,7 +118,7 @@ import type { ProjectionFontLoader, ProjectionFontKey } from './projection-fonts
 import { atom, getPointsFromDrawSegments, react } from 'tldraw'
 import { imageCorners, linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
-type InitialInk = [CrdtId, SceneItem][]
+type SceneRows = [CrdtId, SceneItem][]
 
 // A frame callback runs before paint. Start the next store transaction
 // after paint, with a deadline for throttled or hidden tabs.
@@ -134,14 +140,6 @@ function paintItem(item: SceneItem): item is Line | Image | GlyphRange {
 const EMPTY_PHOTO_SRC = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
 type AnchorOffset = { dx: number; dy: number }
 const NO_ANCHOR: AnchorOffset = { dx: 0, dy: 0 }
-
-function shapeAnchor(shape: TLShape): AnchorOffset {
-    const { weftAnchorX, weftAnchorY } = shape.meta
-    return {
-        dx: typeof weftAnchorX === 'number' ? weftAnchorX : 0,
-        dy: typeof weftAnchorY === 'number' ? weftAnchorY : 0,
-    }
-}
 
 // One gesture can update content, opacity and paint order together. Retain
 // the first stroke's metadata until completion and the original edit clocks
@@ -269,14 +267,7 @@ export interface PageGeometry {
 }
 
 function sameNativeLine(a: Line, b: Line): boolean {
-    return a.tool === b.tool && a.color === b.color && a.thicknessScale === b.thicknessScale &&
-        a.points.length === b.points.length && a.points.every((point, i) => {
-            const other = b.points[i]!
-            return Math.fround(point.x) === Math.fround(other.x) &&
-                Math.fround(point.y) === Math.fround(other.y) &&
-                point.width === other.width && point.pressure === other.pressure &&
-                point.speed === other.speed && point.direction === other.direction
-        })
+    return a.tool === b.tool && a.color === b.color && a.thicknessScale === b.thicknessScale && sameLineSamples(a, b)
 }
 
 
@@ -290,9 +281,15 @@ export class StudioController {
     private drawStagePending = false
     private drawSaveFailed = false
     private commitQueued = false
+    private action: Timing
+    private queuedAction: Timing
+    private shortcut: { kind: TimingKind; timing: Timing } | undefined
+    private command: Timing
+    private pasteInput: Timing
+    private cutInput: Timing
     private drainAgain = false
     private readonly heldInputs = new Set<string | number>()
-    private composing = false
+    private composing: EventTarget | null = null
     private placing = 0
     /** Font-not-ready flush retry (see flush). Cancelled on dispose so it
      *  never fires on a disposed controller. */
@@ -306,6 +303,7 @@ export class StudioController {
     private pending = new Map<TLShapeId, ShapeEdit>()
     private readonly orderedInk = new Set<TLShapeId>()
     private browserOrderNeedsRefresh = false
+    private remoteDepth = 0
     private detachedErasePending = false
     private erased = new Map<TLShapeId, { placement: NativePlacement; interrupted?: Gesture | undefined }>()
     private issuedShapeVersions = new Map<string, number>()
@@ -316,6 +314,20 @@ export class StudioController {
     /** Anchor offset (ink units) each rendered ink shape was placed with —
      *  renderInkItems shifts the shape by the DELTA when the text reflows. */
     private inkShapeOff = new Map<string, { dx: number; dy: number }>()
+    // A text reflow translates a stroke. Changing its meta would also tell
+    // tldraw to rebuild the stroke's geometry and paint. Keep the translation
+    // with each immutable record so Undo can still recover its original frame.
+    private readonly anchors = new WeakMap<TLShape, AnchorOffset>()
+
+    private shapeAnchor(shape: TLShape): AnchorOffset {
+        const shifted = this.anchors.get(shape)
+        if (shifted) return shifted
+        const { weftAnchorX, weftAnchorY } = shape.meta
+        return {
+            dx: typeof weftAnchorX === 'number' ? weftAnchorX : 0,
+            dy: typeof weftAnchorY === 'number' ? weftAnchorY : 0,
+        }
+    }
     private disposed = false
     private flushing: Promise<void> | null = null
     private sceneRebuildPending = false
@@ -372,6 +384,7 @@ export class StudioController {
             if (this.session.document.rootTextBlock && !this.session.visibleText) throw Error('Incomplete text preview')
             this.previewPhotos = []
         }
+        this.nativeGuardUnsub = this.guardNativeMarks()
         if (notebook.preview) {
             editor.registerExternalContentHandler('tldraw', null)
             editor.registerExternalContentHandler('files', null)
@@ -402,7 +415,6 @@ export class StudioController {
             return selectedShapeIds === next.selectedShapeIds && erasingShapeIds === next.erasingShapeIds
                 ? next : { ...next, selectedShapeIds, erasingShapeIds }
         })
-        this.nativeGuardUnsub = this.guardNativeMarks()
         // SDK shortcuts also run on window, outside the inert canvas.
         // Keep them off until every shape, binding and font is ready.
         const restoreFocus = editor.getIsFocused()
@@ -424,12 +436,24 @@ export class StudioController {
         this.releaseHistory = guardHistory(editor, this.canvasHistory, (from, richText) => {
             if (this.deviceTextConflict?.richText === from) return
             void this.queueText({ from, richText }).catch(() => {})
-        })
+        }, (before, live) => this.followsText(before, live))
         this.anchorHistoryUnsub = this.editor.sideEffects.registerBeforeChangeHandler(
             'shape', (previous, next, source) => {
-                if (source !== 'user' || !isReplayingHistory(this.editor) || !previous.meta.rmBrush) return next
-                const from = shapeAnchor(next)
-                const to = shapeAnchor(previous)
+                if (!previous.meta.rmBrush) return next
+                if (source !== 'user' || !isReplayingHistory(this.editor)) {
+                    // One SDK transaction can translate, reorder and reparent
+                    // the same record. Its after hook only sees the endpoints.
+                    // Never inherit the current frame into a historical record.
+                    const offset = this.anchors.get(previous)
+                    if (offset && !this.anchors.has(next) && previous.type === 'draw' && next.type === 'draw' &&
+                        previous.meta.weftNativeGeometry === next.meta.weftNativeGeometry &&
+                        previous.meta.weftAnchorX === next.meta.weftAnchorX && previous.meta.weftAnchorY === next.meta.weftAnchorY) {
+                        this.anchors.set(next, offset)
+                    }
+                    return next
+                }
+                const from = this.shapeAnchor(next)
+                const to = this.shapeAnchor(previous)
                 const staleGeometry = previous.meta.weftNativeGeometry !== next.meta.weftNativeGeometry
                 const anchorChanged = from.dx !== to.dx || from.dy !== to.dy
                 const imageSourceChanged = previous.type === 'image' && next.type === 'image' &&
@@ -442,7 +466,7 @@ export class StudioController {
                 // invalidates the old geometry, but local properties like a
                 // lock can still be undone.
                 if (staleGeometry) return this.retainNativeGeometry(previous, next)
-                const updated = anchorChanged ? { ...next, ...this.shiftForAnchor(next, from, to) } : next
+                const updated = anchorChanged ? this.atAnchor(next, from, to) : next
                 if (imageSourceChanged && previous.type === 'image' && updated.type === 'image') {
                     return {
                         ...updated,
@@ -455,6 +479,7 @@ export class StudioController {
         )
         this.storeUnsub = this.editor.store.listen(
             ({ changes }) => {
+                const hadPending = this.pending.size > 0
                 // Discard may roll back a draft, never a later canvas gesture.
                 if (this.textMark && (Object.keys(changes.added).length || Object.keys(changes.removed).length ||
                     Object.keys(changes.updated).some(id => id !== 'shape:device-text'))) this.textMark = undefined
@@ -495,6 +520,13 @@ export class StudioController {
                     }
                 }
                 if (this.pending.size) this.opts.notebook.pendingShapes?.(true)
+                else if (hadPending) {
+                    // Undo restored the last erased native item before a
+                    // write. There will be no flush to balance "Saving…".
+                    this.action = this.queuedAction = undefined
+                    this.drainAgain = false
+                    if (!this.flushing) notebook.pendingShapes?.(false)
+                }
                 this.schedule()
             },
             { scope: 'document', source: 'user' },
@@ -502,14 +534,71 @@ export class StudioController {
         // SDK store listeners deliver changes on the next frame. A single
         // microtask after the transaction can collect the same user history
         // now, for commands from menus, keyboard, clipboard and future tools.
-        const after = (_: unknown, source: string) => {
-            if (source === 'user') this.schedule()
+        let typing: Timing
+        const after = (record: { id: string }, source: string) => {
+            if (source !== 'user') return
+            this.action ??= this.command ?? (typing && record.id === editor.getEditingShapeId() ? typing : undefined)
+            this.command = typing = undefined
+            this.schedule()
         }
         const hooks = editor.sideEffects
+        // The SDK allocates all the keys in a paste before storing its
+        // shapes. Place the roots together, before Undo records their keys.
+        const indices = new WeakMap<TLShape, IndexKey>()
+        const created = (batch: TLRecord[]) => {
+            if (!this.layerOrder || this.remoteDepth || isReplayingHistory(editor)) return
+            const page = editor.getCurrentPageId()
+            const roots = batch.filter((s): s is TLShape => s.typeName === 'shape' && s.parentId === page)
+            // A native duplicate retains its source layer. New marks from
+            // the clipboard, including native ink and images, use the paste layer.
+            if (!roots.length || roots.some(s => s.type === 'device-text' || (s.meta.rmBrush && !this.placing))) return
+            const ids = editor.getSortedChildIdsForParent(page)
+            if (!ids.length) return
+            const last = editor.getShape(ids.at(-1)!)?.index
+            // Explicit placements among existing siblings keep their order.
+            if (!last || roots.some(s => s.index <= last)) return
+            const end = this.layerEnd(ids, this.activeLayer)
+            if (end === ids.length) return
+            const lower = end ? editor.getShape(ids[end - 1]!)?.index : null
+            const upper = editor.getShape(ids[end]!)?.index
+            if (!upper || lower === undefined || (lower && lower >= upper)) return
+            const keys = getIndicesBetween(lower, upper, roots.length)
+            roots.sort((a, b) => a.index < b.index ? -1 : a.index > b.index ? 1 : 0)
+            roots.forEach((shape, i) => indices.set(shape, keys[i]!))
+        }
+        editor.on('created-shapes', created)
         const changes = [
+            hooks.registerBeforeCreateHandler('shape', (shape, source) => {
+                const index = indices.get(shape)
+                if (index && source === 'user') return { ...shape, index }
+                // Undo recreates a deleted pen. Put it at its current text
+                // anchor before the SDK records the position for Redo.
+                const erased = this.erased.get(shape.id)
+                if (!erased || source !== 'user' || !isReplayingHistory(editor)) return shape
+                const offsets = this.anchorOffsetByItem()
+                const view = this.anchorOffCache
+                // Layout can fall back to an earlier view while fonts load.
+                // Its author slots cannot be used with the current document.
+                if (view?.key !== this.layoutKey) return shape
+                const from = this.shapeAnchor(shape)
+                if (!offsets.size && !from.dx && !from.dy) return shape
+                const refs = view.refs ??= new RefResolver(this.session.document)
+                const item = refs.toId(erased.placement.item)
+                if (!item) return shape
+                const to = offsets.get(crdtIdKey(item)) ?? NO_ANCHOR
+                return from.dx === to.dx && from.dy === to.dy ? shape : this.atAnchor(shape, from, to)
+            }),
             hooks.registerAfterCreateHandler('shape', after),
             hooks.registerAfterChangeHandler('shape', (_, next, source) => after(next, source)),
-            hooks.registerAfterDeleteHandler('shape', after),
+            hooks.registerAfterDeleteHandler('shape', (shape, source) => {
+                // The SDK reports Cut after its clipboard promise, even
+                // when a changed selection prevented the actual removal.
+                if (source === 'user') {
+                    this.action ??= this.command ?? this.cutInput
+                    this.cutInput = undefined
+                }
+                after(shape, source)
+            }),
             hooks.registerAfterCreateHandler('binding', after),
             hooks.registerAfterChangeHandler('binding', (_, next, source) => after(next, source)),
             hooks.registerAfterDeleteHandler('binding', after),
@@ -520,7 +609,11 @@ export class StudioController {
         const complete = (info: TLEventInfo) => {
             if (this.disposed) return
             if (info.type === 'keyboard') {
-                if (info.name === 'key_down' && info.code.startsWith('Arrow') && !editor.getEditingShapeId()) {
+                // Cmd+Arrow changes selection and macOS can swallow its
+                // keyup. Mirror the select tool's nudge conditions. An
+                // ordinary repeat after Meta release can start a nudge.
+                if ((info.name === 'key_down' || info.name === 'key_repeat') && info.code.startsWith('Arrow') &&
+                    !info.accelKey && !info.altKey && !editor.inputs.getIsSpacebarPanning() && !editor.getEditingShapeId()) {
                     this.heldInputs.add(info.code)
                 } else if (info.name === 'key_up') release(info.code)
                 return
@@ -545,35 +638,99 @@ export class StudioController {
         // SDK tools own canvas input, including rejecting palms in pen
         // mode. Only a UI control can scrub styles without SDK pointing.
         const press = (e: PointerEvent) => {
+            typing = this.cutInput = this.command = undefined
             if (e.button === 0 && e.target instanceof Element &&
                 e.target.closest('button, [role="radio"], [role="slider"]')) this.heldInputs.add(e.pointerId)
         }
-        const lift = (e: PointerEvent) => release(e.pointerId)
-        const keyUp = (e: KeyboardEvent) => release(e.code)
+        // Middle release is renamed by the SDK and a right pan consumes
+        // its release entirely. Check after dispatch so ignored palms
+        // cannot drain a still-active pen stroke.
+        const before = (info: TLEventInfo) => {
+            if (info.type !== 'pointer' || info.name !== 'pointer_up' ||
+                (info.button !== 1 && info.button !== 2) || !editor.inputs.getIsPointing()) return
+            queueMicrotask(() => {
+                if (this.disposed || editor.inputs.getIsPointing()) return
+                notebook.pointerReleased?.()
+                this.schedule()
+            })
+        }
+        // Start at the terminal input, before the SDK handles it. Record only
+        // the command family. Never keep keys, pointer positions or clipboard data.
+        const lift = (e: PointerEvent) => {
+            if (e.type === 'pointerup' && (e.button === 0 || e.button === 5) && editor.inputs.getIsPointing() &&
+                (!editor.getInstanceState().isPenMode || e.pointerType === 'pen')) {
+                const tool = editor.getCurrentToolId()
+                this.action ??= startTiming(tool === 'eraser' ? 'erase' :
+                    tool === 'draw' || tool === 'highlight' ? 'draw' :
+                    editor.isIn('select.translating') ? 'move' : editor.isIn('select.resizing') ? 'resize' : 'edit')
+            }
+            release(e.pointerId)
+        }
+        const canvasInput = (e: Event) => !editor.getEditingShapeId() && editor.getIsFocused() &&
+            !(e.target instanceof Element && e.target.closest('input, textarea, [contenteditable=true]'))
+        const keyDown = (e: KeyboardEvent) => {
+            this.shortcut = undefined
+            this.command = this.cutInput = typing = undefined
+            if (e.isComposing || !canvasInput(e)) return
+            let kind: TimingKind | undefined
+            if (e.code === 'Backspace' || e.code === 'Delete') kind = 'delete'
+            else if (e.ctrlKey || e.metaKey) {
+                if (e.code === 'KeyZ') kind = e.shiftKey ? 'redo' : 'undo'
+                if (e.code === 'KeyD') kind = 'duplicate'
+            }
+            if (kind) this.shortcut = { kind, timing: startTiming(kind) }
+        }
+        const keyUp = (e: KeyboardEvent) => {
+            this.shortcut = undefined
+            if (this.heldInputs.has(e.code)) this.action ??= startTiming('move')
+            release(e.code)
+        }
         const blur = () => {
             if (!this.heldInputs.size) return
+            if ([...this.heldInputs].some(key => typeof key === 'string')) this.action ??= startTiming('move')
             this.heldInputs.clear()
             this.schedule()
         }
-        const compositionStart = (e: CompositionEvent) => {
-            if (root.contains(e.target as Node)) this.composing = true
-        }
-        const compositionEnd = () => {
-            if (!this.composing) return
-            this.composing = false
+        const compositionEnd = (e: CompositionEvent) => {
+            if (!this.composing || e.target !== this.composing) return
+            this.composing = null
+            if (e.data) this.action ??= startTiming('text')
             this.schedule()
         }
+        editor.on('before-event', before)
         editor.on('event', complete)
         const abort = new AbortController()
         const capture = { capture: true, signal: abort.signal }
         root.addEventListener('pointerdown', press, capture)
+        root.addEventListener('beforeinput', e => {
+            if (!e.isComposing && editor.getEditingShapeId()) typing = startTiming('text')
+        }, capture)
+        // Clipboard and keyboard shortcuts can originate on the document
+        // body. A delayed clipboard read must retain its own input time.
+        win.addEventListener('keydown', keyDown, capture)
+        win.addEventListener('cut', e => {
+            if (canvasInput(e)) this.cutInput = startTiming('cut')
+        }, capture)
+        win.addEventListener('paste', e => {
+            // Paste and Match Style creates its shape synchronously in
+            // the event handler. Other pastes wait for clipboard decoding.
+            if (canvasInput(e)) this.command = this.pasteInput = startTiming('paste')
+        }, capture)
+        win.addEventListener('paste', () => { this.command = undefined }, { signal: abort.signal })
         win.addEventListener('pointerup', lift, capture)
         win.addEventListener('pointercancel', lift, capture)
         win.addEventListener('keyup', keyUp, capture)
         win.addEventListener('blur', blur, { signal: abort.signal })
-        win.addEventListener('compositionstart', compositionStart, capture)
-        win.addEventListener('compositionend', compositionEnd, capture)
+        root.addEventListener('compositionstart', e => {
+            // Follow the actual editing element even if it is detached.
+            // A different input's compositionend cannot confirm this draft.
+            if (!(e.target instanceof HTMLElement)) return
+            this.composing = e.target
+            e.target.addEventListener('compositionend', compositionEnd, { ...capture, once: true })
+        }, capture)
         this.completionUnsub = () => {
+            editor.off('created-shapes', created)
+            editor.off('before-event', before)
             editor.off('event', complete)
             for (const remove of changes) remove()
             abort.abort()
@@ -583,6 +740,23 @@ export class StudioController {
         if (this.disposed || !notebook.current()) return false
         if (restoreFocus) editor.focus({ focusContainer: false })
         return true
+    }
+
+    // These SDK actions synchronously change the store after reporting
+    // their name. Only a real user mutation claims the timing. A disabled
+    // shortcut, selection-only Undo or guarded replay must leave none.
+    readonly onUiEvent: TLUiEventHandler = (name, data) => {
+        if (name === 'cut') this.cutInput = undefined
+        const kind = name === 'duplicate-shapes' ? 'duplicate' : name === 'delete-shapes' ? 'delete'
+            : name === 'undo' ? 'undo' : name === 'redo' ? 'redo' : undefined
+        if (!kind || this.disposed) return
+        const timing = data.source === 'kbd' && this.shortcut?.kind === kind
+            ? this.shortcut.timing : startTiming(kind)
+        this.shortcut = undefined
+        this.command = timing
+        if (timing) queueMicrotask(() => {
+            if (this.command === timing) this.command = undefined
+        })
     }
 
     private hasOnlyFreshCompletedDraws(): boolean {
@@ -600,7 +774,9 @@ export class StudioController {
      *  leaks into the source:'user' listener as a fake local edit). Source is
      *  recorded at write time, so this holds regardless of delivery timing. */
     private remote(fn: () => void): void {
-        this.editor.store.mergeRemoteChanges(fn)
+        this.remoteDepth++
+        try { this.editor.store.mergeRemoteChanges(fn) }
+        finally { this.remoteDepth-- }
     }
 
     /** A readable detached shape displays its actual surviving native ink.
@@ -627,14 +803,24 @@ export class StudioController {
         return faces.every(Boolean)
     }
 
-    private missingProjectionFonts(): Set<ProjectionFontKey> {
+    private missingProjectionFonts(editorLoads?: Set<Promise<void>>): Set<ProjectionFontKey> {
         const missing = new Set<ProjectionFontKey>()
         for (const [id, edit] of this.pending) {
             if (edit.kind !== 'overlay' || edit.projection === 'drawing' || edit.projection === 'metadata') continue
             const shape = this.editor.getShape(id)
             if (!shape) continue
+            let label = false
             for (const key of projectionKeys(shape)) {
+                label = true
                 if (!this.fonts.get(key)) missing.add(key)
+            }
+            // Installing the outline font alone leaves tldraw's first
+            // measurement cached at the fallback width. Let the SDK finish
+            // loading the faces of these labels before reading their boxes.
+            if (label && editorLoads) {
+                for (const face of this.editor.fonts.getShapeFontFaces(shape)) {
+                    editorLoads.add(this.editor.fonts.ensureFontIsLoaded(face))
+                }
             }
         }
         return missing
@@ -762,8 +948,18 @@ export class StudioController {
         return new Set(shapes.map(s => s.shapeId))
     }
 
+    /** A background paper-size refresh can wait for the journal. Explicit
+     * camera commands still read the draft immediately. */
+    pollPageGeometry() {
+        if (!this.session.applyingDraft) return this.getPageGeometry()
+    }
+
     /** Page rect derived from the native paper size and visible content. */
     getPageGeometry(): PageGeometry {
+        const key = this.layoutKey
+        // The paper or PDF zoom can change without an edit. Cache just the
+        // measured content extent and apply the current paper settings below.
+        if (this.contentBottom?.key === key) return this.paperGeometry(this.contentBottom.y)
         let maxY = -Infinity
         // Use the rendered anchor positions when extending the bottom of the page.
         const anchorOff = this.anchorOffsetByItem()
@@ -777,9 +973,8 @@ export class StudioController {
             } else if (block.type === 'sceneLineItem' && block.deletedLength === 0 && block.line) {
                 const off = anchorOff.get(crdtIdKey(block.itemId))
                 const dy = off?.dy ?? 0
-                for (const p of block.line.points) {
-                    if (p.y + dy > maxY) maxY = p.y + dy
-                }
+                const y = lineBottom(block.line) + dy
+                if (y > maxY) maxY = y
             } else if (
                 block.type === 'sceneImageItem' &&
                 block.deletedLength === 0 &&
@@ -794,23 +989,17 @@ export class StudioController {
                 }
             }
         }
-        // the typed-text column's bottom is content too: a long text page with
-        // little ink must still grow past its last line. Cached per doc
-        // reference: this runs on a 2s poll, and a full canvas layout per
-        // tick stalls pointer interactions on text-heavy pages.
+        // A long text page must grow past its last line even with little ink.
         try {
-            const cacheKey = `${this.session.viewKey}|f${this.layoutGen}`
-            if (this.textBottomCache?.key !== cacheKey) {
-                const text = this.session.visibleText
-                let bottom = -Infinity
-                if (text) {
-                    const paragraphs = linearizeRootText(text)
-                    const layout = layoutText(paragraphs, text.width, canvasMeasure())
-                    bottom = text.posY + layout.bottomInk
-                }
-                this.textBottomCache = { key: cacheKey, bottom }
+            const text = this.session.visibleText
+            if (text) {
+                const paragraphs = linearizeRootText(text)
+                const layout = layoutText(paragraphs, text.width, canvasMeasure())
+                maxY = Math.max(maxY, text.posY + layout.bottomInk)
             }
-            if (this.textBottomCache.bottom > maxY) maxY = this.textBottomCache.bottom
+            // A transient layout failure can reuse earlier offsets. Retry
+            // that measurement on the next read instead of freezing it.
+            if (this.anchorOffCache?.key === key) this.contentBottom = { key, y: maxY }
         } catch {
             // no DOM (tests) or layout failure: ink/image extents stand alone
         }
@@ -854,7 +1043,7 @@ export class StudioController {
 
     // ----- initial render -----
 
-    private renderInitial(prepared?: InitialInk): void {
+    private renderInitial(prepared?: SceneRows): void {
         this.remote(() => this.editor.run(() => this.renderSceneShapes(undefined, undefined, prepared),
             { history: 'ignore', ignoreShapeLock: true }))
     }
@@ -862,7 +1051,7 @@ export class StudioController {
     // The opening surface stays inert until start finishes. Stage only a
     // complete, ungrouped native line stack in an empty SDK page. Use the
     // same remote, history-free creation path and bind only actual inserts.
-    private async stageInitialInk(): Promise<InitialInk | undefined> {
+    private async stageInitialInk(): Promise<SceneRows | undefined> {
         const doc = this.session.document
         if (this.editor.getCurrentPageShapeIds().size || this.session.currentOverlay.shapes.some(s => s.kind === 'group') ||
             doc.layers().some(layer => !layer.visible)) return
@@ -909,7 +1098,7 @@ export class StudioController {
         if (loaded.every((r) => r.status === 'rejected')) return
         // A missing optional face must not suppress reflow for the ones that did load.
         if (this.disposed || !this.session || !this.opts.notebook.current()) return
-        if (!this.session.document.tree().rootText) return // nothing to re-lay out
+        if (!this.session.document.rootTextBlock) return // nothing to re-lay out
         this.layoutGen++
         this.requestSceneRebuild()
     }
@@ -928,7 +1117,6 @@ export class StudioController {
         if (this.pending.size > 0) return false
         this.sceneRebuildPending = false
         this.refreshTextLayout()
-        this.syncDeviceTextShape()
         return true
     }
 
@@ -1023,7 +1211,7 @@ export class StudioController {
 
     /** Create the ink + overlay shapes for the current session state. Caller
      *  owns the remote() wrapper (so it composes inside onPatch). */
-    private renderSceneShapes(unreadable = this.unreadableShapes(), loose?: Set<string>, prepared?: InitialInk): void {
+    private renderSceneShapes(unreadable = this.unreadableShapes(), loose?: Set<string>, prepared?: SceneRows): void {
         if (this.previewPhotos && unreadable.size) throw Error('Incomplete shape preview')
         const _t = performance.now()
         const _lap = (l: string) =>
@@ -1179,7 +1367,7 @@ export class StudioController {
     /** Native sequence order, including pen marks, highlights and photos, is authoritative.
      * A received revision only changes the SDK display. It cannot emit another
      * journal operation or replace a user's still-pending placement. */
-    private applyBrowserOrder(prepared?: InitialInk): void {
+    private applyBrowserOrder(prepared?: SceneRows): void {
         this.browserOrderNeedsRefresh = this.pending.size > 0
         if (this.browserOrderNeedsRefresh) return
         const doc = this.session.document
@@ -1217,16 +1405,17 @@ export class StudioController {
      * tablet ink is never move-projected, so raw stored coordinates are
      * untouched on write.
      */
-    private anchorOffCache: { key: string; map: Map<string, { dx: number; dy: number }> } | null =
-        null
-    private textBottomCache: { key: string; bottom: number } | null = null
+    private anchorOffCache: { key: string; map: Map<string, AnchorOffset>; refs?: RefResolver } | null = null
+    private contentBottom?: { key: string; y: number }
     /** Bumped when the text layout environment changes (device fonts settle),
      *  so view-keyed caches recompute with the real metrics. */
     private layoutGen = 0
     private pendingAnchorReflow = false
 
+    private get layoutKey() { return `${this.session.viewKey}|f${this.layoutGen}` }
+
     private anchorOffsetByItem(): Map<string, { dx: number; dy: number }> {
-        const cacheKey = `${this.session.viewKey}|f${this.layoutGen}`
+        const cacheKey = this.layoutKey
         const cached = this.anchorOffCache
         if (cached && cached.key === cacheKey) return cached.map
         const out = new Map<string, { dx: number; dy: number }>()
@@ -1300,10 +1489,9 @@ export class StudioController {
         textZIndex?: number
     } | undefined {
         if (!this.session || this.disposed) return
-        const keys = new Map([...this.inkShapes].map(([key, id]) => [id, key]))
-        const document = this.session.document
-        const colors = this.nativeColors(document)
-        const strokes: PaintStroke[] = []
+        const keys = new Map<TLShapeId, string>()
+        for (const [key, id] of this.inkShapes) keys.set(id, key)
+        const candidates: TLDrawShape[] = []
         let aboveInk = false
         let textBelow = false
         let firstInk: TLShapeId | undefined
@@ -1331,9 +1519,20 @@ export class StudioController {
             }
             if (aboveInk || shape.type !== 'draw' || !isPageId(shape.parentId) || shape.opacity !== 1 ||
                 shape.rotation || shape.props.scaleX !== 1 || shape.props.scaleY !== 1 || shape.props.scale !== 1) return
-            const argb = colors.get(key)
-            if (!supportsPaperProInk(line.tool, line.color, argb)) return
             firstInk ??= shape.id
+            candidates.push(shape)
+        }
+        // A single interleaved object can rule out a combined ink layer.
+        // Establish that before materializing a pending document, resolving
+        // colors or translating the points of earlier strokes.
+        if (withTextPaint && !textBelow) return
+        const colors = candidates.length ? this.nativeColors(this.session.document) : undefined
+        const strokes: PaintStroke[] = []
+        for (const shape of candidates) {
+            const key = keys.get(shape.id)!
+            const line = this.inkLineSources.get(key)!
+            const argb = colors?.get(key)
+            if (!supportsPaperProInk(line.tool, line.color, argb)) return
             let origin = this.nativePaintBounds.get(line)
             if (!origin) {
                 origin = { x: Infinity, y: Infinity }
@@ -1358,7 +1557,6 @@ export class StudioController {
             strokes.push({ line: placed, argb, source: line })
         }
         if (withTextPaint) {
-            if (!textBelow) return
             const text = this.editor.getRenderingShapes().find(shape => shape.id === 'shape:device-text')
             if (!text) return
             return { strokes, textZIndex: text.index }
@@ -1409,7 +1607,8 @@ export class StudioController {
 
     private retainNativeGeometry(previous: TLShape, next: TLShape): TLShape {
         const { x, y, rotation, parentId } = previous
-        const { rmBrush, weftAnchorX, weftAnchorY, weftNativeGeometry } = previous.meta
+        const { rmBrush, weftNativeGeometry } = previous.meta
+        const { dx: weftAnchorX, dy: weftAnchorY } = this.shapeAnchor(previous)
         const geometry = { x, y, rotation, parentId, ...(parentId !== next.parentId && { index: previous.index }) }
         const meta = { ...next.meta, rmBrush, weftAnchorX, weftAnchorY, weftNativeGeometry }
         if (previous.type === 'draw' && next.type === 'draw') {
@@ -1428,6 +1627,25 @@ export class StudioController {
         return next
     }
 
+    // An unrelated paragraph can move a restored pen between Undo and
+    // Redo. Accept only the translation produced by that change of anchor.
+    private followsText(before: TLShape, live: TLShape) {
+        if (!before.meta.rmBrush || before.meta.rmBrush !== live.meta.rmBrush ||
+            before.meta.weftNativeGeometry !== live.meta.weftNativeGeometry) return false
+        const from = this.shapeAnchor(before)
+        const to = this.shapeAnchor(live)
+        if (from.dx === to.dx && from.dy === to.dy) return false
+        const { x, y } = this.shiftForAnchor(before, from, to)
+        return Math.abs(live.x - x) < 1e-9 && Math.abs(live.y - y) < 1e-9
+    }
+
+    private atAnchor(shape: TLShape, from: AnchorOffset, to: AnchorOffset) {
+        return {
+            ...shape, ...this.shiftForAnchor(shape, from, to),
+            meta: { ...shape.meta, weftAnchorX: to.dx, weftAnchorY: to.dy },
+        }
+    }
+
     private shiftForAnchor(shape: TLShape, from: AnchorOffset, to: AnchorOffset) {
         const dx = (to.dx - from.dx) * RM_SCALE
         const dy = (to.dy - from.dy) * RM_SCALE
@@ -1437,14 +1655,13 @@ export class StudioController {
         return {
             x: shape.x + (inverse ? inverse.a * dx + inverse.c * dy : dx),
             y: shape.y + (inverse ? inverse.b * dx + inverse.d * dy : dy),
-            meta: { ...shape.meta, weftAnchorX: to.dx, weftAnchorY: to.dy },
         }
     }
 
     private readonly insertingPhotos = new Set<string>()
 
     private renderInkItems(
-        excluded: Set<string>, localPhoto?: string, grouped?: ReturnType<typeof canvasGroups>['ink'], initial?: InitialInk,
+        excluded: Set<string>, localPhoto?: string, grouped?: ReturnType<typeof canvasGroups>['ink'], initial?: SceneRows,
     ): void {
         const _t = performance.now()
         const doc = this.session.document
@@ -1648,7 +1865,10 @@ export class StudioController {
             })
             for (const { key, offset, change } of moves) {
                 const shape = this.editor.getShape(change.id)
-                if (shape && shape.meta.weftAnchorX === offset.dx && shape.meta.weftAnchorY === offset.dy) {
+                if (shape?.type === 'draw' && !change.meta && shape.x === change.x && shape.y === change.y) {
+                    this.anchors.set(shape, offset)
+                    this.inkShapeOff.set(key, offset)
+                } else if (change.meta && shape && shape.meta.weftAnchorX === offset.dx && shape.meta.weftAnchorY === offset.dy) {
                     this.inkShapeOff.set(key, offset)
                 }
             }
@@ -1936,7 +2156,7 @@ export class StudioController {
     }
 
     private inputPending(): boolean {
-        return this.composing || this.placing > 0 || this.heldInputs.size > 0 || this.editor.inputs.getIsPointing()
+        return !!this.composing || this.placing > 0 || this.heldInputs.size > 0 || this.editor.inputs.getIsPointing()
     }
 
     private schedule(): void {
@@ -1949,12 +2169,20 @@ export class StudioController {
             } finally {
                 this.commitQueued = false
             }
-            if (!this.pending.size && !this.pendingAnchorReflow) return
+            if (!this.pending.size && !this.pendingAnchorReflow) {
+                this.action = undefined
+                return
+            }
             if ([...this.pending.values()].some(edit =>
                 edit.kind === 'overlay' && edit.projection === 'drawing')) return
             // Every new edit is already in pending. One follow-up drain
             // is enough, even when a slow local commit spans many inputs.
-            if (this.flushing) this.drainAgain = true
+            if (this.flushing) {
+                this.action?.end('input')
+                this.queuedAction ??= this.action ?? startTiming('edit')
+                this.action = undefined
+                this.drainAgain = true
+            }
             else void this.flush().catch(() => {})
         })
     }
@@ -1975,13 +2203,13 @@ export class StudioController {
         return work
     }
 
-    private async applyLocal(ops: LocalOp[], render?: () => void): Promise<void> {
+    private async applyLocal(ops: LocalOp[], render?: () => void, timing?: Timing): Promise<void> {
         if (this.disposed || this.opts.notebook.preview) return
         const failure = this.saveFailure
         try {
             await this.session.apply(ops, () => {
                 if (!this.disposed) render?.()
-            })
+            }, timing)
         } catch (error) {
             if (!this.disposed) {
                 this.saveFailure = Symbol()
@@ -2137,9 +2365,10 @@ export class StudioController {
         // save task. Keep the original insertion attached to an undoable
         // delete before detaching the batch, including after a font load.
         if (!stageDraw) this.editor.store._flushHistory()
-        const missing = this.missingProjectionFonts()
-        if (missing.size) {
-            await Promise.all([...missing].map(key => this.ensureFont(key)))
+        const editorLoads = new Set<Promise<void>>()
+        const missing = this.missingProjectionFonts(editorLoads)
+        if (missing.size || editorLoads.size) {
+            await Promise.all([...editorLoads, ...[...missing].map(key => this.ensureFont(key))])
             if (this.disposed) return
             if (!stageDraw) this.editor.store._flushHistory()
         }
@@ -2154,6 +2383,9 @@ export class StudioController {
         // enter a fresh queue. Deferred edits keep all their fields.
         const batch = this.pending
         this.pending = new Map()
+        const timing = this.queuedAction ?? this.action ?? startTiming('edit')
+        timing?.end(this.queuedAction ? 'schedule' : 'input')
+        this.queuedAction = this.action = undefined
         const overlay = new Map<TLShapeId, OverlayEdit>()
         const replacements = new Map<TLShapeId, NativeReplacement>()
         const inkMoves = new Map<TLShapeId, InkGesture>()
@@ -2184,7 +2416,7 @@ export class StudioController {
         }
         const transforms = this.projectInkTransforms(ops, inkMoves, replacements)
         for (const id of this.projectionOrder(replacements)) ops.push(replacements.get(id)!)
-        const detachedErase = deleting && this.inkShapes.size > 0 && this.eraseNative(batch, ops)
+        const detachedErase = deleting && this.eraseNative(batch, ops)
         const projected: string[] = []
         let orders: Map<string, OverlayShape> | undefined
         for (const shapeId of this.projectionOrder(overlay)) {
@@ -2223,13 +2455,14 @@ export class StudioController {
 
         const orderChanged = this.capturePaintOrder(ops, replacements, transforms, ordered)
         if (ops.length && !this.disposed) {
+            timing?.end('project')
             await this.applyLocal(ops, () => {
                 if (this.disposed) return
                 // The session now owns this batch, including on a failed
                 // commit. A preview during planning cannot consume the flag.
                 if (detachedErase) this.detachedErasePending = true
                 if (transforms.length) this.rebindTransformedInk(transforms)
-                if (replacements.size) this.rebindNative(replacements)
+                const prepared = replacements.size ? this.rebindNative(replacements) : undefined
                 for (const id of projected) this.projectedShapeIds.add(id)
                 const accepted = this.session.currentOverlay
                 // Collect only the submitted shapes. A missing shape may have
@@ -2265,9 +2498,11 @@ export class StudioController {
                     }
                 }
                 if (orderChanged || this.browserOrderNeedsRefresh) {
-                    this.remote(() => this.applyBrowserOrder())
+                    this.remote(() => this.applyBrowserOrder(
+                        !wonByPeer && prepared && prepared.doc === this.session.document ? prepared.rows : undefined,
+                    ))
                 }
-            })
+            }, timing)
         }
         if (!this.disposed && !this.pending.size && !this.session.pendingCount) await this.opts.notebook.pendingText?.('')
         if (!this.disposed) this.applyDeferredOpacity(overlay)
@@ -2296,6 +2531,14 @@ export class StudioController {
     /** A tombstone no longer carries a value. Keep the original samples
      * or placement for Undo on this canvas. */
     private eraseNative(batch: ReadonlyMap<TLShapeId, ShapeEdit>, ops: LocalOp[]): boolean {
+        // A batch can remove both editable shapes and independent tablet
+        // marks. Only the latter need the ordered scene. A binding alone
+        // cannot prove a mark is still visible or supply its Undo samples.
+        const removed = new Map<string, TLShapeId>()
+        for (const [key, shape] of this.inkShapes) {
+            if (batch.get(shape)?.kind === 'delete' && !this.detachedShapes.has(shape)) removed.set(key, shape)
+        }
+        if (!removed.size) return false
         let detached = false
         const doc = this.session.document
         const resolver = new RefResolver(doc)
@@ -2304,9 +2547,10 @@ export class StudioController {
             const item = resolver.toRef(id)
             if (!item) continue
             const key = itemRefKey(item)
-            const shape = this.inkShapes.get(key)
+            const shape = removed.get(key)
             const edit = shape && batch.get(shape)
-            if (!shape || edit?.kind !== 'delete' || this.detachedShapes.has(shape)) continue
+            if (!shape || edit?.kind !== 'delete') continue
+            removed.delete(key)
             detached ||= this.detachedInk.has(shape)
             this.erased.set(shape, {
                 placement: { type: 'restore-ink', source, item, argb: this.nativeColors(doc).get(key) },
@@ -2585,7 +2829,7 @@ export class StudioController {
                     () => (positions ?? this.rootTextPositions()).map(p => p.key))
                 if (edit) stage({ type: 'edit-root-text', ...edit })
             }
-            this.stageDeviceFormatting(requireTextLayout(this.session.document), lines, stage)
+            this.stageDeviceFormatting(this.session.textForFormatting(), lines, stage)
             return false
         }).catch((error: unknown) => {
             // The session already rolled back this draft's staged operations.
@@ -2796,8 +3040,30 @@ export class StudioController {
     }
 
     private hasHiddenLayers = false
-    private multiLayer = false
+    private layerOrder?: { layers: Map<string, number>; ink: Map<TLShapeId, number> }
     private readonly overlayLayers = new Map<string, LayerRef>()
+
+    // The tablet appends within a layer. Keep the unchanged upper layers
+    // above that insertion in tldraw too. Stop at any unknown sibling.
+    private layerEnd(ids: readonly TLShapeId[], layer?: LayerRef | null): number {
+        const order = this.layerOrder
+        if (!order) return ids.length
+        const active = layer ? order.layers.get(layerKey(layer)) : 0
+        if (active === undefined) return ids.length
+        const higher = (id: TLShapeId): boolean => {
+            const ref = this.overlayLayers.get(id)
+            const rank = ref ? order.layers.get(layerKey(ref)) : order.ink.get(id)
+            if (rank !== undefined) return rank > active
+            // A browser group has no native paint of its own. A mixed
+            // group can contain an active-layer mark, so test every child.
+            const children = this.editor.getSortedChildIdsForParent(id)
+            return !!children.length && children.every(higher)
+        }
+        for (let i = ids.length - 1; i >= 0; i--) {
+            if (!higher(ids[i]!)) return i + 1
+        }
+        return 0
+    }
     private readonly hiddenShapes = atom<ReadonlySet<TLShapeId>>('Hidden notebook shapes', new Set())
 
     isLayerHidden(id: TLShapeId): boolean {
@@ -2810,6 +3076,12 @@ export class StudioController {
         const effects = this.editor.sideEffects
         const change = effects.registerBeforeChangeHandler('shape', (before, after, source) => {
             if (source !== 'user') return after
+            // The SDK can move a bound arrow back inside a flattened
+            // native group while applying our authoritative paint order.
+            // Its synchronous follow-up is attributed to the user. Keep
+            // only that index correction out of the store and history.
+            if (this.remoteDepth && after.type === 'arrow' && before.index !== after.index &&
+                isEqual({ ...before, index: after.index }, after)) return before
             if (before.meta.weftReadOnlyNative === true) return before
             // Reject the entire crop gesture, including its position shift.
             if (before.meta.rmBrush === 'rm-image' && after.type === 'image' && after.props.crop) return before
@@ -2875,16 +3147,18 @@ export class StudioController {
             }
         }
         this.hasHiddenLayers = layers.some(layer => !layer.visible)
-        this.multiLayer = layers.length > 1
+        this.layerOrder = layers.length > 1 ? { layers: new Map(), ink: new Map() } : undefined
         if (!this.hasHiddenLayers && layers.length < 2) {
             this.overlayLayers.clear()
             return this.setHiddenShapes(new Set())
         }
         // Resolve each native group to its containing layer once for the page.
         const resolver = new RefResolver(doc)
-        const owners = new Map(layers.map(layer => [crdtIdKey(layer.nodeId), {
-            ref: resolver.toLayerRef(layer.nodeId), visible: layer.visible,
-        }]))
+        const owners = new Map(layers.map((layer, rank) => {
+            const ref = resolver.toLayerRef(layer.nodeId)
+            if (ref) this.layerOrder?.layers.set(layerKey(ref), rank)
+            return [crdtIdKey(layer.nodeId), { ref, visible: layer.visible, rank }]
+        }))
         // Only new drawings follow the active layer. Keep the user's
         // selection unless it is hidden and another layer can accept ink.
         if (this.hasHiddenLayers) {
@@ -2926,7 +3200,10 @@ export class StudioController {
         const masked = new Set<TLShapeId>()
         const layerOf = (key: string) => owners.get(parentOf.get(key) ?? '')
         for (const [key, id] of this.inkShapes) {
-            if (layerOf(key)?.visible === false) masked.add(id)
+            const owner = layerOf(key)
+            if (!owner) continue
+            if (!owner.visible) masked.add(id)
+            this.layerOrder?.ink.set(id, owner.rank)
         }
         // An overlay edit can replace all of its native parts together.
         for (const shape of this.session.currentOverlay.shapes) {
@@ -2985,17 +3262,20 @@ export class StudioController {
         this.pageChoice.get()?.finish()
     }
 
-    paste(input: CanvasPaste | TLTldrawExternalContent) {
-        if (input.type !== 'files' || !hasNativePage(input.files)) return this.trackCommand(this.pasteContent(input))
+    paste(input: CanvasPaste | TLTldrawExternalContent, nativeEvent = false) {
+        const timing = (nativeEvent ? this.pasteInput : undefined) ?? startTiming('paste')
+        if (this.command === timing) this.command = undefined
+        this.pasteInput = undefined
+        if (input.type !== 'files' || !hasNativePage(input.files)) return this.trackCommand(this.pasteContent(input, timing))
         if (this.readingPage) {
             this.pasteNotice?.('Finish the current page paste first.')
             return Promise.resolve()
         }
         this.readingPage = new AbortController()
-        return this.trackCommand(this.pasteContent(input, this.readingPage.signal).finally(() => { this.readingPage = undefined }))
+        return this.trackCommand(this.pasteContent(input, timing, this.readingPage.signal).finally(() => { this.readingPage = undefined }))
     }
 
-    private async pasteContent(input: CanvasPaste | TLTldrawExternalContent, signal?: AbortSignal): Promise<void> {
+    private async pasteContent(input: CanvasPaste | TLTldrawExternalContent, timing: Timing, signal?: AbortSignal): Promise<void> {
         const { notebook } = this.opts
         const editor = this.editor
         const current = () => !this.disposed && !signal?.aborted && notebook.current() && !editor.getIsReadonly()
@@ -3105,7 +3385,9 @@ export class StudioController {
                     throw new CanvasPasteError('A photo can’t be saved at this position. The page was not pasted.')
             }
             if ('notice' in prepared && prepared.notice) this.pasteNotice?.(prepared.notice)
+            this.action ??= timing
         } catch (error) {
+            timing?.finish(current() ? 'failed' : 'cancelled', 'input')
             if (!current()) return
             if (pageMark) editor.bailToMark(pageMark)
             else if (images.length) editor.deleteAssets(images.map(image => image.asset.id))
@@ -3161,6 +3443,7 @@ export class StudioController {
             if (hasNativePage(content.files)) return this.paste(content)
             const file = content.files.find((f) => /^image\/(png|jpeg)$/.test(f.type))
             if (!file || this.disposed) return Promise.resolve()
+            const timing = startTiming('image')
             const center = content.point ?? this.editor.getViewportPageBounds().center
             const { x, y } = center
             const target = this.listLayers().find((layer) => layer.active)
@@ -3201,7 +3484,8 @@ export class StudioController {
                 }
                 this.insertingPhotos.add(filename)
                 try {
-                    await this.session.insertJournalImage(placement, bytes)
+                    timing?.end('input')
+                    await this.session.insertJournalImage(placement, bytes, timing)
                     if (ownerIsCurrent()) {
                         this.renderInkItems(this.ownedItemKeys(), filename)
                         if (this.hasHiddenLayers) this.applyLayerVisibility()
@@ -3211,6 +3495,7 @@ export class StudioController {
                 }
             }
             return this.trackCommand(insert()).catch(() => {
+                timing?.finish('failed', 'input')
                 if (!this.disposed) this.opts.notebook.status({ error: 'Couldn’t add this image. Paste or drop it again to retry.' })
             })
         })
@@ -3238,7 +3523,7 @@ export class StudioController {
         const source = erased?.source ?? (entry && this.inkImageSources.get(entry[0]))
         const props = shape.props
         const t = this.editor.getShapePageTransform(shape)
-        const off = (live && this.inkShapeOff.get(live[0])) ?? shapeAnchor(shape)
+        const off = (live && this.inkShapeOff.get(live[0])) ?? this.shapeAnchor(shape)
         const corners = mapToRmSpace(
             [
                 { x: 0, y: 0 },
@@ -3264,9 +3549,10 @@ export class StudioController {
 
     /** Keep the exact replacement bound to its editor ID and Undo history.
      * One asset may have many placements. Never borrow a sibling's ID. */
-    private rebindNative(replacements: ReadonlyMap<TLShapeId, NativeReplacement>): void {
+    private rebindNative(replacements: ReadonlyMap<TLShapeId, NativeReplacement>) {
         const copied: TLShapeId[] = []
         let inserted: Map<string, Image> | undefined
+        let prepared: { doc: RmDocument; rows: SceneRows } | undefined
         let needsRefresh = false
         for (const [id, op] of replacements) {
             const replacement = this.session.nativeTarget(op)
@@ -3279,7 +3565,7 @@ export class StudioController {
                 }
                 const shape = this.editor.getShape(id)
                 if (shape) {
-                    this.inkShapeOff.set(key, shapeAnchor(shape))
+                    this.inkShapeOff.set(key, this.shapeAnchor(shape))
                     if (shape.meta.weftCopyOf) copied.push(id)
                 }
                 if (op.type === 'insert-image') {
@@ -3287,7 +3573,10 @@ export class StudioController {
                         inserted = new Map()
                         const doc = this.session.document
                         const refs = new RefResolver(doc)
-                        for (const [itemId, image] of doc.tree().walk()) {
+                        // Image ownership and paint order use the same resolved
+                        // placements, only within this synchronous journal callback.
+                        prepared = { doc, rows: [...doc.tree().walk()] }
+                        for (const [itemId, image] of prepared.rows) {
                             if (image.kind !== 'image') continue
                             const ref = refs.toRef(itemId)
                             if (ref) inserted.set(itemRefKey(ref), image)
@@ -3316,6 +3605,10 @@ export class StudioController {
                 if (line) this.inkLineSources.set(key, line)
             }
             this.inkShapes.set(key, id)
+            if (this.layerOrder && (op.type === 'paste-ink' || op.type === 'insert-image')) {
+                const rank = op.layer ? this.layerOrder.layers.get(layerKey(op.layer)) : 0
+                if (rank !== undefined) this.layerOrder.ink.set(id, rank)
+            }
         }
         // The pasted marks now have native IDs. Clear their source links
         // together so tldraw runs its selection and layout effects once.
@@ -3330,7 +3623,8 @@ export class StudioController {
             }
             if (updates.length) this.editor.store.put(updates)
         })
-        if (needsRefresh) this.reconcileToSessionState()
+        if (!needsRefresh) return prepared
+        this.reconcileToSessionState()
     }
 
     /** Bake user move/resize/rotate of tablet ink into the doc: one
@@ -3411,7 +3705,7 @@ export class StudioController {
             }
             if (!rel.length) continue
             const xf = this.editor.getShapePageTransform(shape)
-            const off = key ? this.inkShapeOff.get(key) : restore && shapeAnchor(shape)
+            const off = key ? this.inkShapeOff.get(key) : restore && this.shapeAnchor(shape)
             const wScale = (Math.abs(sx) + Math.abs(sy)) / 2
             const meta = shape.meta as { rmPointData?: string }
             const rm = !pasted && meta.rmPointData ? decodeRmPointData(meta.rmPointData) : []
@@ -3531,6 +3825,20 @@ export class StudioController {
         })
     }
 
+    /** Compare the bound endpoints in the arrow's sibling order. An
+     * explicit placement below a target must not be lifted over it. */
+    private boundInkBelow(arrow: TLShape, marks: ReadonlyMap<TLShapeId, ItemRef>) {
+        let highest: { sibling: TLShape; target: TLShape } | undefined
+        for (const { toId } of this.editor.getBindingsFromShape(arrow.id, 'arrow')) {
+            const target = this.editor.getShape(toId)
+            if (!target) continue
+            const sibling = target.parentId === arrow.parentId ? target :
+                this.editor.findShapeAncestor(target, parent => parent.parentId === arrow.parentId)
+            if (sibling && (!highest || sibling.index > highest.sibling.index)) highest = { sibling, target }
+        }
+        if (highest && highest.sibling.index < arrow.index && highest.target.meta.rmBrush) return marks.get(highest.target.id)
+    }
+
     /** Resolve a user gesture against the actual displayed stack, including
      * native marks with no stored fractional key. The next stationary mark
      * is an unambiguous portable anchor even when sibling indices coincide. */
@@ -3560,14 +3868,19 @@ export class StudioController {
             }
         }
         if (!changed) return false
-        const doc = this.session.document
-        if (ops.length === 1 && ops[0]?.type === 'upsert-shape' && !ops[0].shape.parentId &&
-            !ops[0].layer && !this.hasHiddenLayers && !this.multiLayer &&
-            this.editor.getSortedChildIdsForParent(this.editor.getCurrentPageId()).at(-1) === ops[0].shape.shapeId) {
-            // The common completed pen stroke needs no second scene walk.
-            ops[0].paint = { before: null, rank: 0 }
-            return false
+        const only = ops.length === 1 ? ops[0] : undefined
+        if (only?.type === 'upsert-shape' && !only.shape.parentId && !ordered.size && !replacements.size && !transforms.length) {
+            const id = only.shape.shapeId as TLShapeId
+            // A top-level leaf followed only by higher layers has no
+            // successor in its own native layer.
+            const siblings = this.editor.getSortedChildIdsForParent(this.editor.getCurrentPageId())
+            if (siblings[this.layerEnd(siblings, only.layer) - 1] === id &&
+                !this.editor.getSortedChildIdsForParent(id).length) {
+                only.paint = { before: null, rank: 0 }
+                return !!only.layer || this.hasHiddenLayers || !!this.layerOrder
+            }
         }
+        const doc = this.session.document
         const marks = new Map<TLShapeId, ItemRef>()
         for (const [key, id] of this.inkShapes) marks.set(id, itemFromKey(key))
         for (const id of ordered) {
@@ -3609,13 +3922,19 @@ export class StudioController {
         const next = new Map<string, ItemRef>()
         const sorted = this.editor.getCurrentPageShapesSorted()
         for (let rank = sorted.length - 1; rank >= 0; rank--) {
-            const id = sorted[rank]!.id
+            const shape = sorted[rank]!
+            const id = shape.id
             const item = marks.get(id)
             const owner = item && parent.get(itemRefKey(item))
             const target = moving.get(id)
             if (target) {
                 const group = owner ?? (layer.has(id) ? layerKey(layer.get(id)!) : fallback)
-                target.paint = { before: group && next.get(group) || null, rank }
+                const before = group && next.get(group) || null
+                target.paint = { before, rank }
+                if (before && shape.type === 'arrow' && parent.get(itemRefKey(before)) !== group) {
+                    const above = this.boundInkBelow(shape, marks)
+                    if (above) target.paint.above = above
+                }
             } else if (owner && item) {
                 // A text-anchored subgroup also occupies one whole slot in
                 // its containing layer. Children never escape their anchor.

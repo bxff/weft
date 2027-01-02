@@ -118,6 +118,20 @@ test('body/body START follows the second paragraph top without adding its baseli
     expect(computeAnchorOffsets(doc, measure).get('0:11')?.dy).toBe(303.546875)
 })
 
+test('anchor layout resolves repeated root text without assembling the ink scene', () => {
+    const source = sentinelDocument(ANCHOR_TEXT_END, 1, '')
+    const peer = sentinelDocument(ANCHOR_TEXT_END, 1, '\nbody')
+    expect(computeAnchorOffsets(source, measure)).not.toEqual(computeAnchorOffsets(peer, measure))
+    source.blocks.push(peer.rootTextBlock!)
+    const bytes = source.serialize()
+    for (const readOnly of [false, true]) {
+        const doc = RmDocument.parse(bytes, { readOnly })
+        doc.tree = () => { throw Error('Only the displayed column is needed') }
+        expect(computeAnchorOffsets(doc, measure)).toEqual(computeAnchorOffsets(peer, measure))
+        expect(doc.serialize()).toEqual(bytes)
+    }
+})
+
 test('an anchor on either native clock of an astral character stays on the same wrapped line', () => {
     const text = 'first 🦆 on this line\n' + 'second '.repeat(50)
     const doc = sentinelDocument(ANCHOR_TEXT_END, 1, text)

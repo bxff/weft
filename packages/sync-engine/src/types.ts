@@ -18,6 +18,9 @@ export interface LayerRef {
  * order among the other insertions in the same gap. */
 export interface PaintPosition {
     before: ItemRef | null
+    /** Bound native target below this arrow, if the requested gap
+     * could fall inside a single native group. Local placement only. */
+    above?: ItemRef
     rank: number
 }
 

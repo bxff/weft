@@ -7,6 +7,7 @@
     import { place, selfHostSignIn } from '$lib/library-link'
     import { openLibraryWithDeadline, type ReplayProgress } from '$lib/open-deadline'
     import type { Access } from '$lib/keys'
+    import { browserTimings } from '$lib/local-timing'
     import LibraryPassword from './LibraryPassword.svelte'
     import RecoveryCode from './RecoveryCode.svelte'
     import RotationProgress from './RotationProgress.svelte'
@@ -154,6 +155,7 @@
         let stage = 'account'
         try {
             account = await LibraryAccess.load(access, !settings)
+            browserTimings(access, account.timingEpoch)
             statusUnknown = false
             if (manual) return
             stage = 'browser'

@@ -215,10 +215,10 @@ const editorOptions: Partial<TldrawOptions> = {
         if (info.source !== 'native-event' || !info.clipboardData) return
         const input = nativePaste(info.clipboardData)
         if (!input) return
-        void controllers.get(info.editor)?.paste({ ...input, ...info.point && { point: info.point } })
+        void controllers.get(info.editor)?.paste({ ...input, ...info.point && { point: info.point } }, true)
         return false
     },
-    onBeforePasteFromClipboard: ({ editor, content }) => {
+    onBeforePasteFromClipboard: ({ editor, content, source }) => {
         // The SDK prioritizes file flavors. A bitmap can also be a preview
         // of the editable selection it already decoded from the same paste.
         const drawing = content.sources?.find(source => source.type === 'tldraw')
@@ -234,7 +234,7 @@ const editorOptions: Partial<TldrawOptions> = {
         const excalidraw = content.sources?.find(source => source.type === 'excalidraw')
         void controllers.get(editor)?.paste(excalidraw
             ? { type: 'excalidraw', content: excalidraw.data, ...content.point && { point: content.point } }
-            : content)
+            : content, source === 'native-event')
         return false
     },
 }
@@ -733,12 +733,14 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
                 editor.setCurrentTool('hand')
             }
             setCanvasPage(geo)
-            const updateBounds = () => {
-                const next = controller.getPageGeometry()
+            const updateBounds = (next = controller.getPageGeometry()) => {
                 setCanvasPage(prev => prev && sameRect(prev, next) ? prev : next)
             }
             controller.onMetaChanged = updateBounds
-            grow = setInterval(updateBounds, 2000)
+            grow = setInterval(() => {
+                const next = controller.pollPageGeometry()
+                if (next) updateBounds(next)
+            }, 2000)
         }).catch(() => {
             if (cancelled) return
             const message = 'Couldn’t open this page.'
@@ -859,6 +861,7 @@ export function TldrawApp({ pageId, notebook: source, onController, menuTarget, 
                     options={editorOptions}
                     assetUrls={editorAssets}
                     onMount={setEditor}
+                    onUiEvent={controller.onUiEvent}
                     hideUi={preview}
                     components={components}
                     overrides={notebook.sharedEditor ? guestOverrides : uiOverrides}

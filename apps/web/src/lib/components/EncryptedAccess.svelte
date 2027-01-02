@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { startTiming } from '../../../../../packages/sync-engine/src/local-timing'
     import { syncUpdate, unsafeRestoreText } from '../../../../../device/revisions/offline'
     import { formatBytes } from '$lib/utils'
     import type { Access } from '$lib/keys'
@@ -1542,6 +1543,19 @@
         pdf.close()
     }
 
+    // Opening a page records a visit. The relay can commit it before a
+    // foreground command cancels the response. Finish that directory
+    // change before pinning a history selection or switching writers.
+    async function currentDirectory(book: Session['book'], signal: AbortSignal) {
+        const open = library
+        if (!open || mode() === 'local') return true
+        const changed = await open.refreshPendingDirectory(signal)
+        if (!access.current() || library !== open || session?.book !== book) return false
+        if (!changed) return true
+        list()
+        return !!active && !active.availability
+    }
+
     // The same foreground barrier saves canvas input and waits for any
     // in-flight exchange before a selection is pinned or a writer changes.
     async function performBranch(work: (manager: Branches) => Promise<void>) {
@@ -1549,11 +1563,7 @@
         let complete = false, failure: unknown
         await run(async () => {
             const book = session!.book
-            if (mode() !== 'local' && await library!.refreshPendingDirectory(access.signal)) {
-                if (!access.current() || session?.book !== book) return
-                list()
-                if (!active || active.availability) return
-            }
+            if (!await currentDirectory(book, access.signal)) return
             const manager = await branchManager()
             try { await work(manager) } catch (cause) { failure = cause }
             if (!access.current() || session?.book !== book) return
@@ -1580,6 +1590,7 @@
         if (item.kind === 'folder') return enter(item.document)
         folder = here(item)
         if (item.availability) return showSync(item, page)
+        const timing = !session ? startTiming('open') : undefined
         if (!warmed) warmEditor()
         return run(async () => {
             if (session) {
@@ -1614,6 +1625,7 @@
                 if (signal.aborted || !access.current()) return opened.book.close()
                 inspecting = !!item.trashed
                 session = opened
+                timing?.end('openNotebook')
                 progress()
                 await openBranch(branchId)
                 signal.throwIfAborted()
@@ -1622,8 +1634,12 @@
                 progress()
                 await painted
             }
-            try { await openNotebookWithDeadline(stop, signal, load) }
+            try {
+                await openNotebookWithDeadline(stop, signal, load)
+                timing?.finish('ready', 'openEditor')
+            }
             catch (cause) {
+                timing?.finish(signal.aborted && signal.reason?.name !== 'TimeoutError' ? 'cancelled' : 'failed', 'finish')
                 closeBook()
                 throw cause
             } finally { opening = undefined }
@@ -1711,7 +1727,9 @@
                     throw cause
                 }
             }
-            const held = !restore && mode() === 'local' ? null : await book.syncEditor(undefined, AbortSignal.timeout(12_000))
+            const signal = AbortSignal.any([access.signal, AbortSignal.timeout(12_000)])
+            if (!restore && !await currentDirectory(book, signal)) return
+            const held = !restore && mode() === 'local' ? null : await book.syncEditor(undefined, signal)
             if (!access.current()) return
             if (restore) await readPage()
             else {

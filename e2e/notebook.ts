@@ -74,7 +74,12 @@ export async function addText(page: Page, text: string) {
     const box = (await canvas(page).boundingBox())!
     await page.keyboard.press('t')
     await page.mouse.click(box.x + box.width / 2, box.y + 260)
+    // A recently closed layer popover can still be restoring focus.
+    // Send characters only to the new label, never to canvas shortcuts.
+    const input = page.locator('.tl-shape[data-shape-type=text] .ProseMirror')
+    await expect(input).toBeFocused()
     await page.keyboard.type(text)
     await page.keyboard.press('Escape')
+    await expect(input).toHaveCount(0)
     await expect(page.locator('.tl-shape[data-shape-type=text]').filter({ hasText: text }).first()).toBeVisible()
 }

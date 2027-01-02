@@ -1,5 +1,5 @@
 import {
-    END_MARKER, buildTree, crdtId, crdtIdEquals, crdtIdKey, imageMoveOrigin, isEndMarker, tombstoneItem, withImageMoveOrigin,
+    END_MARKER, ROOT_ID, buildTree, crdtId, crdtIdEquals, crdtIdKey, imageMoveOrigin, isEndMarker, isGroup, tombstoneItem, withImageMoveOrigin,
     type CrdtId, type RmBlock, type RmDocument, type SceneImageItemBlock, type SceneLineItemBlock,
 } from '@weft/rm-format'
 import { RefResolver } from './refs'
@@ -120,14 +120,16 @@ export class PaintEdit {
             }
         }
         const refs = new RefResolver(doc)
-        const ids = new Map<string, Item>()
-        const old = doc.blocks.filter(block => {
-            if (!('itemId' in block)) return true
-            const ref = refs.toRef(block.itemId)
-            if (ref) ids.set(itemRefKey(ref), block)
-            return !this.fresh.has(block as Mark)
-        })
-        const tree = buildTree(old)
+        // These IDs never cross documents. Resolve portable references only
+        // for requested marks, keeping the final row for each local ID.
+        const ids = new Map<number, Map<number, Item>>()
+        for (const block of doc.blocks) {
+            if (!('itemId' in block)) continue
+            const { part1, part2 } = block.itemId
+            let items = ids.get(part1)
+            if (!items) ids.set(part1, items = new Map())
+            items.set(part2, block)
+        }
         const layers = new Map<string, Run[]>()
         const enqueue = (run: Run) => {
             if (!run.blocks.length) return
@@ -137,7 +139,10 @@ export class PaintEdit {
             if (pending) pending.push(run)
             else layers.set(key, [run])
         }
-        const find = (ref: ItemRef) => ids.get(itemRefKey(ref))
+        const find = (ref: ItemRef) => {
+            const id = refs.toId(ref)
+            return id && refs.toRef(id) ? ids.get(id.part1)?.get(id.part2) : undefined
+        }
         const first = (shape: OverlayShape | undefined) => {
             for (const part of shape?.rendered ?? []) {
                 if (part.items.length) return find(part.items[0]!)
@@ -154,16 +159,35 @@ export class PaintEdit {
             enqueue({ shape, blocks, paint: change.paint, prior: first(change.prior) })
         }
         for (const run of this.native) if (!run.blocks[0]!.deletedLength) enqueue(run)
+        // Only the edited parents need sequence order. Keep group links,
+        // cross-layer moves and page metadata for the usual tree resolution.
+        // The full index above still resolves targets inside nested groups.
         if (!layers.size) return
+        const parents = new Map<string, CrdtId>()
+        const old = doc.blocks.filter(block => {
+            if ('itemId' in block && this.fresh.has(block as Mark)) return false
+            if (block.type === 'sceneGroupItem') parents.set(crdtIdKey(block.parentId), block.parentId)
+            if (block.type !== 'sceneLineItem' || block.line?.moveId) return true
+            return layers.has(crdtIdKey(block.parentId))
+        })
+        const tree = buildTree(old)
 
         const inserted = new Map<Item | undefined, Mark[]>()
         const placements: (() => void)[] = []
         const moves: { mark: Mark; moved: Mark; run: Run }[] = []
         const replaced = new Map<string, ItemRef>()
         const parentLink = new Map<string, Item>()
-        for (const block of old) {
-            if (block.type === 'sceneGroupItem' && block.nodeId && !block.deletedLength) {
-                parentLink.set(crdtIdKey(block.nodeId), block)
+        // A group can have several insertion links. Use the membership
+        // the reader actually displays, independent of physical file order.
+        // All original links still occupy slots in orderedIds() below.
+        for (const parent of parents.values()) {
+            for (const [id, child] of tree.get(parent)!.children.entries()) {
+                if (!isGroup(child)) continue
+                const edge = ids.get(id.part1)?.get(id.part2)
+                if (edge?.type !== 'sceneGroupItem' || !crdtIdEquals(edge.parentId, parent)) {
+                    throw Error('Missing native group link')
+                }
+                parentLink.set(crdtIdKey(child.nodeId), edge)
             }
         }
         for (const [parent, runs] of layers) {
@@ -190,14 +214,18 @@ export class PaintEdit {
                 frontier = crdtId(id.part1, id.part2 + Math.max(1, item.deletedLength) - 1)
             }
             left.set(undefined, frontier)
-            const target = (item: Item | undefined) => {
+            const member = (item: Item | undefined) => {
                 const seen = new Set<Item>()
                 while (item && !gaps.has(item)) {
                     if (seen.has(item)) return
                     seen.add(item)
                     item = parentLink.get(crdtIdKey(item.parentId))
                 }
-                return item && gaps.get(item)
+                return item
+            }
+            const target = (item: Item | undefined) => {
+                const sibling = member(item)
+                return sibling && gaps.get(sibling)
             }
             const paths = new Map<OverlayShape, string[]>()
             const key = (shape: OverlayShape) => {
@@ -210,8 +238,18 @@ export class PaintEdit {
             const gap = (run: Run) => {
                 if (run.paint) {
                     if (!run.paint.before) return fixed.length
-                    const anchor = target(find(run.paint.before))
-                    if (anchor !== undefined) return anchor
+                    const before = member(find(run.paint.before))
+                    if (before) {
+                        const at = gaps.get(before)!
+                        // An arrow outside a text anchor cannot split it.
+                        // If both neighbors belong to that one group, the
+                        // first representable slot above its target comes
+                        // immediately after the group, even before empty ink.
+                        if (run.shape?.kind === 'arrow' && run.paint.above &&
+                            before.type === 'sceneGroupItem' && fixed[at] === before &&
+                            member(find(run.paint.above)) === before) return at + 1
+                        return at
+                    }
                 }
                 const shape = run.shape
                 const prior = shape && this.changes.get(shape.shapeId)?.prior
@@ -313,6 +351,19 @@ export class PaintEdit {
             }
         }
         if (!inserted.size) return
+        // Replay emits items by parent. Match that layout for a single
+        // fresh projection without changing its origins or the relative
+        // file order of any existing records.
+        const tail = inserted.get(undefined)
+        const change = this.changes.size === 1 && this.changes.values().next().value
+        if (tail && inserted.size === 1 && change && !change.prior && change.paint?.before === null &&
+            !this.native.length && !this.groups.size && !moves.length && tail.length === this.fresh.size) {
+            const before = nextParentItem(doc.blocks, tail, parentLink)
+            if (before) {
+                inserted.delete(undefined)
+                inserted.set(before, tail)
+            }
+        }
         // Keep old file blocks in exactly their prior order. Leave the file
         // frontier usable for subsequent native append operations.
         const placed = new Set([...inserted.values()].flat())
@@ -327,6 +378,42 @@ export class PaintEdit {
         for (const added of inserted.get(undefined) ?? []) ordered.push(added)
         doc.blocks.length = 0
         for (const block of ordered) doc.blocks.push(block)
+    }
+}
+
+function nextParentItem(blocks: RmBlock[], tail: Mark[], parents: ReadonlyMap<string, Item>): Item | undefined {
+    const first = tail[0]!
+    const start = blocks.length - tail.length
+    if (!tail.every((row, i) => blocks[start + i] === row && row.type === 'sceneLineItem' &&
+        row.line && !row.line.moveId && !row.deletedLength && crdtIdEquals(row.parentId, first.parentId) &&
+        isEndMarker(row.rightId))) return
+    let next: Item | undefined
+    for (let i = start - 1; i >= 0; i--) {
+        const row = blocks[i]!
+        // Keep unknown anchors and image registries adjacent. Historical
+        // moves compete only with other moves of the same origin. Fresh
+        // unlinked IDs are allocated above every old ID and move origin.
+        if (row.type === 'sceneGroupItem') {
+            // Leave each membership and its descendants in their original
+            // order. Never step ahead of the target layer's own membership.
+            if (row.version.min !== 1 || row.version.current !== 1) return
+            if (!crdtIdEquals(row.parentId, ROOT_ID) && !parents.has(crdtIdKey(row.parentId))) return
+            const node = row.nodeId
+            if (node === null) {
+                if (!row.deletedLength) return
+            } else if (row.deletedLength || isEndMarker(node) || crdtIdEquals(node, ROOT_ID) ||
+                crdtIdEquals(node, row.parentId) || crdtIdEquals(node, first.parentId)) return
+        } else if (row.type === 'sceneLineItem') {
+            if (row.version.current > 2) return
+        } else if (row.type !== 'sceneTombstoneItem' || row.__wireType !== undefined || row.version.current > 1) return
+        if (row.version.min > row.version.current || row.headerExtension?.length ||
+            row.extraData.length || row.extraValueData.length) return
+        if (crdtIdEquals(row.parentId, first.parentId)) {
+            if (row.type === 'sceneLineItem' && row.line && !row.line.moveId &&
+                !row.deletedLength && crdtIdEquals(row.itemId, first.leftId)) return next
+            return
+        }
+        next = row
     }
 }
 

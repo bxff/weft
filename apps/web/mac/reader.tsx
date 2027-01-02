@@ -3,17 +3,22 @@ import { ArrowLeft, ChevronLeft, ChevronRight, Download, RefreshCw } from 'lucid
 import { NotebookPdf } from '../src/lib/pdf-render'
 import { downloadBytes } from '../src/lib/download'
 import { call, decode, encode, explain, type Item, type Paper } from './api'
+import { startTiming, type Timing, type TimingStage } from '../../../packages/sync-engine/src/local-timing'
+import type { TimingHistory } from '../src/lib/local-timing'
 
 type Editor = Awaited<ReturnType<typeof import('./page').mountPage>>
 type Recovery = Pick<Paper, 'base' | 'version' | 'ink' | 'overlay'> & { doc: string; page: string }
-type Props = { doc: Item; profile: string; readOnly: boolean; update?: boolean; close(): void }
+type Props = {
+    doc: Item; profile: string; readOnly: boolean; update?: boolean; close(): void
+    opening: Timing; timings: TimingHistory | undefined
+}
 const confirmations = { copy: 'copy-strokes', send: 'send-page', archive: 'archive-draft' }
 const labels = {
     detached: 'Draft only', original: 'On this Mac', draft: 'Draft on this Mac', received: 'Seen by reMarkable',
     waiting: 'Waiting for reMarkable', indexing: 'Updating in reMarkable', conflict: 'Two copies', review: 'Review handoff',
 }
 
-export function Reader({ doc, profile, readOnly, update, close }: Props) {
+export function Reader({ doc, profile, readOnly, update, close, opening, timings }: Props) {
     const host = useRef<HTMLDivElement>(null)
     const confirm = useRef<HTMLDialogElement>(null)
     const [pdf] = useState(() => new NotebookPdf())
@@ -50,7 +55,10 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
         current.current?.abort()
         editor.current = undefined
     }
-    async function show(preferred?: string, view?: 'local' | 'desktop', needsOpen = false) {
+    async function show(preferred?: string, {
+        view, needsOpen = false, timing = startTiming('macOpen'), sent,
+    }: { view?: 'local' | 'desktop'; needsOpen?: boolean; timing?: Timing; sent?: Timing } = {}) {
+        let stage: TimingStage = 'openNotebook'
         dispose()
         const request = current.current = new AbortController()
         const { signal } = request
@@ -74,7 +82,11 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
             if (!ids.length) throw Error('There are no downloaded pages in this document.')
             if (!next || !ids.includes(next)) throw Error('This page is no longer in the document. Select another page.')
             const address = { ...book, page: next }
+            timing?.end(stage)
+            stage = 'readDraft'
             const paper = await call<Paper>('page', address, signal)
+            timing?.end(stage)
+            stage = 'checkDraft'
             if (document.content !== paper.content) {
                 // Use one snapshot for both the selector and drawing. A
                 // reading-position update shouldn't interrupt opening.
@@ -84,10 +96,16 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
                 if (!currentIds.includes(next)) throw Error('This page is no longer in the document. Select another page.')
             }
             signal.throwIfAborted()
+            // Installing a handoff rotates the draft version. Use the same
+            // checked desktop state as the reader, never the app launch.
+            sent?.finish(paper.state === 'received' ? 'received' :
+                paper.state === 'waiting' || paper.state === 'indexing' ? 'waiting' : 'deferred', 'refresh')
             version.current = paper.version
             const preview = !!paper.other && (view === 'local' || (!view && !!paper.unsent))
             const detached = paper.state === 'detached' || (preview && !paper.comparison?.bound)
             drawing.current = decode(preview ? paper.other! : paper.ink)
+            timing?.end(stage)
+            stage = 'preparePage'
             setLocal(preview)
             setData(paper)
             async function persist(ink: Uint8Array, overlay: Uint8Array) {
@@ -121,6 +139,8 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
                 setData(prev => !prev || prev.state === 'detached' ? prev : { ...prev, ...saved })
             }
             const mounted = await module.mountPage(host.current!, {
+                ...timings && { timings },
+                prepared() { timing?.end('preparePage'); stage = 'openEditor' },
                 doc: doc.id, page: next, content: decode(paper.content), ink: drawing.current,
                 overlay: decode(preview ? paper.otherOverlay! : paper.overlay), detached, focus: paper.focus,
                 disconnected() {
@@ -155,14 +175,17 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
             })
             if (signal.aborted) mounted.dispose()
             else editor.current = mounted
+            timing?.finish(signal.aborted ? 'cancelled' : mounted.complete ? 'ready' : 'deferred', stage)
         } catch (reason) {
+            sent?.finish('savedBeforeError', 'refresh')
+            timing?.finish(signal.aborted ? 'cancelled' : 'failed', stage)
             if (!signal.aborted) setError(explain(reason))
         } finally {
             if (!signal.aborted) setLoading(false)
         }
     }
     useEffect(() => {
-        void show()
+        void show(undefined, { timing: opening })
         return () => { dispose(); pdf.close() }
     }, [])
 
@@ -223,33 +246,45 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
         return () => window.removeEventListener('beforeunload', warn)
     }, [saving, unsaved])
 
-    async function finish(next: () => void | Promise<void>) {
+    async function finish(next: (timing?: Timing) => void | Promise<void>, kind?: 'macOpen' | 'macSend') {
         if (leaving || unsaved) return
+        const timing = kind && startTiming(kind)
+        let stage: TimingStage = 'localQueue'
         setLeaving(true)
         try {
             await editor.current?.flush()
             await pending.current
-            await next()
-        } catch (reason) { setError(explain(reason)) }
+            timing?.end(stage)
+            stage = kind === 'macSend' ? 'sendDraft' : 'openEditor'
+            await next(timing)
+        } catch (reason) {
+            timing?.finish('failed', stage)
+            setError(explain(reason))
+        }
         finally { setLeaving(false) }
     }
     function ask(action: typeof mode) {
         setMode(action)
         confirm.current?.showModal()
     }
+    function navigate(id?: string) {
+        void finish(timing => { void show(id, { timing }) }, 'macOpen')
+    }
     function apply() {
         confirm.current?.close()
         if (mode === 'reload') return void show(page)
-        void finish(async () => {
-            if (!data || data.state === 'detached' || !editor.current || (mode === 'send' && !editor.current.editable)) return
+        void finish(async timing => {
+            if (!data || data.state === 'detached' || !editor.current || (mode === 'send' && !editor.current.editable))
+                return timing?.finish('cancelled', 'sendDraft')
             if (mode !== 'send' && !canResolve) return
             const confirm = mode === 'send' && manageApp ? 'send-and-open' : confirmations[mode]
             setSending(mode === 'send')
             try {
                 const result = await call<{ opened?: boolean }>(mode, { ...selected, base: data.base, version: version.current, confirm })
-                void show(page, undefined, mode === 'send' && !result.opened)
+                timing?.end('sendDraft')
+                void show(page, { needsOpen: mode === 'send' && !result.opened, sent: timing })
             } finally { setSending(false) }
-        })
+        }, mode === 'send' ? 'macSend' : undefined)
     }
     const busy = leaving || !!unsaved || (saving && !editor.current)
     return <main className="mac-reader wf-notebook">
@@ -258,19 +293,19 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
             <h1 title={doc.name}>{doc.name}</h1>
             <div className="mac-pagination">
                 <button aria-label="Previous page" disabled={busy || loading || index <= 0}
-                    onClick={() => finish(() => { void show(pages[index - 1]) })}><ChevronLeft size={17} /></button>
+                    onClick={() => navigate(pages[index - 1])}><ChevronLeft size={17} /></button>
                 {pages.length > 0 && <select aria-label="Page" disabled={busy || loading} value={page}
-                    onChange={e => { const id = e.target.value; void finish(() => { void show(id) }) }}>
+                    onChange={e => navigate(e.target.value)}>
                     {!page && <option disabled value="">Select a page</option>}
                     {pages.map((id, i) => <option value={id} key={id}>{i + 1} of {pages.length}</option>)}
                 </select>}
                 <button aria-label="Next page" disabled={busy || loading || index < 0 || index >= pages.length - 1}
-                    onClick={() => finish(() => { void show(pages[index + 1]) })}><ChevronRight size={17} /></button>
+                    onClick={() => navigate(pages[index + 1])}><ChevronRight size={17} /></button>
             </div>
             <span className="mac-badge" role="status">
                 {sending ? 'Sending…' : loading ? 'Opening…' : unsaved ? 'Not saved' : saving ? 'Saving…' : readOnly ? 'Read only' : data && labels[data.state]}
             </span>
-            <button aria-label="Refresh page" title="Refresh page" onClick={() => finish(() => { void show(pages.length ? page : undefined) })} disabled={busy || loading}>
+            <button aria-label="Refresh page" title="Refresh page" onClick={() => navigate(pages.length ? page : undefined)} disabled={busy || loading}>
                 <RefreshCw size={17} />
             </button>
             {!unsaved && data && (data.state === 'draft' || (!loading && !editor.current && !local && data.ink)) &&
@@ -312,7 +347,7 @@ export function Reader({ doc, profile, readOnly, update, close }: Props) {
                 <span>{comparison.local} {comparison.local === 1 ? 'stroke' : 'strokes'} only in the draft, {comparison.desktop} only on desktop. </span>}
             {comparison.shapes > 0 && <span>{comparison.shapes} local {comparison.shapes === 1 ? 'shape' : 'shapes'}. </span>}
             <button className="mac-link" disabled={busy || loading}
-                onClick={() => finish(() => show(page, local ? 'desktop' : 'local'))}>
+                onClick={() => finish(timing => show(page, { view: local ? 'desktop' : 'local', timing }), 'macOpen')}>
                 {local ? 'View desktop copy' : 'View Mac draft'}
             </button>
             <button className="mac-link" onClick={() => downloadBytes(decode(data!.other!), page + '.rm')}>Download draft</button>

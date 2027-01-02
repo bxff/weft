@@ -68,7 +68,11 @@ export function isReplayingHistory(editor: Editor): boolean {
 // tldraw replays whole records, including fields the local gesture never
 // touched. Apply only its own changes against a still-matching predecessor.
 // In particular, Store.applyDiff would recreate a deleted shape on update.
-export function guardHistory(editor: Editor, history: CanvasHistory, replayText: (from: TLRichText, to: TLRichText) => void) {
+export function guardHistory(
+    editor: Editor, history: CanvasHistory,
+    replayText: (from: TLRichText, to: TLRichText) => void,
+    followsText: (before: TLShape, live: TLShape) => boolean,
+) {
     const store = editor.store
     const apply = store.applyDiff
     // tldraw stores the position of a bound arrow end on the binding's
@@ -87,10 +91,15 @@ export function guardHistory(editor: Editor, history: CanvasHistory, replayText:
     // A refresh fills in fallback coordinates for bound arrow ends. Compare
     // the same resolved endpoints and links that the journal stores.
     const props = (shape: TLShape) => shape.type === 'arrow' ? arrowRecordProps(editor, shape) : shape.props
-    const fields = (shape: TLShape) => ({ type: shape.type, ...pose(shape), props: props(shape), opacity: shape.opacity, index: shape.index })
+    const snapshot = (shape: TLShape) => ({ shape, props: props(shape) })
+    function unchanged(live: TLShape, { shape, props: saved }: ReturnType<typeof snapshot>) {
+        return shape.type === live.type && shape.parentId === live.parentId && shape.rotation === live.rotation &&
+            shape.opacity === live.opacity && shape.index === live.index && isEqual(saved, props(live)) &&
+            ((shape.x === live.x && shape.y === live.y) || followsText(shape, live))
+    }
     // The opposite replay may undo only the record this replay installed.
     // null means the gesture was skipped in full, including its bindings.
-    const applied = new WeakMap<TLShape, ReturnType<typeof fields> | null>()
+    const applied = new WeakMap<TLShape, ReturnType<typeof snapshot> | null>()
     const guarded: typeof apply = (diff, options) => {
         if (!isReplayingHistory(editor)) return apply.call(store, diff, options)
         const { added, updated, removed } = diff
@@ -107,7 +116,7 @@ export function guardHistory(editor: Editor, history: CanvasHistory, replayText:
             const live = editor.getShape(prior.id)
             const expected = applied.get(prior)
             if (!live || live.meta.detached || expected === null || !history.owns(prior) ||
-                !isEqual(fields(live), expected ?? fields(prior))) {
+                !unchanged(live, expected ?? snapshot(prior))) {
                 applied.set(prior, null)
                 preserved.add(prior.id)
                 delete removed[prior.id]
@@ -170,7 +179,7 @@ export function guardHistory(editor: Editor, history: CanvasHistory, replayText:
         apply.call(store, diff, options)
         for (const shape of creating) {
             const installed = added[shape.id] && editor.getShape(shape.id)
-            applied.set(shape, installed ? fields(installed) : null)
+            applied.set(shape, installed ? snapshot(installed) : null)
         }
     }
     store.applyDiff = guarded

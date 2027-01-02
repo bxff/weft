@@ -21,6 +21,11 @@ const retainedPens = new Set([
     Pen.SHADER,
 ])
 
+function sameInk(a: NativeStroke[], b: NativeStroke[]) {
+    return a === b || (a.length === b.length &&
+        a.every((s, i) => s.line === b[i]!.line && s.argb === b[i]!.argb))
+}
+
 export function RetainedSceneInk({
     controller,
     confirmedBlank,
@@ -65,7 +70,7 @@ export function RetainedSceneInk({
         let reserved = false
         let published = false
         let paints = 0
-        let previous = ''
+        let frame: { camera: string; ink: NativeStroke[] } | undefined
         let openedBlank = false
         let raster: CanvasRenderingContext2D | undefined
 
@@ -77,7 +82,6 @@ export function RetainedSceneInk({
 
         function hide() {
             reserve(false)
-            previous = ''
             surface.style.display = 'none'
             delete surface.dataset.camera
             delete parent.dataset.camera
@@ -171,14 +175,22 @@ export function RetainedSceneInk({
                 return
             }
             const camera = JSON.stringify(view)
-            if (loaded === strokes && previous === camera) return
             const resized = surface.width !== view.width || surface.height !== view.height
+            // Interleaved shapes temporarily hand drawing back to the SDK.
+            // The WebGL surface preserves its pixels even when invisible.
+            // Reuse only the last completed frame at this exact view, with
+            // the same ordered, placed lines and colors. No bitmap copy.
+            const unchanged = !resized && frame?.camera === camera && sameInk(frame.ink, strokes)
+            if (published && unchanged) return
+            const reuse = unchanged && !!mesh
             try {
                 if (resized) {
                     surface.width = view.width
                     surface.height = view.height
                 }
-                if (!raster && shortBurst(view)) {
+                if (reuse) {
+                    if (surface.getContext('webgl2')?.isContextLost() !== false) throw Error('Lost the ink surface')
+                } else if (!raster && shortBurst(view)) {
                     raster = surface.getContext('2d')!
                     if (raster.isContextLost?.()) throw Error('Lost the ink surface')
                     const image = raster.createImageData(view.width, view.height)
@@ -188,15 +200,16 @@ export function RetainedSceneInk({
                     raster.putImageData(image, 0, 0)
                     loaded = strokes
                 } else prepare().paint(view)
-                place(surface, view, view, !resized)
+                place(surface, view, view, !resized && published)
             } catch {
                 fallback()
                 return
             }
-            previous = camera
+            if (!reuse) paints++
+            frame = { camera, ink: strokes }
             published = true
             surface.dataset.camera = parent.dataset.camera = camera
-            parent.dataset.paints = String(++paints)
+            parent.dataset.paints = String(paints)
             container.setAttribute('data-weft-ink-ready', '')
             owner.set(strokes.length >= 160 ? 'batch' : 'canvas')
             reserve(false)
@@ -219,7 +232,8 @@ export function RetainedSceneInk({
                 fallback()
                 return
             }
-            if (strokes.length === next.length && next.every((s, i) => s.line === strokes[i]!.line && s.argb === strokes[i]!.argb)) return
+            if (!next.length && (scene || !mesh)) frame = undefined
+            if (sameInk(strokes, next)) return
             strokes = next
             if (!strokes.length) {
                 hide()

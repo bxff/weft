@@ -1,6 +1,7 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { DataStream, END_MARKER, Pen, PenColor, RmDocument } from '../../../packages/rm-format/src/index'
 import { OfflineSession, pageText, type LocalOp } from '../../../packages/sync-engine/src/index'
+import { listenTimings, type LocalTiming } from '../../../packages/sync-engine/src/local-timing'
 import init from '../../../device/target/revisions/weft_revisions.js'
 import { polylineToPoints } from '../../../packages/rm-ink/src/points'
 import { draftJournal, openPage } from '../../web/mac/editor'
@@ -98,6 +99,42 @@ test('failed writes retain the original pair for retry, and a stale parent canno
     expect(draftJournal(input).overlay.shapes).toHaveLength(1)
     await expect(journal.commit(journal.revision, [label])).rejects.toThrow('draft has changed')
     expect(attempts).toBe(2)
+})
+
+test('draft timing waits for the actual save and distinguishes write and post-save errors', async () => {
+    const input = fixture()
+    const save = input.save
+    const rows: LocalTiming[] = []
+    const stop = listenTimings(row => rows.push(row))
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    try {
+        let reject = true
+        input.save = async (ink, overlay) => {
+            entered.resolve()
+            await release.promise
+            if (reject) throw Error('Blocked draft')
+            await save(ink, overlay)
+        }
+        const { journal } = await openPage(input)
+        const session = new OfflineSession(journal, () => {})
+        const writing = session.apply([label])
+        await entered.promise
+        expect(rows).toHaveLength(0)
+        release.resolve()
+        await expect(writing).rejects.toThrow('Blocked draft')
+        reject = false
+        await session.savePending()
+        await expect(session.apply([{ type: 'remove-shape', shapeId: 'shape:demo', version: { ts: 2, actor: 'demo' } }],
+            () => { throw Error('Canvas detached') })).rejects.toThrow('Canvas detached')
+        expect(rows.map(r => r.result)).toEqual(['failed', 'saved', 'savedBeforeError'])
+        expect(rows[1]?.stages.map(([stage]) => stage))
+            .toEqual(['localQueue', 'readDraft', 'applyChanges', 'checkDraft', 'writeDraft', 'rebind'])
+        expect(draftJournal(input).overlay.shapes).toHaveLength(0)
+    } finally {
+        release.resolve()
+        stop()
+    }
 })
 
 test('reading legacy ink uses a temporary projection and keeps the original bytes read-only', async () => {

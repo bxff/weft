@@ -33,7 +33,7 @@ export function draftJournal(input: Pick<PageInput, 'page' | 'ink' | 'overlay' |
     const readOnly = doc.readOnly || hasUnresolvedLayer(doc)
     return {
         authorUuid, revision, doc, overlay: readOverlay(overlay),
-        async commit(parent, ops, photo) {
+        async commit(parent, ops, photo, timing) {
             input.signal.throwIfAborted()
             if (readOnly) throw Error('This page is read-only.')
             if (writing || parent !== revision) throw Error('The Mac draft has changed.')
@@ -42,8 +42,10 @@ export function draftJournal(input: Pick<PageInput, 'page' | 'ink' | 'overlay' |
             const next = parseTextPage(ink, inkOnly)
             const shapes = readOverlay(overlay)
             const before = JSON.stringify(shapes)
+            timing?.end('readDraft')
             const bindings = applyOps(next, shapes, ops, { authorUuid })
             const bytes = next.serialize()
+            timing?.end('applyChanges')
             if (!desktop_photos_unchanged(ink, bytes))
                 throw Error('Existing photos are locked on this Mac. The drawing has not changed.')
             const saved = parseTextPage(bytes, inkOnly)
@@ -51,14 +53,17 @@ export function draftJournal(input: Pick<PageInput, 'page' | 'ink' | 'overlay' |
             const after = JSON.stringify(shapes)
             const encoded = after === before ? overlay : new TextEncoder().encode(after)
             const checked = readOverlay(encoded)
+            timing?.end('checkDraft')
             if (encoded !== overlay || !sameBytes(bytes, ink)) {
                 writing = true
                 try {
                     await input.save(bytes, encoded)
+                    if (timing) timing.durable = true
                     ink = bytes
                     overlay = encoded
                     revision = crypto.randomUUID()
                 } finally {
+                    timing?.end('writeDraft')
                     writing = false
                 }
             }

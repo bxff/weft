@@ -1,5 +1,10 @@
-import { expect, test } from 'bun:test'
-import { RmDocument, PenColor, crdtIdKey, type CrdtId } from '@weft/rm-format'
+import { expect, spyOn, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import {
+    CrdtSequence, RmDocument, PenColor, crdtId, crdtIdEquals, crdtIdKey, createRootText,
+    tombstoneItem, writeBlocks, type CrdtId,
+} from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { applyOps, layerIdToRef, type LocalOp } from '../src/apply-ops'
 import { RefResolver } from '../src/refs'
@@ -171,7 +176,7 @@ test('an order-only legacy upsert cannot erase a pending native endpoint', () =>
     const latest = f.overlay.shapes.find(shape => shape.kind === 'arrow')!
     expect(latest.version).toEqual(version(1))
     expect(latest.browserIndex).toBe('a3')
-    expect(latest.inkTargets).toEqual(first.inkTargets)
+    expect(latest.inkTargets).toEqual([{ shapeId: 'shape:pen', item }])
 })
 
 test('replacing an arrow with the same geometry removes an explicitly cleared endpoint', () => {
@@ -310,3 +315,297 @@ test('a native reorder in the same batch can use ink the user just detached', ()
     )
     expect(f.view()).toEqual(['red', 'pen'])
 })
+
+test('an insertion before nested Mako ink keeps the full-tree gap without merging unrelated strokes', () => {
+    const doc = RmDocument.parse(readFileSync(join(import.meta.dir, '../../../fixtures/mako-p1.rm')))
+    doc.resolveAuthor(authorUuid)
+    const before = doc.serialize()
+    const parent = doc.defaultLayerId()!
+    // A loose pen inside an anchored group. It is a valid paint target even
+    // though the edit itself belongs to the outer layer.
+    const anchor = doc.findLineItem(crdtId(1, 317))!
+    const children = doc.tree().get(parent)!.children.entries()
+    const at = children.findIndex(([, child]) => child.kind === 'group' && crdtIdEquals(child.nodeId, anchor.parentId))
+    expect(at).toBeGreaterThan(0)
+    const gap = doc.originsAt(parent, at)
+    const overlay: OverlayDocument = { shapes: [] }
+    const op = draw('green', 'a1', 1, Array.from({ length: 22 }, (_, i) => 'part' + i))
+    const beforeRef = new RefResolver(doc).toRef(anchor.itemId)!
+    op.paint = { before: { ...beforeRef, authorUuid: beforeRef.authorUuid.toUpperCase() }, rank: 0 }
+    const merges = spyOn(CrdtSequence.prototype, 'merge')
+    const resolved = spyOn(RefResolver.prototype, 'toRef')
+    try {
+        applyOps(doc, overlay, [op], { authorUuid })
+        const seen = new Set(merges.mock.calls.map(([item]) => crdtIdKey(item.itemId)))
+        expect(seen.has(crdtIdKey(gap.rightId))).toBeTrue()
+        expect(seen.has(crdtIdKey(anchor.itemId))).toBeFalse()
+        const nested = doc.blocks.filter(b => b.type === 'sceneLineItem').filter(b => !crdtIdEquals(b.parentId, parent))
+        expect(nested.length).toBeGreaterThan(10000)
+        expect(nested.every(b => seen.has(crdtIdKey(b.itemId)) === !!b.line?.moveId)).toBeTrue()
+        const requested = new Set(resolved.mock.calls.map(([id]) => crdtIdKey(id)))
+        expect(nested.some(b => !crdtIdEquals(b.itemId, anchor.itemId) && requested.has(crdtIdKey(b.itemId)))).toBeFalse()
+    } finally {
+        resolved.mockRestore()
+        merges.mockRestore()
+    }
+    const reopened = RmDocument.parse(doc.serialize())
+    const refs = new RefResolver(reopened)
+    const ids = overlay.shapes[0]!.rendered.flatMap(part => part.items.map(ref => refs.toId(ref)!))
+    expect(ids).toHaveLength(22)
+    expect(reopened.findLineItem(ids[0]!)!.leftId).toEqual(gap.leftId)
+    expect(reopened.findLineItem(ids.at(-1)!)!.rightId).toEqual(gap.rightId)
+    const expected = children.map(([id]) => id)
+    expected.splice(at, 0, ...ids)
+    expect(reopened.tree().get(parent)!.children.entries().map(([id]) => id)).toEqual(expected)
+    const fresh = new Set(ids.map(crdtIdKey))
+    expect(writeBlocks(reopened.blocks.filter(b => !('itemId' in b) || !fresh.has(crdtIdKey(b.itemId))))).toEqual(before)
+})
+
+test('a native slot cannot substitute for a missing, ambiguous or erased paint target', () => {
+    for (const kind of ['unknown', 'duplicate', 'blank', 'erased']) {
+        const f = fixture()
+        f.apply(draw('blue', 'a1'))
+        const ref = f.items('blue')[0]!
+        const row = f.line(ref)
+        const table = f.doc.blocks.find(b => b.type === 'authorIds')!.authors
+        if (kind === 'unknown') ref.authorUuid = peer
+        if (kind === 'duplicate') table.set(7, authorUuid.toUpperCase())
+        if (kind === 'blank') {
+            table.set(row.itemId.part1, '')
+            ref.authorUuid = ''
+        }
+        if (kind === 'erased') f.doc.blocks.push({ ...row, line: null, deletedLength: 1 })
+        expect(() => applyOps(f.doc, f.overlay, [order('blue', 'a2', 2)], { authorUuid })).toThrow('Missing projected stroke')
+    }
+})
+
+test('a reserved fresh projection scans the clock once and matches ordinary allocation', () => {
+    const f = fixture()
+    f.apply(draw('blue', 'a1'))
+    const doc = RmDocument.parse(f.doc.serialize())
+    const overlay = structuredClone(f.overlay)
+    const op = draw('green', 'a2', 1, ['a', 'b'])
+    op.paint = { before: null, rank: 0 }
+    const opts = { authorUuid: peer, plannedAuthor: authorUuid, clockFloor: 900 }
+    applyOps(doc, overlay, [op, { type: 'set-opacity', shapeId: 'absent', opacity: 1, version: version(1) }], opts)
+    const clocks = spyOn(f.doc, 'maxClock')
+    try {
+        applyOps(f.doc, f.overlay, [op], opts)
+        expect(clocks).toHaveBeenCalledTimes(1)
+    } finally {
+        clocks.mockRestore()
+    }
+    expect(f.doc.serialize()).toEqual(doc.serialize())
+    expect(f.overlay).toEqual(overlay)
+    expect(f.items('green')).toEqual([901, 902].map(clock => ({ authorUuid: peer, clock })))
+})
+
+test('only an arrow bound across a gap inside the same native group takes its far edge', () => {
+    const doc = RmDocument.parse(readFileSync(join(import.meta.dir, '../../../fixtures/mako-p1.rm')))
+    const refs = new RefResolver(doc)
+    const ref = (clock: number) => refs.toRef(crdtId(1, clock))!
+    const before = ref(19586)
+    const arrow = (color: string, rank: number, above?: ItemRef) => {
+        const op = draw(color, 'a' + rank)
+        op.shape.kind = 'arrow'
+        op.paint = { before, rank, ...(above && { above }) }
+        if (above) op.inkTargets = [{ shapeId: shapeId('pen-' + above.clock), item: above }]
+        return op
+    }
+    const overlay: OverlayDocument = { shapes: [] }
+    applyOps(doc, overlay, [
+        arrow('black', 0), arrow('blue', 1, ref(317)),
+        { ...draw('green', 'a2'), paint: { before, rank: 2 } },
+        arrow('red', 3, ref(19585)),
+    ], { authorUuid })
+    const around = () => {
+        const rows = RmDocument.parse(doc.serialize()).tree().get(crdtId(0, 11))!.children.entries()
+        const names = new Map(overlay.shapes.map(s => [s.rendered[0]!.items[0]!.clock, s.shapeId.slice(6)]))
+        const start = rows.findIndex(([id]) => id.part2 === 19263)
+        return rows.slice(start, start + 7).map(([id]) => names.get(id.part2) ?? id.part2)
+    }
+    expect(around()).toEqual([19263, 'black', 'blue', 'green', 19326, 'red', 20029])
+    // Retaining the binding alone cannot convert an explicit reorder into
+    // another request to stay above that target.
+    applyOps(doc, overlay, [{ ...order('red', 'Zz', 2), paint: { before, rank: 0 } }], { authorUuid })
+    expect(around()).toEqual([19263, 'black', 'blue', 'green', 'red', 19326, 20029])
+})
+
+for (const placement of ['newer before red', 'newer after red', 'reversed records', 'erased newer link']) {
+    test('a bound arrow and ordinary insertion straddle the visible group link, ' + placement, () => {
+        const f = fixture()
+        f.apply(draw('blue', 'a1'), draw('red', 'a2'))
+        const blue = f.line(f.items('blue')[0]!), red = f.line(f.items('red')[0]!)
+        const child = f.doc.createLayer('Nested', { authorUuid })
+        const edge = f.doc.blocks.find(b => b.type === 'sceneGroupItem' && b.nodeId && crdtIdEquals(b.nodeId, child))
+        const tree = f.doc.blocks.find(b => b.type === 'sceneTree' && crdtIdEquals(b.treeId, child))
+        if (edge?.type !== 'sceneGroupItem' || tree?.type !== 'sceneTree') throw Error('Missing group')
+        tree.parentId = edge.parentId = blue.parentId
+        const newer = { ...edge, itemId: f.doc.nextId(authorUuid) }
+        // Two memberships of the same child straddle an unrelated opaque shape.
+        // The higher live stamp wins regardless of either link's physical offset.
+        const after = placement === 'newer after red'
+        const near = after ? edge : newer, far = after ? newer : edge
+        near.leftId = blue.itemId
+        near.rightId = far.leftId = red.itemId
+        far.rightId = crdtId(0, 0)
+        const first = placement.startsWith('newer')
+        f.doc.blocks.splice(f.doc.blocks.indexOf(edge) + (first ? 0 : 1), 0, newer)
+        if (placement === 'erased newer link') f.doc.blocks.push({ ...newer, nodeId: null, deletedLength: 1 })
+        const pen = () => f.doc.appendLine(blue.line!, { authorUuid, parentId: child }).itemId
+        const target = pen(), next = pen()
+        const farWins = after || placement === 'erased newer link'
+        expect(f.view()).toEqual(farWins ? ['blue', 'red', 'pen', 'pen'] : ['blue', 'pen', 'pen', 'red'])
+        const refs = new RefResolver(f.doc)
+        const above = refs.toRef(target)!, before = refs.toRef(next)!
+        const arrow = draw('green', farWins ? 'a4' : 'a1W')
+        arrow.shape.kind = 'arrow'
+        arrow.paint = { above, before, rank: 1 }
+        arrow.inkTargets = [{ shapeId: shapeId('target'), item: above }]
+        f.apply({ ...draw('black', farWins ? 'a3' : 'a1V'), paint: { before, rank: 0 } }, arrow)
+        const group = ['black', 'pen', 'pen', 'green']
+        expect(f.view()).toEqual(farWins ? ['blue', 'red', ...group] : ['blue', ...group, 'red'])
+        expect(f.overlay.shapes.find(s => s.kind === 'arrow')!.inkTargets).toEqual(arrow.inkTargets)
+    })
+}
+
+test('a compact erase of a competing move remains an anchor across a two-layer edit', () => {
+    const f = fixture()
+    f.apply(draw('blue', 'a1'))
+    const origin = f.line(f.pen())
+    const upper = f.doc.createLayer('Upper', { authorUuid: peer })
+    const moved = { ...origin.line!, moveId: origin.itemId }
+    tombstoneItem(origin)
+    f.doc.appendLine(moved, { authorUuid: peer, parentId: origin.parentId })
+    const winner = f.doc.appendLine(moved, { authorUuid, parentId: upper })
+    f.doc.blocks.push({ ...winner, line: null, deletedLength: 4 })
+    expect(f.view()).toEqual(['blue'])
+    f.apply({ ...draw('red', 'a2'), paint: { before: f.items('blue')[0]!, rank: 0 } })
+    expect(f.view()).toEqual(['red', 'blue'])
+    f.apply(order('red', 'a3', 2), { ...draw('green', 'a4'), layer: layerIdToRef(f.doc, upper) })
+    expect(f.view()).toEqual(['blue', 'red', 'green'])
+    expect(f.line(f.items('green')[0]!).leftId).toEqual(crdtId(winner.itemId.part1, winner.itemId.part2 + 3))
+})
+
+test('ordering a projection still rejects unsupported repeated text fields', () => {
+    const f = fixture()
+    f.apply(draw('blue', 'a1'))
+    createRootText(f.doc)
+    f.doc.blocks.push({ ...f.doc.rootTextBlock!, extraData: Uint8Array.of(99) })
+    expect(() => f.apply(order('blue', 'a2', 2))).toThrow('Unsupported repeated native text fields')
+})
+
+function layeredHistory() {
+    const f = fixture()
+    f.apply(draw('blue', 'a1'))
+    const origin = f.line(f.pen())
+    const sample = origin.line!
+    tombstoneItem(origin)
+    origin.deletedLength = 3
+    const upper = f.doc.createLayer('Upper', { authorUuid: peer })
+    const previous = f.doc.appendLine(sample, { authorUuid })
+    const moved = { ...sample, moveId: origin.itemId }
+    const older = f.doc.appendLine(moved, { authorUuid: peer, parentId: upper })
+    const winner = f.doc.appendLine(moved, { authorUuid, parentId: upper })
+    return { f, previous, upper, older, winner }
+}
+
+test('a fresh projection follows its layer frontier without disturbing historical moves in another layer', () => {
+    const { f, previous, upper, older, winner } = layeredHistory()
+    const before = f.doc.serialize()
+    const op = draw('green', 'a2', 2, ['one', 'two'])
+    f.apply({ ...op, paint: { before: null, rank: 0 } })
+    const [first, last] = f.items('green').map(f.line)
+    expect(f.doc.blocks.slice(-5)).toEqual([previous, first, last, older, winner])
+    expect(first!.leftId).toEqual(previous.itemId)
+    expect(last!.leftId).toEqual(first!.itemId)
+    for (const item of [first!, last!]) expect(item.rightId).toEqual(crdtId(0, 0))
+    expect(f.view()).toEqual(['blue', 'pen', 'green/one', 'green/two', 'pen'])
+    expect(f.doc.appendFrontier(previous.parentId)).toEqual(last!.itemId)
+    expect(f.doc.appendFrontier(upper)).toEqual(winner.itemId)
+    const ids = [...f.doc.tree().walk()].map(([id]) => crdtIdKey(id))
+    expect(ids).toContain(crdtIdKey(winner.itemId))
+    expect(ids).not.toContain(crdtIdKey(older.itemId))
+    const at = f.doc.blocks.length - 4
+    expect(writeBlocks([...f.doc.blocks.slice(0, at), ...f.doc.blocks.slice(at + 2)])).toEqual(before)
+})
+
+function groupedHistory() {
+    const { f, previous, upper, winner } = layeredHistory()
+    const child = f.doc.createLayer('Nested', { authorUuid: peer })
+    const edge = f.doc.blocks.find(b => b.type === 'sceneGroupItem' && b.nodeId && crdtIdEquals(b.nodeId, child))
+    const tree = f.doc.blocks.find(b => b.type === 'sceneTree' && crdtIdEquals(b.treeId, child))
+    if (edge?.type !== 'sceneGroupItem' || tree?.type !== 'sceneTree') throw Error('Missing group')
+    tree.parentId = edge.parentId = upper
+    edge.leftId = winner.itemId
+    f.doc.blocks.splice(f.doc.blocks.indexOf(edge), 1)
+    f.doc.blocks.push(edge, {
+        ...edge, nodeId: null, deletedLength: 1, itemId: f.doc.nextId(peer), leftId: edge.itemId,
+    })
+    f.doc.appendLine(previous.line!, { authorUuid: peer, parentId: child })
+    return { f, previous, upper, child, edge }
+}
+
+test('fresh ink crosses only other layers’ group records, preserving their full scene and origins', () => {
+    const { f, previous, upper, child } = groupedHistory()
+    const full = RmDocument.parse(f.doc.serialize()), overlay = structuredClone(f.overlay)
+    const op = draw('green', 'a2', 2, ['one', 'two'])
+    // Resolve from the index alone to keep the ordinary physical file tail.
+    applyOps(full, overlay, [op], { authorUuid })
+    f.apply({ ...op, paint: { before: null, rank: 0 } })
+    const at = f.doc.blocks.indexOf(previous) + 1
+    const added = f.doc.blocks.slice(at, at + 2)
+    expect(added).toEqual(f.items('green').map(f.line))
+    expect(writeBlocks([...f.doc.blocks.slice(0, at), ...f.doc.blocks.slice(at + 2), ...added])).toEqual(full.serialize())
+    expect(f.overlay).toEqual(overlay)
+    const reopened = RmDocument.parse(f.doc.serialize())
+    const actual = reopened.tree(), expected = full.tree()
+    for (const id of [previous.parentId, upper, child]) {
+        expect(actual.get(id)!.children.orderedIds()).toEqual(expected.get(id)!.children.orderedIds())
+        expect(reopened.appendFrontier(id)).toEqual(full.appendFrontier(id))
+    }
+    expect([...actual.walk()].map(([id]) => id)).toEqual([...expected.walk()].map(([id]) => id))
+})
+
+for (const obstacle of ['version', 'header', 'value', 'missing parent', 'own membership', 'same layer']) {
+    test('a group prevents physical relocation with ' + obstacle, () => {
+        const { f, previous, edge } = groupedHistory()
+        if (obstacle === 'version') edge.version = { min: 1, current: 2 }
+        if (obstacle === 'header') edge.headerExtension = Uint8Array.of(8)
+        if (obstacle === 'value') edge.extraValueData = Uint8Array.of(8)
+        if (obstacle === 'missing parent') edge.parentId = crdtId(1, 999)
+        if (obstacle === 'own membership') edge.nodeId = previous.parentId
+        if (obstacle === 'same layer') {
+            edge.parentId = previous.parentId
+            edge.leftId = previous.itemId
+        }
+        const old = f.doc.blocks.slice()
+        f.apply({ ...draw('green', 'a2'), paint: { before: null, rank: 0 } })
+        expect(f.doc.blocks).toEqual([...old, f.line(f.items('green')[0]!)])
+    })
+}
+
+for (const obstacle of ['opaque record', 'extended line', 'future line', 'scene text', 'image', 'moved frontier', 'erased frontier']) {
+    test('a fresh projection stays at file end with ' + obstacle, () => {
+        const { f, upper, older, previous } = layeredHistory()
+        if (obstacle === 'opaque record') f.doc.blocks.push({
+            type: 'raw', blockType: 201, version: { min: 0, current: 1 },
+            data: Uint8Array.of(44), extraData: new Uint8Array(), parseError: null,
+        })
+        if (obstacle === 'extended line') older.extraValueData = Uint8Array.of(5)
+        if (obstacle === 'future line') older.version.current = 9
+        if (obstacle === 'scene text') f.doc.blocks.push({
+            ...older, type: 'sceneTombstoneItem', __wireType: 6, version: { min: 0, current: 1 },
+            itemId: f.doc.nextId(authorUuid), deletedLength: 1,
+        })
+        if (obstacle === 'image') f.apply({
+            type: 'insert-image', layer: layerIdToRef(f.doc, upper), assetUuid: peer, filename: peer + '.png',
+            vertices: [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1, 0, 10, 0, 1],
+        })
+        if (obstacle === 'moved frontier') previous.line!.moveId = older.line!.moveId
+        if (obstacle === 'erased frontier') tombstoneItem(previous)
+        const old = f.doc.blocks.slice()
+        f.apply({ ...draw('green', 'a2'), paint: { before: null, rank: 0 } })
+        expect(f.doc.blocks).toEqual([...old, f.line(f.items('green')[0]!)])
+    })
+}

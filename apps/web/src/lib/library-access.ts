@@ -165,6 +165,7 @@ export class LibraryAccess {
         this.device = (await saveRotation(scope.key, this.device, signedIn, sealed))!
     }
 
+    get timingEpoch() { return this.device.epoch }
     get generation() { return this.record.generation ?? 0 }
     // Cached access has no fresh server decision about an unfinished import.
     get convert() { return this.record.import }

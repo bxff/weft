@@ -1,5 +1,6 @@
 import { mountCanvas } from './editor'
 import { listen, mountedMode, protocol, request } from './frame-port'
+import { listenTimings } from '../../../packages/sync-engine/src/local-timing'
 
 // The packaged editor pins its exact companion. The older website entry
 // still accepts the ephemeral loopback port of an already installed client.
@@ -17,8 +18,18 @@ export function receivePage(host: HTMLElement, menu: HTMLElement, origin?: strin
         const focus = () => port.postMessage({ op: 'focus' })
         window.addEventListener('blur', focus, { signal })
         window.addEventListener('focus', focus, { signal })
+        let unsubscribe: (() => void) | undefined
+        signal.addEventListener('abort', () => unsubscribe?.(), { once: true })
         listen(port, signal, async message => {
             if (message.op === 'flush' && editor) return editor.flush()
+            if (message.op === 'measure' && origin && editor && !editor.readOnly) {
+                // Replacing the listener invalidates any unfinished edit.
+                // Acknowledge on this same ordered port after preceding rows.
+                unsubscribe?.()
+                unsubscribe = message.enabled ? listenTimings(row => port.postMessage({ op: 'timing', row })) : undefined
+                port.postMessage({ op: 'measuring' })
+                return
+            }
             if (message.op !== 'open' || opened) throw Error('Reopen this page on your Mac.')
             opened = true
             let complete = true

@@ -12,6 +12,7 @@ import { checkEditor } from './mac-static.mjs'
 import { index } from './mac-index.ts'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildCompanion } from '../../web/scripts/package-mac.mjs'
+import { checkedTiming } from '../../../packages/sync-engine/src/local-timing.ts'
 import init, { desktop_differences, desktop_edit, reconcile_overlay } from '../../../device/target/revisions/weft_revisions.js'
 
 const expect = playwrightExpect.configure({ timeout: 15_000 })
@@ -120,6 +121,9 @@ async function visit(browser, readOnly, run, expected = []) {
         // A test that holds a write registers a page route which runs
         // before context.route. Count each request at the browser instead.
         context.on('request', request => {
+            if (/weft-local-timing|weft-mac-timings\.json|"stages":/.test(
+                [request.url(), JSON.stringify(request.headers()), request.postData()].join(' ')))
+                failures.push('Timing data left the browser')
             if (request.url() === origin + '/api/save') saves++
             if (request.url() === origin + '/api/copy') {
                 assert.equal(run, recoverPhotoDraft)
@@ -151,6 +155,16 @@ async function visit(browser, readOnly, run, expected = []) {
             })
         })
         const page = await context.newPage()
+        // Keep the live desktop pickup and draft-write scenario running
+        // through a denied diagnostics database on the host origin.
+        if (run === desktopPickup) await page.addInitScript(() => {
+            if (window !== parent) return
+            const open = IDBFactory.prototype.open
+            IDBFactory.prototype.open = function (...args) {
+                if (args[0] === 'weft-local-timing') throw new DOMException('Denied', 'SecurityError')
+                return open.apply(this, args)
+            }
+        })
         await page.goto(url)
         await expect(page).toHaveTitle('Try Weft for macOS')
         await expect(page.getByRole('button', { name: /Fieldwork/ })).toBeVisible()
@@ -257,6 +271,25 @@ async function openBook(page) {
     await button(page, /Sketchbook/).click()
 }
 
+async function localTimings(page) {
+    await button(page, 'Timings').click()
+    const dialog = page.getByRole('dialog', { name: 'Local timings' })
+    await expect(dialog.getByRole('status')).toBeVisible()
+    return dialog
+}
+
+async function timingRows(page) {
+    const dialog = await localTimings(page)
+    const [file] = await Promise.all([page.waitForEvent('download'), button(dialog, 'Download JSON').click()])
+    assert.equal(file.suggestedFilename(), 'weft-mac-timings.json')
+    const raw = await readFile(await file.path(), 'utf8')
+    assert(![...markers, 'Sample column', 'Sample label'].some(marker => raw.includes(marker)))
+    const saved = JSON.parse(raw)
+    assert.deepEqual(saved, { version: 1, unit: 'ms', rows: saved.rows.map(checkedTiming) })
+    await button(dialog, 'Done').click()
+    return saved.rows
+}
+
 async function printed(page, id, color) {
     await expect(picker(page)).toHaveValue(id)
     await expect(canvas(page)).toBeVisible()
@@ -315,6 +348,13 @@ async function edit(page) {
     await expect(editor(page).locator('.tl-canvas')).toHaveCount(0)
     await button(page, 'Back to library').click()
     await expect(button(page, /Fieldwork/)).toBeVisible()
+    const rows = await timingRows(page)
+    assert(rows.some(row => row.kind === 'macOpen' && row.result === 'ready' &&
+        row.stages.at(-1)[0] === 'openEditor' && row.stages.some(([name]) => name === 'preparePage')))
+    assert(rows.some(row => row.kind === 'macOpen' && row.result === 'failed'))
+    assert(rows.some(row => row.result === 'saved' && row.stages.at(-1)[0] === 'rebind' &&
+        row.stages.some(([name]) => name === 'writeDraft')))
+    assert(!rows.some(row => row.kind === 'macSend'), 'Cancelling the confirmation cannot count as sending')
 }
 
 async function reopen(page) {
@@ -333,6 +373,8 @@ async function reopen(page) {
     await checkPatternFills(page)
     await button(page, 'Back to library').click()
     await expect(button(page, /Sketchbook/)).toBeVisible()
+    const rows = await timingRows(page)
+    assert(rows.length && rows.every(row => row.kind === 'macOpen'), 'Read-only views cannot report draft writes')
 }
 
 async function download(page, name) {
@@ -345,6 +387,9 @@ async function download(page, name) {
 // and append to the desktop page before the new index has reached disk.
 // Keep writing into the pending Mac draft, then load both edits together.
 async function desktopPickup(page, _url, restart) {
+    const timings = await localTimings(page)
+    await expect(timings).toContainText('Timing history is unavailable.')
+    await button(timings, 'Done').click()
     const path = join(library, photo, sheet + '.rm')
     const content = join(library, photo + '.content'), meta = join(library, photo + '.metadata')
     const layout = JSON.parse(await readFile(content, 'utf8'))
@@ -565,6 +610,10 @@ async function recoverPhotoDraft(page, _url, restart) {
     assert.deepEqual(await readFile(join(library, name)), revived)
     await rename(join(dir, archive, 'exchange.rm'), join(library, name))
     await index(library, files)
+    await button(page, 'Back to library').click()
+    const sends = (await timingRows(page)).filter(row => row.kind === 'macSend')
+    assert.deepEqual(sends.map(row => row.result), ['waiting'], 'Launching the desktop app cannot prove pickup')
+    assert.deepEqual(sends[0].stages.map(([stage]) => stage), ['localQueue', 'sendDraft', 'refresh'])
 }
 
 // The first page this browser opens has native ink and a photo plus a
@@ -628,7 +677,17 @@ async function offline(page, _url, restart) {
     await openBook(page)
     await expect(label(page)).toHaveText('Sample label')
     assert.equal(await canvas(page).evaluate(() => !!navigator.serviceWorker?.controller), false)
+    assert.equal(await canvas(page).evaluate(async () => typeof indexedDB.databases === 'function' &&
+        (await indexedDB.databases()).some(db => db.name === 'weft-local-timing')), false)
     await checkPatternFills(page)
+    await button(page, 'Back to library').click()
+    const control = await localTimings(page)
+    await button(control, 'Pause recording').click()
+    await expect(button(control, 'Resume recording')).toBeVisible()
+    page.once('dialog', dialog => dialog.accept())
+    await button(control, 'Clear history').click()
+    await expect(control).toContainText('No timings recorded yet.')
+    await button(control, 'Done').click()
     await restart()
     await openBook(page)
     await expect(label(page)).toHaveText('Sample label')
@@ -642,6 +701,12 @@ async function offline(page, _url, restart) {
     await expect(label(page)).toHaveText('Sample label')
     const bytes = saved.request().postDataJSON().ink
     assert.equal(await download(page, 'Download draft'), bytes)
+    await button(page, 'Back to library').click()
+    const after = await localTimings(page)
+    await expect(after).toContainText('No timings recorded yet.')
+    await button(after, 'Resume recording').click()
+    await expect(button(after, 'Pause recording')).toBeVisible()
+    await button(after, 'Done').click()
     // Kill both loopback listeners. The next editor has a new origin and
     // must reconstruct the saved drawing and its editable label from disk.
     await restart()
@@ -666,6 +731,10 @@ async function offline(page, _url, restart) {
     await expect(label(page)).toHaveText('Sample label')
     await expect(button(page, 'Send page')).toBeEnabled()
     assert.equal(await download(page, 'Download draft'), bytes)
+    await button(page, 'Back to library').click()
+    const rows = await timingRows(page)
+    assert(rows.some(row => row.kind === 'macOpen' && row.result === 'failed' && row.stages.at(-1)[0] === 'openEditor'))
+    assert(rows.some(row => row.kind === 'macOpen' && row.result === 'ready'))
 }
 
 // A reload can destroy the editor's MessagePort between pen-up and the
@@ -707,6 +776,15 @@ async function interrupted(page) {
         await expect(button(page, 'Send page')).toBeEnabled()
         assert.equal((await download(page, 'Download draft')) === ink, !reject)
     }
+    // Never contact a desktop app. Decline only this handoff at the local endpoint.
+    await page.route('**/api/send', route => route.fulfill({ status: 409, json: { error: 'Handoff declined.' } }), { times: 1 })
+    await button(page, 'Send page').click()
+    await button(page.getByRole('dialog'), 'Send and open reMarkable').click()
+    await expect(page.getByRole('alert')).toHaveText('Handoff declined.')
+    await button(page, 'Back to library').click()
+    const rows = await timingRows(page)
+    assert.deepEqual(rows.filter(row => row.kind === 'macSave').map(row => row.result).sort(), ['failed', 'saved'])
+    assert.deepEqual(rows.filter(row => row.kind === 'macSend').map(row => row.result), ['failed'])
 }
 
 async function recoverSave(page, url) {
@@ -1230,7 +1308,7 @@ try {
     await rename(recoveredPage, join(home, 'recovered'))
     await visit(browser, false, photoDraft)
     await visit(browser, false, offline)
-    await visit(browser, false, interrupted, [['failed', '/api/save']])
+    await visit(browser, false, interrupted, [['failed', '/api/save'], [409, '/api/send']])
     await visit(browser, false, recoverSave, [['failed', '/api/save'], [409, '/api/save']])
     assert.deepEqual(await snapshot(library), original)
     await visit(browser, false, reviewLegacyDraft, [['failed', '/api/asset'], [409, '/api/archive']])

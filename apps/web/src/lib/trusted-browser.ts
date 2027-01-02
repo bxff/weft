@@ -1,3 +1,5 @@
+import { forgetTimingHistory } from './local-timing'
+
 // This key never leaves the browser. After sign-out the encrypted copy
 // it opens is available only through an authenticated account request.
 type BrowserDevice = {
@@ -85,12 +87,20 @@ export function saveRotation(account: string, original: BrowserDevice, current: 
 export const browserTab = typeof window !== 'undefined' && globalThis.crypto?.randomUUID?.()
 
 export async function clearBrowserAccess(account: string, forget = false) {
+    let epoch: string | undefined
     await device(account, prior => {
+        epoch = prior?.epoch
         if (forget || !prior) return
         const next = { ...prior, epoch: crypto.randomUUID() }
         delete next.cache
         return next
     })
+    // Give the separate database a chance to clear before redirecting.
+    // Even if blocked, its old epoch cannot be opened on the next sign-in.
+    if (epoch) await Promise.race([
+        forgetTimingHistory(epoch).catch(() => {}),
+        new Promise(resolve => setTimeout(resolve, 200)),
+    ])
     if (forget && typeof BroadcastChannel !== 'undefined') {
         const tabs = new BroadcastChannel('weft-forget')
         tabs.postMessage({ account, sender: browserTab })

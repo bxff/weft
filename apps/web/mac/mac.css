@@ -54,6 +54,13 @@
 .mac-panel ol { list-style: decimal; padding-left: 20px; }
 .mac-panel b, .mac-start b { font-weight: 600; }
 .mac-actions { margin-top: 24px; justify-content: flex-end; gap: 10px; }
+.mac-timings { width: min(510px, calc(100% - 32px)); font-variant-numeric: tabular-nums; }
+.mac-timings .mac-actions { flex-wrap: wrap; margin-top: 10px; gap: 4px 18px; }
+.mac-timings details { border-top: 1px solid #dde1dd; padding: 10px 0; font-size: 14px; }
+.mac-timings summary { cursor: pointer; }
+.mac-timings details b { float: right; }
+.mac-timings details div { margin: 6px 0 0 16px; }
+.mac-timings time { display: block; color: #555e58; font-size: 13px; margin: 3px 0 0 16px; }
 .mac-reader { position: fixed; inset: 0; display: flex; flex-direction: column; }
 .mac-toolbar { padding: 10px 64px 10px 16px; border-bottom: 1px solid #e1e4e1; gap: 10px; }
 .mac-toolbar h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 16px; font-weight: 550; flex: 1; }

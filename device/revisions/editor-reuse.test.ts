@@ -334,7 +334,7 @@ for (const field of ['pen', 'column']) for (const full of [true, false]) test.se
     }
     const scan = EditSet.changed_frames, body = codec.readBodyFrames
     const forceFull = full && spyOn(EditSet, 'changed_frames').mockReturnValue(undefined)
-    const decoder = spyOn(RmDocument, 'parse').mockImplementation((bytes, options) => {
+    const decoder = spyOn(RmDocument, 'parse').mockImplementation((...[bytes, options]: Parameters<typeof parse>) => {
         const doc = parse(bytes, options)
         const span = bytes instanceof Uint8Array && bytes.length > accepted.length && scan(accepted, bytes)
         if (span) change(doc.blocks[span[0]!]!)
@@ -475,7 +475,7 @@ test.serial('equal-length signed parents with one different coordinate cannot sh
     const reader = await coldReader(key, book)
     for (const [page, expected] of [[a, [20, 40]], [b, [21]]] as const) {
         const { doc, overlay } = await reader.editorPage(page)
-        expect([...doc.tree().walk()].flatMap(([, line]) => line.kind === 'line' ? [line.points[0]!.x] : [])).toEqual(expected)
+        expect([...doc.tree().walk()].flatMap(([, line]) => line.kind === 'line' ? [line.points[0]!.x] : [])).toEqual([...expected])
         expect(auditOverlay(doc, overlay)).toEqual([])
     }
 })

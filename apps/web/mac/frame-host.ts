@@ -1,6 +1,7 @@
 import { valid_asset_filename } from '../../../device/target/revisions/weft_revisions.js'
 import type { PageInput, Sheet } from './page'
 import { listen, mountedMode, protocol, request } from './frame-port'
+import { startTiming } from '../../../packages/sync-engine/src/local-timing'
 
 export async function connectEditor(host: HTMLElement, origin: string, sheet: Sheet, input: PageInput) {
     const stop = new AbortController()
@@ -17,6 +18,8 @@ export async function connectEditor(host: HTMLElement, origin: string, sheet: Sh
     let saving = false
     let mounted = false
     let editable = false
+    const history = input.timings
+    let resets = 0
     let loaded = false
     let away = false
     let resume: (() => void) | undefined
@@ -44,17 +47,35 @@ export async function connectEditor(host: HTMLElement, origin: string, sheet: Sh
         switch (message?.op) {
             case 'closed': return disconnect()
             case 'focus': return focus()
+            case 'measuring':
+                if (resets) resets--
+                return
+            case 'timing':
+                // A guest has no history access. It can only report an edit
+                // on the live, writable port. record rebuilds the bounded row.
+                if (editable && !resets && history?.recording) history.record(message.row)
+                return
             case 'photo':
                 if (typeof message.name !== 'string' || !valid_asset_filename(message.name))
                     throw Error('Invalid photo name.')
                 return input.asset(message.name, signal)
-            case 'save':
+            case 'save': {
                 if (!editable || saving || !(message.ink instanceof Uint8Array) ||
                     !(message.overlay instanceof Uint8Array)) throw Error('Cannot save this page.')
                 saving = true
-                try { await input.save(message.ink, message.overlay) }
-                finally { saving = false }
+                // The guest normally reports through session rebind. If it
+                // disappears mid-write, only the host can report that write.
+                const detached = startTiming('macSave')
+                let saved = false
+                try {
+                    await input.save(message.ink, message.overlay)
+                    saved = true
+                } finally {
+                    saving = false
+                    if (signal.aborted) detached?.finish(saved ? 'saved' : 'failed', 'writeDraft')
+                }
                 return
+            }
             case 'status': {
                 const value = message.value
                 if (value === 'saved' || value === 'saving') input.status(value)
@@ -91,8 +112,24 @@ export async function connectEditor(host: HTMLElement, origin: string, sheet: Sh
         mounted = true
         const mode = result instanceof Uint8Array && result.length === 1 ? result[0] : undefined
         editable = !sheet.readOnly && mode === mountedMode.editable
+        if (editable && history) {
+            let generation: string | undefined
+            let enabled: boolean | undefined
+            const sync = () => {
+                if (signal.aborted || generation === history.generation && enabled === history.recording) return
+                generation = history.generation
+                enabled = history.recording
+                // No epoch or profile data crosses the port. Discard any
+                // queued pre-clear rows until the guest replaces its tap.
+                resets++
+                try { port1.postMessage({ op: 'measure', enabled }) } catch { /* Optional. */ }
+            }
+            signal.addEventListener('abort', history.subscribe(sync), { once: true })
+            sync()
+        }
         return {
             editable,
+            complete: mode === mountedMode.editable || mode === mountedMode.preview,
             previewComplete: !!sheet.readOnly && mode === mountedMode.preview,
             onReturn(listener?: () => void) { resume = listener },
             async flush() { await request(port1, { op: 'flush' }, signal) },

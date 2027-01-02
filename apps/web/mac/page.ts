@@ -2,6 +2,7 @@ import { convertLegacyPage, HEADER_V6 } from '@weft/rm-format'
 import { PDF_INK_PER_PT } from '@weft/rm-ink/sheet'
 import init, { document_pages, page_index } from '../../../device/target/revisions/weft_revisions.js'
 import { NotebookPdf } from '../src/lib/pdf-render'
+import type { TimingHistory } from '../src/lib/local-timing'
 import type { NotebookPage } from '../src/lib/tldraw/controller'
 import { connectEditor } from './frame-host'
 import { localPeer } from './frame-port'
@@ -22,6 +23,8 @@ export type PageInput = {
     detached?: boolean
     focus?: NotebookPage['initialFocus']
     disconnected?: () => void
+    prepared?: () => void
+    timings?: TimingHistory
 }
 
 // Only these values may cross the browser frame boundary. The desktop
@@ -110,5 +113,6 @@ export async function preparePage(input: PageInput): Promise<Sheet> {
 export async function mountPage(host: HTMLElement, input: PageInput) {
     const sheet = await preparePage(input)
     input.signal.throwIfAborted()
+    input.prepared?.()
     return connectEditor(host, localPeer(), { ...sheet, focus: input.focus }, input)
 }

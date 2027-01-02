@@ -13,7 +13,8 @@ async function holdPaint(page: Page, count: number) {
     const doc = RmDocument.empty(authorUuid)
     doc.appendLines(Array.from({ length: count }, (_, i) => {
         const x = i < 2 ? 10 + i * 190 : (i % 22) * 24
-        const y = i < 2 ? 10 : 240 + Math.floor(i / 22) * 42
+        // Keep the drag well inside the viewport, away from edge scrolling.
+        const y = i < 2 ? 260 : 490 + Math.floor(i / 22) * 42
         return {
             kind: 'line' as const, color: PenColor.BLACK, tool: Pen.PENCIL_2,
             points: polylineToPoints([{ x, y }, { x: x + 80, y: y + 110 }], { width: 40 }),
@@ -30,6 +31,7 @@ async function holdPaint(page: Page, count: number) {
     await page.waitForFunction(() => 'editor' in window)
     const detail = page.locator('[data-weft-ink-ready] canvas[data-weft-paper-pro-ink][data-camera]')
     await expect(detail).toBeVisible()
+    await page.keyboard.press('v')
     const burst = await detail.evaluateHandle((canvas: HTMLCanvasElement) => {
         const editor = (window as unknown as { editor: Editor }).editor
         const lines = editor.getCurrentPageShapesSorted().filter(s => s.type === 'draw')
@@ -55,11 +57,21 @@ async function holdPaint(page: Page, count: number) {
             Reflect.apply(original, this, arguments)
         }
         const start = canvas.toDataURL()
-        move(0, 20)
+        const first = lines[0]!
         return {
+            point: () => editor.pageToScreen(editor.getShapePageBounds(first.id)!.center).toJson(),
+            dragging: () => editor.inputs.getIsPointing() && editor.isIn('select.translating') &&
+                editor.getOnlySelectedShapeId() === first.id && editor.getShape(first.id)?.x !== first.x,
+            x: () => editor.getShape(first.id)!.x,
             held: () => !!resume,
-            remove: () => editor.deleteShape(lines[1]!.id),
-            reorder: () => editor.bringToFront([lines[0]!.id]),
+            remove: () => {
+                editor.deleteShape(lines[1]!.id)
+                return !editor.getShape(lines[1]!.id)
+            },
+            reorder: () => {
+                editor.bringToFront([first.id])
+                return editor.getCurrentPageShapesSorted().at(-1)?.id === first.id
+            },
             move, frames,
             release: () => resume!(),
             same: () => canvas.toDataURL() === start,
@@ -68,12 +80,13 @@ async function holdPaint(page: Page, count: number) {
             restore: () => { Worker.prototype.postMessage = original },
         }
     })
-    await expect.poll(() => burst.evaluate(b => b.held())).toBe(true)
     return { burst, detail }
 }
 
 test('a busy ink worker gets the latest strokes at the next paint', async ({ page }) => {
     const { burst, detail } = await holdPaint(page, 2)
+    await burst.evaluate(b => b.move(0, 20))
+    await expect.poll(() => burst.evaluate(b => b.held())).toBe(true)
     await burst.evaluate(async b => {
         for (let i = 0; i < 6; i++) {
             b.move(i % 2, 40 + i * 4)
@@ -98,20 +111,37 @@ test('a busy ink worker gets the latest strokes at the next paint', async ({ pag
 for (const change of ['erase', 'reorder', 'drag'] as const) {
     test(`a dense sheet only presents an intermediate drag if the strokes still match (${change})`, async ({ page }) => {
         const { burst, detail } = await holdPaint(page, 161)
-        const intermediate = await burst.evaluate(async (b, change) => {
-            if (change === 'erase') b.remove()
-            else if (change === 'reorder') b.reorder()
-            else b.move(0, 40)
-            await new Promise(requestAnimationFrame)
-            await new Promise(requestAnimationFrame)
-            b.restore()
-            b.release()
-            // Publishing the held bitmap is synchronous. The new one
-            // cannot arrive until the next worker event.
-            return { pixels: b.pixels(), changed: !b.same() }
-        }, change)
-        expect(intermediate.changed).toBe(change === 'drag')
-        await expect(detail).toBeVisible()
-        await expect.poll(() => burst.evaluate((b, old) => b.pixels() !== old, intermediate.pixels)).toBe(true)
+        // Two standalone shape updates can commit two revisions. Hold a real
+        // pointer so all three cases begin with the same unfinished movement.
+        const { x, y } = await burst.evaluate(b => b.point())
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        try {
+            await page.mouse.move(x + 24, y)
+            await expect.poll(() => burst.evaluate(b => b.held() && b.dragging())).toBe(true)
+            const firstX = await burst.evaluate(b => b.x())
+            if (change === 'erase') expect(await burst.evaluate(b => b.remove())).toBe(true)
+            else if (change === 'reorder') expect(await burst.evaluate(b => b.reorder())).toBe(true)
+            else {
+                await page.mouse.move(x + 48, y)
+                await expect.poll(() => burst.evaluate(b => b.x())).toBeGreaterThan(firstX)
+            }
+            const intermediate = await burst.evaluate(async b => {
+                await new Promise(requestAnimationFrame)
+                await new Promise(requestAnimationFrame)
+                const dragging = b.dragging()
+                b.restore()
+                b.release()
+                // The next worker response can only arrive after this event.
+                return { dragging, pixels: b.pixels(), changed: !b.same() }
+            })
+            expect(intermediate.dragging).toBe(true)
+            expect(intermediate.changed).toBe(change === 'drag')
+            await expect(detail).toBeVisible()
+            await expect.poll(() => burst.evaluate((b, old) => b.pixels() !== old, intermediate.pixels)).toBe(true)
+        } finally {
+            await burst.evaluate(b => b.restore())
+            await page.mouse.up()
+        }
     })
 }

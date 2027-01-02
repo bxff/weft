@@ -1,4 +1,5 @@
 import type { Actions, Sheet } from './page'
+import type { LocalTiming } from '../../../packages/sync-engine/src/local-timing'
 
 // Both origins are chosen by the same loopback server at launch. Never
 // infer the connection peer from a URL, referrer or incoming message.
@@ -19,6 +20,9 @@ export type Request =
     | { op: 'flush' | 'closed' | 'focus' }
     | { op: 'photo'; name: string }
     | { op: 'save'; ink: Uint8Array; overlay: Uint8Array }
+    | { op: 'measure'; enabled: boolean }
+    | { op: 'measuring' }
+    | { op: 'timing'; row: LocalTiming }
     | { op: 'status'; value: Parameters<Actions['status']>[0] }
 
 export function request(port: MessagePort, message: Request, signal: AbortSignal) {

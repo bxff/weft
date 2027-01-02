@@ -199,6 +199,7 @@ export function sameEditInputs(before: Inputs, after: Inputs, ops: LocalOp[]) {
         }
         if ('item' in op) items.add(itemRefKey(op.item))
         if ('paint' in op && op.paint?.before) items.add(itemRefKey(op.paint.before))
+        if ('paint' in op && op.paint?.above) items.add(itemRefKey(op.paint.above))
         if (op.type === 'remove-ink') for (const item of op.items) items.add(itemRefKey(item))
         if (op.type === 'transform-ink') for (const item of op.items) items.add(itemRefKey(item.ref))
     }
@@ -456,7 +457,14 @@ function applyLocalOps(
     // Concurrent reservations move the entire allocation, including implicit
     // character clocks. Older references keep their original identities.
     const plannedAuthor = (opts.plannedAuthor ?? opts.authorUuid).toLowerCase()
-    const high = opts.plannedAuthor || opts.clockFloor ? doc.maxClock() : Infinity
+    // A new projection without source references cannot name a provisional
+    // ID. Its append already checks the whole page clock after reservation.
+    const only = ops.length === 1 && ops[0]?.type === 'upsert-shape' ? ops[0] : undefined
+    let slot = only ? overlay.shapes.findIndex(s => s.shapeId === only.shape.shapeId) : -1
+    const fresh = only && slot < 0 && !overlay.tombstones?.[only.shape.shapeId] && !only.expectedDetached &&
+        !only.layer && !only.onNewLayer && !only.paint?.before && !only.inkChildren && !only.inkTargets &&
+        only.parts.some(p => p.strokes.length)
+    const high = (opts.plannedAuthor || opts.clockFloor) && !fresh ? doc.maxClock() : Infinity
     const offset = Math.max(0, (opts.clockFloor ?? 0) - high)
     if (opts.clockFloor !== undefined) doc.reserveThrough(opts.clockFloor)
     // A new author has no slot on the starting page. Determine the slot
@@ -466,7 +474,7 @@ function applyLocalOps(
     const resolve = <T extends LayerRef>(ref: T) => ref.clock > high && ref.authorUuid?.toLowerCase() === plannedAuthor
         ? { ...ref, authorUuid: opts.authorUuid, clock: ref.clock + offset } : ref
     const position = (value: PaintPosition | undefined) =>
-        value?.before ? { ...value, before: resolve(value.before) } : value
+        value?.before ? { ...value, before: resolve(value.before), ...(value.above && { above: resolve(value.above) }) } : value
     const bind = (op: InkTransform | NativeReplacement, block: PaintItem) => {
         result.nativeIds ??= new Map()
         const ref = { authorUuid: opts.authorUuid.toLowerCase(), clock: block.itemId.part2 }
@@ -477,10 +485,9 @@ function applyLocalOps(
     // An ordered map preserves replacement order and appends a recreated shape.
     // One edit needs a single lookup. Native-only edits never need the map.
     let shapes: Map<string, OverlayShape> | undefined
-    let slot = -1
     const lookup = (id: string) => {
         if (ops.length === 1) {
-            slot = overlay.shapes.findIndex(shape => shape.shapeId === id)
+            if (id !== only?.shape.shapeId) slot = overlay.shapes.findIndex(shape => shape.shapeId === id)
             return overlay.shapes[slot]
         }
         if (!shapes) {

@@ -3,6 +3,7 @@
     import type { Access } from '$lib/keys'
     import { signOut } from '$lib/auth'
     import LibraryPassword from './LibraryPassword.svelte'
+    import LocalTimings from './LocalTimings.svelte'
     import AccountDevices from './AccountDevices.svelte'
     import CreemBilling from './CreemBilling.svelte'
     import RecoveryCode from './RecoveryCode.svelte'
@@ -145,5 +146,6 @@
         <p>Your recent notes are available offline while you’re signed in. Sign out on shared computers.</p>
         <button class="wf-link" {disabled} onclick={() => update('forget')}>Forget this browser</button>
     </section>
+    <LocalTimings {access} epoch={account.timingEpoch} />
     <AccountDevices {access} {account} {disabled} {manage} />
 </div>

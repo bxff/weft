@@ -3,6 +3,9 @@ import { createRoot } from 'react-dom/client'
 import { ArrowLeft, ChevronRight, CircleHelp, FileText, Folder, Notebook, RefreshCw, Search, X } from 'lucide-react'
 import { call, explain, type Item } from './api'
 import { Reader } from './reader'
+import { openTimingHistory, type TimingHistory } from '../src/lib/local-timing'
+import { startTiming, type Timing } from '../../../packages/sync-engine/src/local-timing'
+import { MacTimings } from './timings'
 import './mac.css'
 
 const date = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
@@ -36,7 +39,8 @@ function Library() {
     const [items, setItems] = useState<Item[]>([])
     const [folder, setFolder] = useState('')
     const [query, setQuery] = useState('')
-    const [doc, setDoc] = useState<Item>()
+    const [doc, setDoc] = useState<{ item: Item; opening: Timing }>()
+    const timings = useRef<TimingHistory | undefined>(undefined)
     const [busy, setBusy] = useState(true)
     const [error, setError] = useState('')
     const scroll = useRef(0)
@@ -53,6 +57,11 @@ function Library() {
             const selected = ids.includes(preferred) ? preferred : ids.length === 1 && firstLibrary.current ? ids[0]! : ''
             const entries = selected ? await call<Item[]>('library', { profile: selected }) : []
             if (generation.current !== request) return
+            // A launch without access to the local companion cannot open
+            // the viewer. Only the library origin keeps timing history.
+            if (!timings.current) {
+                try { timings.current = openTimingHistory() } catch { /* Optional. */ }
+            }
             setError('')
             if (ids.length) firstLibrary.current = false
             if (!selected) setQuery('')
@@ -69,7 +78,10 @@ function Library() {
             if (!background) setBusy(false)
         }
     }
-    useEffect(() => { void refresh() }, [])
+    useEffect(() => {
+        void refresh()
+        return () => timings.current?.close()
+    }, [])
     useEffect(() => {
         // A shortcut update leaves existing tabs and unsaved drawings alone.
         const check = () => { void call<boolean>('updated').then(setUpdate, () => {}) }
@@ -90,7 +102,8 @@ function Library() {
     useEffect(() => {
         if (!doc) window.scrollTo(0, scroll.current)
     }, [doc])
-    if (doc) return <Reader profile={profile} doc={doc} readOnly={readOnly} update={update} close={() => setDoc(undefined)} />
+    if (doc) return <Reader profile={profile} doc={doc.item} opening={doc.opening} timings={timings.current}
+        readOnly={readOnly} update={update} close={() => setDoc(undefined)} />
 
     const current = items.find(row => row.id === folder)
     const needle = query.trim().toLocaleLowerCase()
@@ -110,6 +123,7 @@ function Library() {
             </span>
             <Help />
             <button className="mac-light" disabled={busy} onClick={() => refresh()}><RefreshCw size={16} />Refresh</button>
+            {!error && timings.current && <MacTimings history={timings.current} />}
         </header>
         {update && <p className="mac-notice">This tab is running an older version. Open your notebook in the new Try Weft tab.</p>}
         <section className="mac-heading">
@@ -141,7 +155,7 @@ function Library() {
                             if (item.kind === 'folder') return go(item.id)
                             ++generation.current
                             scroll.current = window.scrollY
-                            setDoc(item)
+                            setDoc({ item, opening: startTiming('macOpen') })
                         }}>
                             <Icon aria-hidden size={21} strokeWidth={1.6} />
                             <span>{item.name}</span>

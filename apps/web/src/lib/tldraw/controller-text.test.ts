@@ -5,7 +5,9 @@
  */
 
 import { expect, test } from 'bun:test'
-import { Pen, PenColor, RmDocument } from '@weft/rm-format'
+import {
+    ANCHOR_TEXT_END, Pen, PenColor, RmDocument, createRootText, crdtId, insertText, lww, setParagraphStyle,
+} from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
 import { PDF_INK_PER_PT } from '@weft/rm-ink/sheet'
 import { OfflineSession } from '@weft/sync-engine'
@@ -171,11 +173,108 @@ test('paste follows changes to the paper and PDF bounds without measuring stroke
     Object.defineProperty(line, 'points', { get() { reads++; return points } })
     session.refreshJournal('1', { revision: '2', doc, overlay: journal.overlay })
     check(2160, 4400)
+    expect(reads).toBeGreaterThan(0)
+    check(2160, 4400)
+    expect(reads).toBe(0)
     const source = { fileIndex: 0, zoom: { pageWidth: 1327, pageHeight: 1580 } }
     controller.opts.notebook.journal = { ...journal, source }
     check(1327, 4060)
+    expect(reads).toBe(0)
     controller.opts.notebook.paper = { w: 612, h: 792 }
     check(612 * PDF_INK_PER_PT, 4060)
     controller.opts.notebook.journal.source = { fileIndex: null }
     check(2160, 4400)
+    expect(reads).toBe(0)
+})
+
+test('a committed stroke can size the mounted canvas and the later poll without expanding its points', () => {
+    const authorUuid = 'c8050a7c-0000-4000-a000-000000000001'
+    const paper = RmDocument.empty(authorUuid)
+    paper.appendLine({
+        kind: 'line', color: PenColor.BLACK, tool: Pen.FINELINER_2, thicknessScale: 1, startingLength: 0,
+        timestamp: crdtId(0, 0), moveId: null,
+        points: [0, 4000, 20].map(y => ({ x: 0, y, speed: 0, direction: 0, width: 40, pressure: 150 })),
+    }, { authorUuid })
+    const doc = RmDocument.parse(paper.serialize(), { deferPoints: true })
+    const stroke = doc.blocks.find(b => b.type === 'sceneLineItem')
+    if (stroke?.type !== 'sceneLineItem' || !stroke.line) throw Error('Missing pen')
+    const journal = { authorUuid, revision: '1', doc, overlay: { shapes: [] },
+        async commit() { throw Error('Unexpected write') } }
+    const session = new OfflineSession(journal, () => {})
+    const controller = Object.assign(Object.create(StudioController.prototype), {
+        session, opts: { notebook: { journal } }, layoutGen: 0,
+    })
+    expect(controller.getPageGeometry().h).toBeCloseTo(4400 * RM_SCALE, 4)
+    controller.layoutGen++
+    expect(controller.pollPageGeometry().h).toBeCloseTo(4400 * RM_SCALE, 4)
+    expect(Object.getOwnPropertyDescriptor(stroke.line, 'points')?.get).toBeDefined()
+    stroke.line.points[1]!.y = 5000
+    controller.layoutGen++
+    expect(controller.pollPageGeometry().h).toBeCloseTo(5400 * RM_SCALE, 4)
+})
+
+test('page bounds retry a failed layout, follow settled fonts and include an uncommitted erasure', async () => {
+    const authorUuid = 'c8050a7c-0000-4000-a000-000000000001'
+    const paper = RmDocument.empty(authorUuid)
+    createRootText(paper)
+    insertText(paper, null, 'One', { authorUuid })
+    setParagraphStyle(paper, crdtId(0, 0), 1, { authorUuid })
+    const layer = paper.blocks.find(b => b.type === 'treeNode' && b.nodeId.part2 === 11)
+    if (layer?.type !== 'treeNode') throw Error('Missing native layer')
+    const stamp = crdtId(1, 1000)
+    layer.anchorId = lww(stamp, ANCHOR_TEXT_END)
+    layer.anchorType = lww(stamp, 2)
+    layer.anchorThreshold = lww(stamp, 35.74803161621094)
+    layer.anchorOriginX = lww(stamp, 0)
+    const row = paper.appendLine({
+        kind: 'line', color: PenColor.BLACK, tool: Pen.FINELINER_2, thicknessScale: 1, startingLength: 0,
+        timestamp: crdtId(0, 0), moveId: null,
+        points: [{ x: 0, y: 4000, speed: 0, direction: 0, width: 40, pressure: 150 }],
+    }, { authorUuid, parentId: layer.nodeId })
+    const groups = paper.anchoredGroups.bind(paper)
+    let attempts = 0
+    paper.anchoredGroups = () => {
+        if (++attempts === 1) throw Error('First layout unavailable')
+        return groups()
+    }
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const journal = {
+        revision: '1', authorUuid, doc: paper, overlay: { shapes: [] },
+        async commit() { entered.resolve(); await release.promise; throw Error('Write refused') },
+    }
+    const session = new OfflineSession(journal, () => {})
+    const controller = Object.assign(Object.create(StudioController.prototype), {
+        session, opts: { notebook: { journal } }, layoutGen: 0,
+    })
+    const height = () => controller.getPageGeometry().h / RM_SCALE
+    expect(height()).toBeCloseTo(4400, 4)
+    // END type 2 follows the last body baseline, 234 + 33.59375.
+    expect(height()).toBeCloseTo(4667.59375, 4)
+    const settled = attempts
+    expect(height()).toBeCloseTo(4667.59375, 4)
+    expect(attempts).toBe(settled)
+    controller.layoutGen++
+    expect(height()).toBeCloseTo(4667.59375, 4)
+    expect(attempts).toBeGreaterThan(settled)
+
+    const write = session.apply([{ type: 'remove-ink', items: [{ authorUuid, clock: row.itemId.part2 }] }])
+    await entered.promise
+    try {
+        expect(session.pendingCount).toBe(1)
+        const serialize = paper.serialize
+        paper.serialize = () => { throw Error('A paper-size poll replayed a pending edit') }
+        try {
+            expect(controller.pollPageGeometry()).toBeUndefined()
+        } finally {
+            paper.serialize = serialize
+        }
+        expect(height()).toBeCloseTo(2954, 4)
+        expect(session.savedPage.doc).toBe(paper)
+        expect(row.deletedLength).toBe(0)
+    } finally {
+        release.resolve()
+        await expect(write).rejects.toThrow('Write refused')
+    }
+    expect(height()).toBeCloseTo(2954, 4)
+    expect(controller.pollPageGeometry().h).toBeCloseTo(2954 * RM_SCALE, 4)
 })

@@ -57,7 +57,7 @@ export function computeAnchorOffsets(
     const out = new Map<string, { dx: number; dy: number }>()
     const groups = doc.anchoredGroups()
     if (groups.length === 0) return out
-    const text = doc.tree().rootText
+    const text = doc.rootTextBlock?.text
     if (!text) return out
     const paragraphs = linearizeRootText(text)
     const chars = rootTextCharPositions(text, { includeSurrogateTails: true })

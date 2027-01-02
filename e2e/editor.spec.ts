@@ -240,8 +240,24 @@ async function typeColumn(page: Page, text: string, at = 'End') {
     await expect(page.locator('[data-shape-type=device-text] .ProseMirror')).toBeFocused()
     await page.keyboard.press(at)
     await page.keyboard.type(text)
-    await page.keyboard.press('Escape')
-    await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    // A local relay can replace “Saved” with “Synced” between Playwright
+    // polls. Observe the live status before finishing this particular edit.
+    const status = page.getByText('Finish editing to save text.', { exact: true })
+    const saved = await status.evaluateHandle(node => {
+        let seen = false
+        const observer = new MutationObserver(() => {
+            if (node.textContent?.trim() === 'Saved in this browser.' && node.checkVisibility()) seen = true
+        })
+        observer.observe(node, { childList: true, characterData: true, subtree: true })
+        return { seen: () => seen, stop: () => observer.disconnect() }
+    })
+    try {
+        await page.keyboard.press('Escape')
+        await expect.poll(() => saved.evaluate(s => s.seen())).toBe(true)
+    } finally {
+        await saved.evaluate(s => s.stop())
+        await saved.dispose()
+    }
 }
 
 test('draw on imported text, then edit the same column after the ink renumbers its author', async ({ page, browser }) => {
@@ -1135,6 +1151,57 @@ test('drawing preferences follow page turns while Undo stays on its own page', a
     await expect(ink).toHaveCount(1)
 })
 
+networkTest('History sees the edit when the relay accepted a visit but its reply was interrupted', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Interrupted visit')
+    // Delay delivery of both ways the tab could learn the new directory
+    // tag (the visit response and its concurrent background listing).
+    // History cancels that pass and can fetch the actual new tag itself.
+    const visit = await page.evaluateHandle(() => {
+        const send = window.fetch.bind(window)
+        const state = { accepted: false, interrupted: false }
+        let submitted = false
+        window.fetch = async (input, init) => {
+            const url = new URL(input instanceof Request ? input.url : input, location.href)
+            const commit = url.pathname === '/api/encrypted/v3/commit'
+            if (commit) submitted = true
+            const response = await send(input, init)
+            const root = location.hash.slice(1).split('/')[0]
+            if (submitted && !state.interrupted && response.ok &&
+                (commit || url.pathname === '/api/encrypted/v3/' + root + '/inventory')) {
+                const signal = init?.signal ?? (input instanceof Request ? input.signal : null)
+                if (!signal) throw Error('Expected a cancellable directory request')
+                if (commit) state.accepted = true
+                if (!signal.aborted) await new Promise<void>(resolve =>
+                    signal.addEventListener('abort', () => resolve(), { once: true }))
+                if (commit) state.interrupted = true
+                signal.throwIfAborted()
+            }
+            return response
+        }
+        return state
+    })
+    await openNotebook(page, 'Interrupted visit')
+    await expect.poll(() => visit.evaluate(s => s.accepted)).toBe(true)
+    const directory = directoryId(page)
+    const appends: number[] = []
+    page.on('response', res => {
+        if (notebookAppend(res.request(), directory)) appends.push(res.status())
+    })
+    await addText(page, 'Here')
+    await button(page, 'History').click()
+    await expect.poll(() => visit.evaluate(s => s.interrupted)).toBe(true)
+    await expect(page.getByLabel('Page version', { exact: true })).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveCount(0)
+    const text = page.locator('.tl-shape[data-shape-type=text]:visible')
+    await expect(text).toHaveText(['Here'])
+    expect(appends).toEqual([200])
+    await button(page, 'Back').click()
+    await page.reload()
+    await expect(text).toHaveText(['Here'])
+    expect(appends).toEqual([200])
+})
+
 test('restore creates a new revision and keeps the later edit in history', async ({ page }) => {
     await createLibrary(page)
     await createItem(page, 'Versions')
@@ -1144,6 +1211,12 @@ test('restore creates a new revision and keeps the later edit in history', async
     const versions = page.getByLabel('Page version', { exact: true })
     const text = page.locator('.tl-shape[data-shape-type=text]:visible')
     await expect(versions).toBeVisible()
+    // A second write can finish while a label is being typed. Capture the
+    // actual revision being restored away from, independent of the number
+    // of edits saved before or after it.
+    await expect(text).toContainText('An edit to undo')
+    const original = await versions.inputValue()
+    expect(original).not.toBe('')
     await versions.selectOption({ label: 'Version 1' })
     await expect(button(page, 'Restore')).toBeVisible()
     await expect(text).toHaveCount(0)
@@ -1159,7 +1232,8 @@ test('restore creates a new revision and keeps the later edit in history', async
     await expect(text).toContainText('After restore')
     await button(page, 'History').click()
     await expect(versions).toContainText('Restored from version 1')
-    await versions.selectOption({ index: 2 })
+    await versions.selectOption({ value: original })
+    await expect(versions).toHaveValue(original)
     await expect(text).toContainText('An edit to undo')
     await button(page, 'Back').click()
     await expect(text).toContainText('After restore')
