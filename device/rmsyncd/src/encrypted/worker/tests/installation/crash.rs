@@ -664,7 +664,8 @@ async fn a_new_tip_cannot_retarget_an_install_on_either_side_of_intent() -> io::
         let journal = f.book.journal.clone();
         let (first, count) = {
             let log = journal.lock().unwrap();
-            (log.delivery(WRITER, false)?.unwrap(), log.ids().len())
+            let count = log.ids().len();
+            (log.delivery(WRITER, false)?.unwrap(), count)
         };
         let staged = when == "stage";
         let expected = staged.then_some(first.clone());
