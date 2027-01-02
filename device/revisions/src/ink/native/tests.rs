@@ -1902,6 +1902,31 @@ pub(super) fn photo() -> Vec<u8> {
 
 #[cfg(unix)]
 #[test]
+fn unsupported_image_names_cannot_enter_a_warm_export() -> std::io::Result<()> {
+    use crate::{log::Batch, Journal, Vault};
+    const PAGE: &str = "22222222-2222-4222-8222-222222222222";
+    let ink = format!("{PAGE}/ink");
+    let root = tempfile::tempdir()?;
+    let open = || Journal::open(root.path(), Vault::new(&[9; 16], &[7; 32]).unwrap());
+    let mut notebook = open()?;
+    let mut page = photo();
+    let n = page.windows(4).position(|v| v == b".png").unwrap();
+    page[n..n + 4].copy_from_slice(b".gif");
+    // A representable native name is not necessarily a supported asset.
+    assert!(crate::ink::images(&page).unwrap()[0].ends_with(".gif"));
+    let mut batch = Batch::default();
+    batch.put(ink.clone(), None, Some(page)).unwrap();
+    notebook.publish("edit", batch)?;
+    notebook.log().warm_page_projection(PAGE);
+    assert!(notebook.log().page_export(&ink).is_none());
+    assert!(notebook.check_page("", PAGE).is_err());
+    drop(notebook);
+    assert!(open()?.check_page("", PAGE).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn a_warm_page_never_vouches_for_its_image_files() -> std::io::Result<()> {
     use crate::{log::Batch, Journal, Vault};
     use sha2::{Digest, Sha256};
@@ -3683,7 +3708,6 @@ fn checked_suffix_never_certifies_another_opening() {
     }
     assert!(accepted > 0 && declined > 0);
 }
-
 
 #[test]
 fn singleton_projection_ranges_match_the_full_oracle() {

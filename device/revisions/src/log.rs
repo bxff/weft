@@ -1354,6 +1354,12 @@ impl Log {
             return;
         };
         if let Some(images) = ink::images(bytes) {
+            if !images
+                .iter()
+                .all(|name| crate::catalogue::valid_asset_filename(name))
+            {
+                return;
+            }
             row.export = Some(Arc::new(PageExport {
                 digest: Sha256::digest(bytes).into(),
                 images,
