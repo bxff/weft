@@ -4,7 +4,8 @@ import { unsafeRestoreText } from './offline'
 import { BrowserStorage, inputTurn, LocalLog, notifyBrowser, type BrowserField } from './browser'
 import { BookImportError, importBook, inspectInk, type BookImport, type BookSource } from './import-book'
 import { HEADER_V6, RmDocument, writeBlocks } from '../../packages/rm-format/src/index'
-import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
+import { readBodyFrames } from '../../packages/rm-format/src/blocks'
+import { checkedTextPage, checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage, requireTextLayout } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
@@ -301,11 +302,25 @@ function samePage(a: Uint8Array, b: Uint8Array) {
     return true
 }
 
-// Frames encode independently. The codec proves the remaining records have
-// the same bytes and decoding context as the already round-tripped parent.
-function checkedFrames(before: Uint8Array, after: Uint8Array, saved: RmDocument) {
-    const span = EditSet.changed_frames(before, after)
-    if (!span || saved.blocks.length !== span[4]) return false
+// The codec checked both frame boundaries, the prelude and the author
+// tables. Consume this private parent once, moving the unchanged suffix
+// by record count so both insertions and deletions preserve physical order.
+function revisePage(parent: RmDocument, after: Uint8Array, span: Uint32Array) {
+    const rows = parent.blocks
+    const first = span[0]!, last = span[1]!, count = span[4]!
+    const oldCount = rows.length
+    const end = oldCount - (count - last)
+    const frames = readBodyFrames(after.subarray(span[2], span[3]), rows)
+    if (end < first || end > rows.length || frames.length !== last - first) throw Error('Invalid native frame interval')
+    if (count > oldCount) rows.length = count
+    if (last !== end) rows.copyWithin(last, end, oldCount)
+    rows.length = count
+    for (let i = first; i < last; i++) rows[i] = frames[i - first]!
+    return parent
+}
+
+function checkedFrames(span: Uint32Array, after: Uint8Array, saved: RmDocument) {
+    if (saved.blocks.length !== span[4]) return false
     const bytes = writeBlocks(saved.blocks.slice(span[0], span[1])).subarray(HEADER_V6.length)
     return samePage(bytes, after.subarray(span[2], span[3]))
 }
@@ -3783,13 +3798,18 @@ export class Notebook {
         if (exact) this.exactParent(parent)
         else this.requireParent(parent)
         const stream=this.active
-        const inkOnly=typeof edit!=='string' && !edit.some(op=>op.type==='edit-root-text')
+        const readingInk = typeof edit !== 'string' && !edit.some(op => op.type === 'edit-root-text')
         const [{key,before,doc:base},prior]=await Promise.all([
-            this.nativePage(parent,page,inkOnly),this.read(parent,page+'/overlay')])
+            this.nativePage(parent,page,readingInk),this.read(parent,page+'/overlay')])
         timing?.end('readPage')
+        // Capture the actual batch once, retaining operation identity for
+        // native bindings. A text command can join while the read is open.
+        if (typeof edit !== 'string') edit = edit.slice()
+        const inkOnly = readingInk && typeof edit !== 'string' && !edit.some(op => op.type === 'edit-root-text')
+        if (readingInk && !inkOnly) requireTextLayout(base)
         const shapes=page+'/overlay'
-        // Always read and parse the selected parent. Only the redundant
-        // encode can be reused, and only for the exact bytes checked below.
+        // Always read and parse the selected parent. Only its exact bytes
+        // can establish that we already checked its complete round trip.
         const known = author && before && this.#roundTrip && samePage(before, this.#roundTrip)
         const raw = known ? before : base.serialize()
         if (before && !known && !samePage(before, raw)) throw Error('Unsupported native page')
@@ -3809,11 +3829,10 @@ export class Notebook {
             photos.set(op.assetUuid, { filename: op.filename, bytes })
         }
         const originalPage=inkOnly && !photos.size ? raw : extendedPage(base, raw)
-        // The first attempt owns this freshly parsed page. IndexedDB can retry
-        // the allocation after another tab writes, so never reuse a mutated draft.
-        let draft: { doc: RmDocument; overlay: OverlayDocument } | undefined = {
-            doc: raw === originalPage ? base : parseTextPage(originalPage, inkOnly), overlay: parseOverlay(prior)
-        }
+        // Each attempt consumes its own parse. A retry must start from
+        // the signed bytes again, never a pending or caller-visible model.
+        const reuse = author && before && originalPage === raw ? before : undefined
+        let draft: RmDocument | undefined = raw === originalPage ? base : parseTextPage(originalPage, inkOnly)
         timing?.end('preparePage')
         type PreparedPage = {
             authorUuid: string
@@ -3833,9 +3852,10 @@ export class Notebook {
         try {
             const prepare = (authorUuid: string, clockFloor: number): (() => PreparedPage) => {
                 timing?.end('allocate')
-                const doc = draft?.doc ?? parseTextPage(originalPage, inkOnly)
-                let overlay = draft?.overlay ?? parseOverlay(prior)
+                const source = draft ?? parseTextPage(originalPage, inkOnly)
                 draft = undefined
+                const doc = reuse ? source.forkForInkEdits() : source
+                let overlay = parseOverlay(prior)
                 let next: Uint8Array | undefined
                 let bindings: ApplyResult = {}
                 if (typeof edit === 'string') {
@@ -3864,9 +3884,11 @@ export class Notebook {
                 const after = doc.serialize()
                 timing?.end('applyChanges')
                 return () => {
-                    const saved = parseTextPage(after, inkOnly)
+                    const span = reuse ? EditSet.changed_frames(reuse, after) : undefined
+                    const saved = span ? checkedTextPage(() => revisePage(source, after, span), inkOnly)
+                        : parseTextPage(after, inkOnly)
                     if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
-                    const verified = author && before && originalPage === raw && checkedFrames(before, after, saved)
+                    const verified = span && checkedFrames(span, after, saved)
                     if (!verified && !samePage(after, saved.serialize())) throw Error('Native page did not round-trip')
                     const changed=!samePage(originalPage,after)
                     if(!next&&!changed) throw noop

@@ -562,7 +562,21 @@ export function* readBlocks(data: ArrayBuffer | Uint8Array, { strictFraming = fa
         if (version >= 3 && version <= 5) input = convertLegacyPage(input, legacy)
     }
     const blocks = unpack(transfer(input, [], api => api.decode(strictFraming, reader === '3.26')))
-    const authors = sequenceAuthors(blocks)
+    yield* resolveText(blocks, sequenceAuthors(blocks))
+}
+
+/** Decode a run of complete body records. Only the parent knows all the
+ * writer slots, including those declared after a text record. */
+export function readBodyFrames(bytes: Uint8Array, parent: readonly RmBlock[]): RmBlock[] {
+    if (!bytes.length) return []
+    const input = new Uint8Array(HEADER_V6.length + bytes.length)
+    input.set(HEADER_V6)
+    input.set(bytes, HEADER_V6.length)
+    const blocks = unpack(transfer(input, [], api => api.decode(true, false)))
+    return blocks.some(b => b.type === 'rootText') ? [...resolveText(blocks, sequenceAuthors(parent))] : blocks
+}
+
+function* resolveText(blocks: RmBlock[], authors: Map<number, string>) {
     for (const block of blocks) {
         if (block.type === 'rootText') {
             if (usesStoredTextOrder(block.textItems, authors)) {

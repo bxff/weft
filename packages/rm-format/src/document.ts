@@ -64,13 +64,19 @@ export class RmDocument {
         return displayedRootTextBlock(this.blocks, this.readOnly)
     }
 
-    /** Fork for line additions and item tombstones. Ink replay only mutates
-     * item block fields and the author maps. Payloads remain shared. */
+    /** Isolate the fields a draft can change. A pen batch can gain a text
+     * edit before it is applied. Reindexing replaces the text sequence,
+     * while individual operations can append rows and update styles. */
     forkForInkEdits(): RmDocument {
         this.assertWritable()
         return new RmDocument(this.blocks.map((block) => {
             if (block.type === 'authorIds') return { ...block, authors: new Map(block.authors) }
-            return 'itemId' in block ? { ...block } : block
+            if (block.type === 'sceneImageInfo') return { ...block, images: [...block.images] }
+            if (block.type === 'rootText') return {
+                ...block, textItems: [...block.textItems],
+                text: { ...block.text, styles: new Map(block.text.styles) },
+            }
+            return { ...block }
         }), this.clockFloor)
     }
 

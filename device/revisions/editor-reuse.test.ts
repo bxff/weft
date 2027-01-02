@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, expect, spyOn, test } from 'bun:test'
-import { END_MARKER, HEADER_V6, Pen, PenColor, RmDocument, crdtIdKey, rootTextCharPositions, type RmBlock, writeBlocks } from '../../packages/rm-format/src/index'
+import { END_MARKER, HEADER_V6, Pen, PenColor, RmDocument, createRootText, crdtIdKey, deleteText, insertText, rootTextCharPositions, type RmBlock, writeBlocks } from '../../packages/rm-format/src/index'
+import * as codec from '../../packages/rm-format/src/blocks'
 import { widthPage } from '../../packages/rm-format/test/column-fixtures'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import type { LocalOp } from '../../packages/sync-engine/src/apply-ops'
@@ -63,6 +64,8 @@ async function save(book: Notebook, page: string, journal: PageJournal, op: Loca
     const ink = page + '/ink', parent = book.editorTip()
     const before = (await book.read(parent, ink))!
     const encode = spyOn(RmDocument.prototype, 'serialize')
+    const decode = spyOn(RmDocument, 'parse')
+    const body = spyOn(codec, 'readBodyFrames')
     const put = spyOn(EditSet.prototype, 'put')
     try {
         const saved = await journal.commit(parent, [op])
@@ -75,8 +78,12 @@ async function save(book: Notebook, page: string, journal: PageJournal, op: Loca
         const proposalEncodes = encoded.filter(bytes => sameBytes(bytes, proposal!)).length
         expect(proposalEncodes).toBeGreaterThan(0)
         const previousEncodes = encoded.filter(bytes => sameBytes(bytes, before)).length
-        return { ...saved, previousEncodes, proposalEncodes, accepted, identical: sameBytes(accepted, proposal!) }
+        const decoded = decode.mock.calls.map(([bytes]) => bytes.byteLength)
+            .concat(body.mock.calls.map(([bytes]) => bytes.byteLength))
+        return { ...saved, previousEncodes, proposalEncodes, accepted, decoded, identical: sameBytes(accepted, proposal!) }
     } finally {
+        body.mockRestore()
+        decode.mockRestore()
         put.mockRestore()
         encode.mockRestore()
     }
@@ -98,12 +105,20 @@ test.serial('signed Mako pastes reuse only the exact accepted page and survive a
     expect(second.previousEncodes).toBe(1)
     expect(second.proposalEncodes).toBe(1)
     expect(sameBytes(second.doc.serialize(), second.accepted)).toBeTrue()
+    const oldLine = second.doc.blocks.find(b => b.type === 'sceneLineItem' && b.line)
+    if (oldLine?.type !== 'sceneLineItem') throw Error('Missing native pen')
+    oldLine.line!.points[0]!.x += 123
     second.doc.blocks.splice(0)
     second.overlay.shapes.splice(0)
     const third = await save(book, page, journal, label(3))
     expect(third.previousEncodes).toBe(0)
     expect(third.proposalEncodes).toBe(1)
     expect(third.identical).toBeTrue()
+    // The page is still decoded from the selected signed parent every
+    // time. A small append must not decode the whole proposal as well.
+    expect(third.decoded.filter(n => n >= original.length)).toEqual([second.accepted.length])
+    expect(third.decoded).toEqual([second.accepted.length, third.accepted.length - second.accepted.length])
+    expect(third.doc.blocks).toEqual(RmDocument.parse(third.accepted).blocks)
     expect(sameBytes(third.doc.serialize(), third.accepted)).toBeTrue()
     const reader = await coldReader(key, book)
     const reopened = await reader.editorPage(page)
@@ -230,6 +245,8 @@ test('changed frames include interior edits and stop only at a complete identica
         expect(Array.from(span)).toEqual([first, last, writeBlocks(rows.slice(0, first)).length,
             writeBlocks(rows.slice(0, last)).length, rows.length])
         const decoded = RmDocument.parse(bytes)
+        expect(codec.readBodyFrames(bytes.subarray(span[2], span[3]), RmDocument.parse(before).blocks))
+            .toEqual(decoded.blocks.slice(first, last))
         expect(writeBlocks(decoded.blocks.slice(first, last)).subarray(HEADER_V6.length))
             .toEqual(bytes.subarray(span[2], span[3]))
     }
@@ -255,7 +272,44 @@ test('changed frames include interior edits and stop only at a complete identica
     expect(scan(...base, a, b, suffix)).toBeUndefined()
 })
 
-for (const field of ['pen', 'column']) test.serial('a misdecoded ' + field + ' cannot enter the signed log', async () => {
+test('consolidating repeated text roots preserves authors, erasures and unchanged frames on both sides', () => {
+    const first = 'f1111111-abcd-4321-8888-000000000001'
+    const second = 'a2222222-ef01-4321-9999-000000000002'
+    const doc = RmDocument.empty(first)
+    createRootText(doc, { width: 680 })
+    const id = insertText(doc, null, 'A', { authorUuid: first })
+    insertText(doc, id, 'B', { authorUuid: second })
+    const other = RmDocument.empty(first)
+    createRootText(other, { width: 690 })
+    doc.blocks.push(other.rootTextBlock!)
+    doc.appendLine({
+        kind: 'line', tool: Pen.FINELINER_1, color: PenColor.BLACK, thicknessScale: 2, startingLength: 0,
+        timestamp: END_MARKER, moveId: null, points: label(2).parts[0]!.strokes[0]!.points,
+    }, { authorUuid: second })
+    const before = doc.serialize()
+    const parent = RmDocument.parse(before)
+    const draft = parent.forkForInkEdits()
+    deleteText(draft, [id])
+    insertText(draft, null, 'C', { authorUuid: second })
+    const after = draft.serialize()
+    const span = EditSet.changed_frames(before, after)!
+    const full = RmDocument.parse(after)
+    expect(full.blocks.length).toBe(parent.blocks.length - 1)
+    expect(span[0]).toBeGreaterThan(0)
+    expect(span[1]).toBeLessThan(full.blocks.length)
+    const rows = codec.readBodyFrames(after.subarray(span[2], span[3]), parent.blocks)
+    expect(rows).toEqual(full.blocks.slice(span[0], span[1]))
+    expect(parent.serialize()).toEqual(before)
+    const roots = rows.filter(b => b.type === 'rootText')
+    expect(roots).toHaveLength(1)
+    expect(roots[0]!.text.items.authors).toEqual(parent.authorTable())
+    const combined = [...parent.blocks.slice(0, span[0]), ...rows, ...parent.blocks.slice(span[1]! - full.blocks.length)]
+    expect(writeBlocks(combined)).toEqual(after)
+    expect(pageText(RmDocument.parse(writeBlocks(combined)))).toBe(pageText(full))
+})
+
+for (const field of ['pen', 'column']) for (const full of [true, false]) test.serial(
+    'a misdecoded ' + field + ' cannot enter the signed log via ' + (full ? 'full page' : 'changed frames'), async () => {
     const page = crypto.randomUUID(), { book, key } = await start(undefined, page)
     const journal = await book.editorPage(page)
     const { accepted, revision } = await save(book, page, journal, label(1))
@@ -265,21 +319,31 @@ for (const field of ['pen', 'column']) test.serial('a misdecoded ' + field + ' c
     const op: LocalOp = field === 'pen' ? label(2) : {
         type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'column' }],
     }
+    const change = (block: RmBlock) => {
+        if (field === 'pen' && block.type === 'sceneLineItem' && block.line) block.line.points[0]!.x += 7
+        else if (field === 'column' && block.type === 'rootText') block.text.posX += 7
+        else throw Error('Expected the new ' + field + ' frame')
+        changed++
+    }
+    const scan = EditSet.changed_frames, body = codec.readBodyFrames
+    const forceFull = full && spyOn(EditSet, 'changed_frames').mockReturnValue(undefined)
     const decoder = spyOn(RmDocument, 'parse').mockImplementation((bytes, options) => {
         const doc = parse(bytes, options)
-        const span = bytes instanceof Uint8Array && bytes.length > accepted.length && EditSet.changed_frames(accepted, bytes)
-        if (span) {
-            const block = doc.blocks[span[0]!]!
-            if (field === 'pen' && block.type === 'sceneLineItem' && block.line) block.line.points[0]!.x += 7
-            else if (field === 'column' && block.type === 'rootText') block.text.posX += 7
-            else throw Error('Expected the new ' + field + ' frame')
-            changed++
-        }
+        const span = bytes instanceof Uint8Array && bytes.length > accepted.length && scan(accepted, bytes)
+        if (span) change(doc.blocks[span[0]!]!)
         return doc
+    })
+    const fragment = spyOn(codec, 'readBodyFrames').mockImplementation((bytes, parent) => {
+        const result = body(bytes, parent)
+        change(result[0]!)
+        return result
     })
     try {
         await expect(journal.commit(revision, [op])).rejects.toThrow('Native page did not round-trip')
+        expect(fragment.mock.calls.length).toBe(full ? 0 : 1)
     } finally {
+        if (forceFull) forceFull.mockRestore()
+        fragment.mockRestore()
         decoder.mockRestore()
     }
     expect(changed).toBe(1)
@@ -287,6 +351,108 @@ for (const field of ['pen', 'column']) test.serial('a misdecoded ' + field + ' c
     expect(await book.main.cache.saved()).toEqual(saves)
     const reader = await coldReader(key, book)
     expect(sameBytes((await reader.editorPage(page)).doc.serialize(), accepted)).toBeTrue()
+})
+
+test.serial('writer replacement discards the entire first edit draft, including text, ink and registry rows', async () => {
+    const page = crypto.randomUUID(), { book, key } = await start(undefined, page)
+    const journal = await book.editorPage(page)
+    await save(book, page, journal, label(1))
+    const text = await save(book, page, journal, {
+        type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'one' }],
+    })
+    const last = crdtIdKey(rootTextCharPositions(text.doc.rootTextBlock!.text).at(-1)!.id)
+    const file = await Bun.file(new URL('../../fixtures/test-photo.png', import.meta.url)).bytes()
+    const photo = (assetUuid: string): LocalOp => ({
+        type: 'insert-image', assetUuid, filename: assetUuid + '.png', file,
+        vertices: [0, 0, 0, 0, 80, 0, 1, 0, 80, 60, 1, 1, 0, 60, 0, 1],
+    })
+    const a = crypto.randomUUID(), b = crypto.randomUUID()
+    await journal.commit(text.revision, [photo(a)])
+    const prior = await book.main.cache.saved()
+    const author = await book.main.cache.author()
+    // A restored profile can discover an obsolete save counter only at
+    // signing time, after applying and round-tripping every operation.
+    const seal = spyOn(book.main.log, 'prepare').mockImplementationOnce(() => {
+        throw 'Writer reused a save number'
+    })
+    try {
+        const saved = await journal.commit(book.editorTip(), [
+            photo(b), label(2), { type: 'edit-root-text', inserts: [{ afterKey: last, text: ' two' }] },
+        ])
+        expect(seal.mock.calls.length).toBe(2)
+        expect(await book.main.cache.author()).not.toBe(author)
+        expect(await book.main.cache.saved()).toHaveLength(prior.length + 1)
+        expect(pageText(saved.doc)).toBe('one two')
+        expect(saved.doc.blocks.flatMap(row => row.type === 'sceneImageInfo' ? row.images.map(i => i.uuid) : []).sort())
+            .toEqual([a, b].sort())
+        expect(saved.overlay.shapes.map(s => s.shapeId).sort()).toEqual(['shape:label1', 'shape:label2'])
+        const bytes = await book.read(saved.revision, page + '/ink')
+        expect(saved.doc.serialize()).toEqual(bytes!)
+        const reader = await coldReader(key, book)
+        const reopened = await reader.editorPage(page)
+        expect(reopened.doc.blocks).toEqual(RmDocument.parse(bytes!).blocks)
+        expect(reopened.doc.serialize()).toEqual(bytes!)
+        expect(reopened.overlay).toEqual(saved.overlay)
+        expect(auditOverlay(reopened.doc, reopened.overlay)).toEqual([])
+    } finally {
+        seal.mockRestore()
+    }
+})
+
+test.serial('a text insertion joining a pen batch during the read is applied once across a writer retry', async () => {
+    const page = crypto.randomUUID(), { book, key } = await start(undefined, page)
+    const journal = await book.editorPage(page)
+    const text = await save(book, page, journal, {
+        type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'one' }],
+    })
+    const last = crdtIdKey(rootTextCharPositions(text.doc.rootTextBlock!.text).at(-1)!.id)
+    const pending: LocalOp[] = [label(1)]
+    const seal = spyOn(book.main.log, 'prepare').mockImplementationOnce(() => {
+        throw 'Writer reused a save number'
+    })
+    try {
+        const saved = await journal.commit(text.revision, pending, undefined, {
+            durable: false, finish() {},
+            end(stage) {
+                if (stage === 'readPage') {
+                    pending.push({ type: 'edit-root-text', inserts: [{ afterKey: last, text: ' two' }] })
+                }
+            },
+        })
+        expect(seal.mock.calls.length).toBe(2)
+        expect(pageText(saved.doc)).toBe('one two')
+        const reader = await coldReader(key, book)
+        const opened = await reader.editorPage(page)
+        expect(pageText(opened.doc)).toBe('one two')
+        expect(saved.doc.serialize()).toEqual(opened.doc.serialize())
+        expect(auditOverlay(opened.doc, opened.overlay)).toEqual([])
+    } finally {
+        seal.mockRestore()
+    }
+})
+
+test.serial('a late text command must satisfy the same layout limit as one queued before the read', async () => {
+    const page = crypto.randomUUID(), doc = RmDocument.empty(page)
+    createRootText(doc)
+    insertText(doc, null, 'x', { authorUuid: page })
+    const run = doc.rootTextBlock!.textItems[0]!
+    run.value = null
+    run.deletedLength = 131070
+    const { book } = await start(doc.serialize(), page)
+    const journal = await book.editorPage(page), saves = await book.main.cache.saved()
+    const text: LocalOp = { type: 'edit-root-text', inserts: [{ afterKey: null, text: 'abc' }] }
+    for (const late of [false, true]) {
+        const ops: LocalOp[] = [label(1)]
+        if (!late) ops.push(text)
+        await expect(journal.commit(journal.revision, ops, undefined, {
+            durable: false, finish() {},
+            end(stage) {
+                if (late && stage === 'readPage') ops.push(text)
+            },
+        })).rejects.toMatchObject({ status: 413 })
+        expect(book.editorTip()).toBe(journal.revision)
+        expect(await book.main.cache.saved()).toEqual(saves)
+    }
 })
 
 test.serial('equal-length signed parents with one different coordinate cannot share a round-trip check', async () => {

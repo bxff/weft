@@ -28,11 +28,15 @@ export function textFits(doc: RmDocument, expandDeleted = true) {
 }
 
 export function parseTextPage(bytes: Uint8Array, allowInkOnly: boolean | 'preview' = false) {
+    return checkedTextPage(() => RmDocument.parse(bytes, { readOnly: allowInkOnly === 'preview' }), !!allowInkOnly)
+}
+
+export function checkedTextPage(read: () => RmDocument, allowInkOnly: boolean) {
     try {
-        const doc = RmDocument.parse(bytes, { readOnly: allowInkOnly === 'preview' })
+        const doc = read()
         assertNoOpaqueRootText(doc)
         // Resolve all native root records before using text-anchored ink.
-        requireTextLayout(doc, !!allowInkOnly)
+        requireTextLayout(doc, allowInkOnly)
         return doc
     } catch (error) {
         if (error instanceof PageTextError) throw error
