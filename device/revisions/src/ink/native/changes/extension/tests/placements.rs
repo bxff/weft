@@ -89,6 +89,66 @@ fn step(
 }
 
 #[test]
+fn a_replayed_erase_keeps_its_physical_anchor_without_claiming_a_live_pen() {
+    let mut start = blank(&[[1; 16], [2; 16]]);
+    stroke(&mut start, (2, 15), END, 2, false);
+    let (mut edits, page, _) = seed(&start.data, (2, 15));
+    let mut erased = page.page().to_vec();
+    retire_lines(&mut erased, HashSet::from([([2; 16], 30)])).unwrap();
+    edits.push(native_changes(Some(page.page()), &erased).unwrap());
+    // Reconstruct from the complete history, without any remembered suffix.
+    let (page, proof) = joined(&edits.iter().collect::<Vec<_>>());
+    assert_eq!(page.max_clock(), 30);
+    let mut next = write(page.page());
+    stroke(&mut next, (2, 31), (2, 30), 1, false);
+    let (_, pens) = proof.capture_pens(page.page(), &next.data).unwrap();
+    assert!(pens.kept(([2; 16], 15)));
+    assert!(!pens.placed(([2; 16], 30)));
+    assert!(pens.added(([2; 16], 31)));
+    let mut w = write(page.page());
+    register(&mut w, 1, 31, "new.png");
+    place(&mut w, 1, 32, (2, 30));
+    let (page, proof) = step(&mut edits, page, proof, &w.data, 0);
+    let mut after = write(page.page());
+    stroke(&mut after, (2, 33), (2, 32), 2, false);
+    step(&mut edits, page, proof, &after.data, 1);
+}
+
+#[test]
+fn an_inferred_last_position_stays_inferred_until_its_pen_arrives() {
+    let mut raw = blank(&[[1; 16], [2; 16]]);
+    stroke(&mut raw, (2, 14), END, 2, false);
+    let mut erased = write(&raw.data);
+    stroke(&mut erased, (2, 15), (2, 14), 0, true);
+    let pair = rewrite(&erased.data, |p| p.items[&(2, 15)].links.deleted = 2);
+    let mut edits = vec![
+        native_changes(None, &raw.data).unwrap(),
+        native_changes(Some(&raw.data), &pair).unwrap(),
+        append(&raw.data, (2, 14), 15..=15),
+    ];
+    let (page, proof) = joined(&edits.iter().collect::<Vec<_>>());
+    let implicit = ([2; 16], 16);
+    assert_eq!(page.view.evidence.implicit, [implicit]);
+    let mut next = write(page.page());
+    stroke(&mut next, (2, 17), (2, 16), 1, false);
+    let (page, _) = step(&mut edits, page, proof, &next.data, 1);
+    assert_eq!(page.view.evidence.implicit, [implicit]);
+    let disk = postcard::from_bytes(&postcard::to_allocvec(&page).unwrap()).unwrap();
+    let late = append(&raw.data, (2, 14), 16..=16);
+    let resumed = apply_borrowed(Some(&disk), &[&late]).unwrap();
+    edits.push(late);
+    let mut all = edits.iter().collect::<Vec<_>>();
+    assert_eq!(resumed, apply_borrowed(None, &all).unwrap());
+    all.reverse();
+    assert_eq!(resumed, apply_borrowed(None, &all).unwrap());
+    assert!(resumed.view.evidence.implicit.is_empty());
+    let result = read(resumed.page());
+    assert_eq!(result.items[&(2, 16)].links.left, (2, 14));
+    assert_eq!(result.items[&(2, 16)].links.deleted, 1);
+    assert_eq!(result.items[&(2, 17)].links.left, (2, 16));
+}
+
+#[test]
 fn smaller_dictionary_can_reduce_the_run_budget_even_when_a_pen_was_added() {
     let mut raw = blank(&[[1; 16], [2; 16]]);
     for id in 1..=200 {

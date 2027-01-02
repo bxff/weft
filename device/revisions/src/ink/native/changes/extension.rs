@@ -270,12 +270,18 @@ impl Tail {
                 && item.links.left != END
                 && item.links.right != END;
             let end = previous.replace(item.parent) != Some(item.parent);
+            // Even an inferred or superseded singleton retains a physical
+            // position. Use that ID only as a left origin, never as proof
+            // of a live pen, an observed erase, or the end of a range.
             let origin = match item.value {
-                Value::Line(_, stamp, None) => stamp == id,
-                Value::Image(image) => image.origin().is_none(),
+                Value::Line(_, stamp, None) => stamp == id && item.links.deleted == 0,
+                Value::Image(image) => image.origin().is_none() && item.links.deleted == 0,
+                Value::Empty => {
+                    end && page.occupying_erase(item) && item.links.right == END && id.1 == clock
+                }
                 _ => false,
             };
-            if !origin || id.0 == 0 || item.links.deleted != 0 {
+            if !origin || id.0 == 0 {
                 continue;
             }
             high |= id.1 == clock;
