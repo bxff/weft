@@ -146,6 +146,58 @@ test('a replaced outbox body cannot be sent speculatively under the original rec
     expect(await book.pending()).toEqual([id])
 })
 
+for (const problem of ['marker', 'missing body', 'different signed body', 'cancellation']) {
+    test('a sole queued save survives ' + problem + ' during foreground publication', async () => {
+        await using db = await testDatabase()
+        await using f = await writers(db)
+        const { book, tip, library } = f.active
+        const page = (await book.pages(tip))[0]!
+        await book.editorPage(page)
+        const prior = await book.saveText(tip, page, 'Signed earlier')
+        const first = (await book.main.cache.pending())[0]!
+        expect(first.commitment).toBe(prior)
+        await book.exchangeEditor()
+        const id = await book.saveText(book.editorTip(), page, 'Keep this edit')
+        expect(book.main.hasFresh(id)).toBe(true)
+        const prefix = 'v3/send/' + library + '/'
+        const [key] = await f.disk.keys(prefix)
+        const linked = 'v3/' + library + '/save/' + key!.slice(prefix.length)
+        const [marker, body] = await f.disk.getPair(key!, linked)
+        const abort = new AbortController()
+        const visit = f.disk.visit.bind(f.disk)
+        f.requests.length = 0
+        try {
+            if (problem === 'cancellation') {
+                f.disk.visit = async (name, linked, receive, opts) => {
+                    await visit(name, linked, receive, opts)
+                    if (name === prefix) abort.abort()
+                }
+            } else if (problem === 'marker') await f.disk.set(key!, Uint8Array.of(1, 2, 3))
+            else if (problem === 'missing body') await f.disk.delete(linked)
+            else await f.disk.set(linked, new TextEncoder().encode(JSON.stringify(first)))
+            const sending = f.library.publishEditor(f.active, id, abort.signal)
+            if (problem === 'cancellation') {
+                await sending
+                expect(abort.signal.aborted).toBe(true)
+            } else await expect(sending).rejects.toThrow(/(Missing|Invalid) local save/)
+            expect(f.requests).toEqual([])
+            expect(await f.disk.keys(prefix)).toEqual([key!])
+        } finally {
+            f.disk.visit = visit
+            await f.disk.set(key!, marker!)
+            await f.disk.set(linked, body!)
+        }
+        expect(await book.pending()).toEqual([id])
+        await book.exchangeEditor()
+        expect(await book.pending()).toEqual([])
+        const remote = await f.peer.open(f.first)
+        try {
+            expect(await remote.book.text(remote.tip, page)).toBe('Keep this edit')
+            expect(remote.book.trace().filter(r => r.revision === id)).toHaveLength(1)
+        } finally { remote.book.close() }
+    })
+}
+
 test('a lost conditional reply leaves one signed edit for verified recovery after restart', async () => {
     await using db = await testDatabase()
     await using f = await writers(db)
@@ -870,6 +922,85 @@ for (const when of ['before', 'during a retry of', 'after']) test('a sibling app
     } finally {
         f.disk.update = update
         visited.mockRestore()
+        peer.book.close()
+    }
+})
+
+test('checking one fresh edit leaves a backlog for normal sync without loading every pending body', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const id = await book.saveText(tip, page, 'Offline 0')
+    const edits = [id]
+    const sibling = await f.library.open(f.first)
+    try {
+        await sibling.book.editorPage(page)
+        for (let i = 1; i < 8; i++) {
+            edits.push(await sibling.book.saveText(sibling.book.editorTip(), page, 'Offline ' + i))
+        }
+    } finally { sibling.book.close() }
+    expect(book.main.hasFresh(id)).toBe(true)
+    const visit = f.disk.visit.bind(f.disk)
+    let queueReads = 0, bodies = 0
+    f.requests.length = 0
+    try {
+        f.disk.visit = async (prefix, linked, receive, options) => {
+            if (prefix !== 'v3/send/' + library + '/') return visit(prefix, linked, receive, options)
+            queueReads++
+            return visit(prefix, linked, (...args) => {
+                bodies++
+                receive(...args)
+            }, options)
+        }
+        await f.library.publishEditor(f.active, id, AbortSignal.timeout(5000))
+        expect(f.requests).toEqual([])
+        expect(queueReads).toBe(1)
+        expect(bodies).toBe(0)
+    } finally { f.disk.visit = visit }
+    expect(await book.pending()).toEqual(edits)
+    await book.exchangeEditor()
+    expect(await book.pending()).toEqual([])
+    const peer = await f.peer.open(f.first)
+    try { expect(await peer.book.text(peer.tip, page)).toBe('Offline 7') }
+    finally { peer.book.close() }
+})
+
+test('a sibling save during the local cursor read leaves both edits queued', async () => {
+    await using db = await testDatabase()
+    await using f = await writers(db)
+    const { book, tip, library } = f.active
+    const page = (await book.pages(tip))[0]!
+    await book.editorPage(page)
+    const own = await book.saveText(tip, page, 'Queued first')
+    const peer = await f.library.open(f.first)
+    await peer.book.editorPage(page)
+    const getPair = f.disk.getPair.bind(f.disk)
+    let readCursor = false
+    const gate = Promise.withResolvers<void>()
+    const cursor = Promise.withResolvers<void>()
+    f.requests.length = 0
+    try {
+        f.disk.getPair = async (first, second) => {
+            if (!readCursor && first === 'v3/' + library + '/changed') {
+                readCursor = true
+                cursor.resolve()
+                await gate.promise
+            }
+            return getPair(first, second)
+        }
+        const sending = f.library.publishEditor(f.active, own, AbortSignal.timeout(5000))
+        await cursor.promise
+        expect(f.requests).toEqual([])
+        const other = await peer.book.saveText(peer.tip, page, 'Saved beside it')
+        gate.resolve()
+        await sending
+        expect(f.requests).toEqual([])
+        expect(await book.pending()).toEqual([own, other])
+    } finally {
+        gate.resolve()
+        f.disk.getPair = getPair
         peer.book.close()
     }
 })

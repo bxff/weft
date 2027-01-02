@@ -74,7 +74,7 @@ export function notifyBrowser(store: KeyValueStorage, field: BrowserField) {
     }
 }
 
-function location({ writer, seq }: Receipt) {
+function location({ writer, seq }: Pick<Receipt, 'writer' | 'seq'>) {
     if (!digest.test(writer) || !counter(seq) || !seq) throw Error('Invalid save ID')
     return writer + '/' + String(seq).padStart(16, '0')
 }
@@ -386,10 +386,10 @@ export class LocalLog {
         return { main, branches, damaged: damaged.size }
     }
 
-    pending() { return this.read(true) }
+    pending(only?: Pick<Receipt, 'writer' | 'seq'>) { return this.read(true, undefined, only && location(only)) }
     saved(held?: (proof: Receipt) => boolean) { return this.read(false, held) }
 
-    private async read(pending: boolean, held?: (proof: Receipt) => boolean) {
+    private async read(pending: boolean, held?: (proof: Receipt) => boolean, only?: string) {
         const prefix = this.root + 'save/'
         const result: Save[] = []
         await this.store.visit(pending ? this.outbox : prefix, pending ? prefix : null, (id, row, linked) => {
@@ -398,7 +398,8 @@ export class LocalLog {
             const save: Save = decode(data)
             if (checkSave(save) !== id || pending && !sameBytes(row, this.marker(save))) throw Error('Invalid local save')
             result.push(save)
-        }, held && { known: { prefix: this.root + 'seen/', includes: (id, row) => held(proof(id, row)) } })
+        }, only ? { only } :
+            held && { known: { prefix: this.root + 'seen/', includes: (id, row) => held(proof(id, row)) } })
         return result
     }
 

@@ -289,7 +289,7 @@ export class Stream {
     private verifiedEpoch: Uint8Array | null | undefined
     private verifiedView?: Inventory
     private notice?: { view: Inventory; token: string }
-    private fresh?: { commitment: string; parent: Inventory; encoded: string }
+    private fresh?: Pick<Receipt, 'writer' | 'seq' | 'commitment'> & { parent: Inventory; encoded: string }
     private publishing = false
     private listingBase?: { tag: string; epoch: Uint8Array }
     private loading?: Promise<void>
@@ -1098,7 +1098,7 @@ export class Stream {
                 // A local editor replay can advance this.epoch during an
                 // authentication prompt. Pin the outbox we actually read.
                 const before = this.epoch
-                const pending = await this.cache.pending()
+                const pending = await this.cache.pending(candidate)
                 const save = pending[0]
                 const selection = directory()
                 if (!selection || signal.aborted || pending.length !== 1 || !save || save.commitment !== commitment ||
@@ -1332,8 +1332,10 @@ export class Stream {
         // Keep large pastes on the normal path so a stale hint does not
         // cost a second upload of the entire drawing.
         if (parent && (!sealed.save.objects.length || this.uploaded(sealed.save)) &&
-            sealed.save.header.length + sealed.save.body.length <= (64 << 10))
-            this.fresh = { commitment: sealed.save.commitment, parent, encoded: string(sealed.save) }
+            sealed.save.header.length + sealed.save.body.length <= (64 << 10)) {
+            const { writer, seq, commitment } = sealed.save
+            this.fresh = { writer, seq, commitment, parent, encoded: string(sealed.save) }
+        }
         return sealed.save.commitment
     }
 

@@ -7,7 +7,7 @@ type Mutation = readonly [key: string, bytes: Uint8Array | null]
 export type StoragePair = readonly [Uint8Array | null, Uint8Array | null]
 type Visit = (suffix: string, record: Uint8Array, linked: Uint8Array | null) => void
 type Known = { prefix: string; includes(suffix: string, proof: Uint8Array): boolean }
-type VisitOptions = { known?: Known; compact?: boolean }
+type VisitOptions = { known?: Known; compact?: boolean; only?: string }
 type WriteOptions = {
     evict?: boolean
     /** A likely repeat. Backends can always perform the original write. */
@@ -65,6 +65,7 @@ export interface KeyValueStorage {
     /** Read the matching values from one committed checkpoint. */
     getPair(first: string, second: string): Promise<StoragePair>
     /** Scan one prefix and its corresponding records in a single snapshot.
+     * With only, visit the given suffix if it is the sole entry in the prefix.
      * Optional compact proofs let the caller skip records it already holds. */
     visit(prefix: string, linked: string | null, receive: Visit, options?: VisitOptions): Promise<void>
     update<T>(keys: readonly string[], change: Change<T>, options?: WriteOptions): Promise<T>
@@ -97,8 +98,10 @@ export class MemoryStorage implements KeyValueStorage {
     async getPair(first: string, second: string): Promise<StoragePair> {
         return [this.map.get(first)?.slice() ?? null, this.map.get(second)?.slice() ?? null]
     }
-    async visit(prefix: string, linked: string | null, receive: Visit, { known }: VisitOptions = {}) {
-        for (const name of [...this.map.keys()].filter(key => key.startsWith(prefix)).sort()) {
+    async visit(prefix: string, linked: string | null, receive: Visit, { known, only }: VisitOptions = {}) {
+        const names = [...this.map.keys()].filter(key => key.startsWith(prefix))
+        if (only !== undefined && (names.length !== 1 || names[0] !== prefix + only)) return
+        for (const name of names.sort()) {
             const suffix = name.slice(prefix.length)
             const proof = known && this.map.get(known.prefix + suffix)
             if (proof && known!.includes(suffix, proof.slice())) continue
@@ -336,9 +339,10 @@ export class IdbStorage implements KeyValueStorage {
     }
     // Discovering an outbox and fetching its records in separate transactions
     // lets an intervening acknowledgement and eviction remove their contents.
-    visit(prefix: string, linked: string | null, receive: Visit, { known, compact }: VisitOptions = {}) {
+    visit(prefix: string, linked: string | null, receive: Visit, { known, compact, only }: VisitOptions = {}) {
         return this.transaction('readonly', (store, abort) => {
-            const request = store.getAllKeys(keyRange(prefix))
+            const range = keyRange(prefix)
+            const request = store.getAllKeys(range, range && only !== undefined ? 2 : undefined)
             let names: string[]
             const load = (index: number) => {
                 if (index >= names.length) return
@@ -349,6 +353,8 @@ export class IdbStorage implements KeyValueStorage {
                 const last = paired ?? record
                 last.onsuccess = () => {
                     try {
+                        if (only !== undefined && range &&
+                            (request.result.length !== 1 || request.result[0] !== key)) return
                         const bytes = this.readBytes(record.result)
                         if (!bytes) throw Error('Invalid local record')
                         receive(suffix, bytes, this.readBytes(paired?.result))
@@ -356,9 +362,17 @@ export class IdbStorage implements KeyValueStorage {
                     } catch (error) { abort(error) }
                 }
             }
+            // The key query runs first in this snapshot. Queue the known
+            // marker and body in the same turn, without a per-save scan.
+            if (only !== undefined && range && !known) {
+                names = [prefix + only]
+                load(0)
+                return () => {}
+            }
             request.onsuccess = () => {
                 try {
                     names = request.result.map(String).filter(key => key.startsWith(prefix))
+                    if (only !== undefined && (names.length !== 1 || names[0] !== prefix + only)) return
                     const start = () => { load(0); load(1) }
                     if (!(known || compact && !linked) || !names.length) return start()
                     // Check small proofs in batches. A checkpoint can cover
