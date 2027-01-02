@@ -55,12 +55,23 @@ const decoder = new TextDecoder()
 // Returned views expire on the next call. Copy bytes used in mutable JS objects.
 export function transfer(
     bytes: Uint8Array, values: ArrayLike<number>, invoke: (api: Native) => number,
+    prefix?: Float64Array[],
 ) {
     const api = native()
-    api.prepare(values.length, bytes.length)
+    let count = values.length
+    if (prefix) for (const part of prefix) count += part.length
+    api.prepare(count, bytes.length)
     const memory = api.memory
     if (bytes.length) new Uint8Array(memory.buffer, api.data(0), bytes.length).set(bytes)
-    if (values.length) new Float64Array(memory.buffer, api.values(0), values.length).set(values)
+    if (count) {
+        const target = new Float64Array(memory.buffer, api.values(0), count)
+        let offset = 0
+        if (prefix) for (const part of prefix) {
+            target.set(part, offset)
+            offset += part.length
+        }
+        target.set(values, offset)
+    }
     const ok = invoke(api)
     const data = new Uint8Array(memory.buffer, api.data(1), api.byte_count())
     if (!ok) throw new Error(decoder.decode(data))

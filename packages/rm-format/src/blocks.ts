@@ -413,13 +413,13 @@ class View {
                 if (present) {
                     const tool = this.n(), color = this.n(), thicknessScale = this.n(), startingLength = this.n()
                     const count = this.n()
-                    const points: Point[] = []
+                    const points = new Array<Point>(count)
                     const v = this.model.numbers
                     let p = this.scalar
                     for (let i = 0; i < count; i++) {
                         const x = v[p++]!, y = v[p++]!, speed = v[p++]!
                         const width = v[p++]!, direction = v[p++]!, pressure = v[p++]!
-                        points.push({ x, y, speed, direction, width, pressure })
+                        points[i] = { x, y, speed, direction, width, pressure }
                     }
                     this.scalar = p
                     line = { kind: 'line', tool, color, thicknessScale, startingLength, points,
@@ -598,15 +598,21 @@ class Projection {
     }
 
     private values = new Float64Array(0)
+    private parts?: Float64Array[]
     private data = EMPTY
     private offset = 0
     private count = 0
 
     private reserve(n: number) {
         if (this.count + n <= this.values.length) return
-        const next = new Float64Array(Math.max(256, this.values.length * 2, this.count + n))
-        next.set(this.values)
-        this.values = next
+        // Each stroke stays contiguous. Copy completed spans only once,
+        // directly into the codec, instead of recopying the page on growth.
+        if (this.count) (this.parts ??= []).push(this.values.subarray(0, this.count))
+        // A single long stroke can exceed the usual growth step. Leave
+        // room for its trailing fields in the same segment.
+        const previous = this.values.length
+        this.values = new Float64Array(Math.max(256, previous + Math.max(previous, n)))
+        this.count = 0
     }
     n(value: number | boolean) {
         this.reserve(1)
@@ -778,11 +784,13 @@ class Projection {
         this.n(line.color)
         this.n(line.thicknessScale)
         this.n(line.startingLength)
-        this.n(line.points.length)
-        this.reserve(line.points.length * 6)
+        const points = line.points
+        const count = points.length
+        this.n(count)
+        this.reserve(count * 6)
         const v = this.values
         let i = this.count
-        for (const p of line.points) {
+        for (const p of points) {
             v[i++] = p.x
             v[i++] = p.y
             v[i++] = p.speed
@@ -790,6 +798,9 @@ class Projection {
             v[i++] = p.direction
             v[i++] = p.pressure
         }
+        // A point getter can change the array while we read it. A typed
+        // array silently drops any samples that exceed the reservation.
+        if (points.length !== count || i !== this.count + count * 6) throw Error('Stroke changed during encoding')
         this.count = i
     }
 
@@ -839,7 +850,7 @@ class Projection {
 
     finish() {
         const values = this.values.subarray(0, this.count)
-        return transfer(this.data.subarray(0, this.offset), values, api => api.encode()).data.slice()
+        return transfer(this.data.subarray(0, this.offset), values, api => api.encode(), this.parts).data.slice()
     }
 }
 
