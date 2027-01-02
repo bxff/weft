@@ -158,7 +158,7 @@ mod tests {
             .cache
             .get_mut()
             .values_mut()
-            .find_map(|value| match &mut value.value {
+            .find_map(|value| match &mut Arc::make_mut(value).value {
                 delta::Cached::Original(bytes, _) => Some(bytes),
                 _ => None,
             })
@@ -213,7 +213,7 @@ mod tests {
                 emitted: None,
                 #[cfg(unix)]
                 image_free_digest: None,
-            },
+            }.into(),
         );
         assert_eq!(right.compare(&report), Ok(Comparison::Conflict));
         let mut tampered = report.clone();

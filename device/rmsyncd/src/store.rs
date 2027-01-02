@@ -652,7 +652,7 @@ impl Store {
         use std::os::unix::fs::OpenOptionsExt;
 
         let path = self.page_path(doc, page);
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)?;
@@ -664,11 +664,14 @@ impl Store {
             ));
         }
         let stamp = FileStamp::from_metadata(&metadata);
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes)?;
-        let new_hash: [u8; 32] = Sha256::digest(&bytes).into();
+        // Read the actual installed inode, without keeping another whole
+        // page in memory. A concurrent append must still fail the check.
+        let mut reader = (&file).take(metadata.len().saturating_add(1));
+        let mut hasher = Sha256::new();
+        let size = io::copy(&mut reader, &mut hasher)?;
+        let new_hash: [u8; 32] = hasher.finalize().into();
         let current = hex::encode(new_hash);
-        if current != revision {
+        if size != metadata.len() || current != revision {
             verify_installed_page_path(&path, &stamp)?;
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,

@@ -765,6 +765,45 @@ fn chronological_install(
 }
 
 #[test]
+fn chronological_delivery_preserves_exact_export_across_a_newer_tip_and_restart() -> io::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let mut j = open(dir.path())?;
+    let checkpoint = chronological_install(&mut j, Provenance::Editor, true)?;
+    let d = j.delivery(WRITER, false)?.unwrap();
+    let export = j.read(&d.source, INK)?.unwrap();
+    assert_ne!(export, checkpoint);
+    let digest = hex::encode(Sha256::digest(&export));
+    let (held, hash) = j.delivery_file(&d.source, INK, true)?.unwrap();
+    assert_eq!(held.bytes(), export);
+    assert_eq!(hash, digest);
+    j.stage_delivery(&d)?;
+
+    // Replace the current projection without releasing the in-flight read.
+    let mut edit = Batch::default();
+    edit.put(
+        INK.into(),
+        Some(export.clone()),
+        Some(add_pen(export.clone(), 1, 1202)),
+    )
+    .unwrap();
+    j.publish("edit", edit)?;
+    j.confirm(&j.inventory())?;
+    assert_ne!(j.read("", INK)?.unwrap(), export);
+    drop(j);
+    assert_eq!(held.bytes(), export);
+    let j = open(dir.path())?;
+    let resumed = j.delivery(WRITER, true)?.unwrap();
+    assert!(resumed == d);
+    assert_ne!(resumed.source, j.inventory().tag);
+    assert_eq!(j.read(&resumed.source, INK)?.unwrap(), export);
+    let (file, hash) = j.delivery_file(&resumed.source, INK, false)?.unwrap();
+    assert_eq!(file.bytes(), export);
+    assert_eq!(hash, digest);
+    Ok(())
+}
+
+#[test]
 fn prior_format_first_annotation_after_interrupted_rename() -> io::Result<()> {
     for (provenance, missing) in [
         (Provenance::Editor, false),

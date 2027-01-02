@@ -120,7 +120,7 @@ fn a_new_drawing_is_signed_from_its_new_pens_only() -> R<()> {
         let reads = ink::PEN_READS.get();
         let projected = ink::LINE_PROJECTIONS.get();
         let mut control = log.clone();
-        control.cache.get_mut().get_mut(EDITED).unwrap().emitted = None;
+        std::sync::Arc::make_mut(control.cache.get_mut().get_mut(EDITED).unwrap()).emitted = None;
         ink::PEN_READS.set(0);
         let ordinary = control.prepare(ctx, "edit", batch)?;
         assert!(ink::PEN_READS.get() > 3_287);

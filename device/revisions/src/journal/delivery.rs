@@ -16,6 +16,22 @@ pub struct Delivery {
     pub(super) held: BTreeSet<String>,
 }
 
+/// Current native and inline files already live in the journal. External
+/// objects and historical file spellings are materialized one at a time.
+pub enum DeliveryFile {
+    Resident(log::FileView),
+    Materialized(Vec<u8>),
+}
+
+impl DeliveryFile {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Resident(view) => view.bytes(),
+            Self::Materialized(data) => data,
+        }
+    }
+}
+
 // Store only the digest of the exact exported bytes, never a normalized
 // scene hash. Checking the next selection immediately precedes installation,
 // so keep the most recent two checks (the old and the new page).
@@ -240,8 +256,33 @@ impl Journal {
         key: &str,
         fresh: bool,
     ) -> io::Result<Option<(Vec<u8>, String)>> {
-        let Some(bytes) = self.read(tip, key)? else {
-            return Ok(None);
+        Ok(self.delivery_file(tip, key, fresh)?.map(|(file, digest)| {
+            let bytes = match file {
+                DeliveryFile::Resident(view) => view.bytes().to_vec(),
+                DeliveryFile::Materialized(data) => data,
+            };
+            (bytes, digest)
+        }))
+    }
+
+    pub fn delivery_file(
+        &self,
+        tip: &str,
+        key: &str,
+        fresh: bool,
+    ) -> io::Result<Option<(DeliveryFile, String)>> {
+        self.check_root()?;
+        let current = if self.view(tip).is_none() {
+            self.log.file_view(tip, key).map_err(io::Error::other)?
+        } else {
+            None
+        };
+        let file = match current {
+            Some(view) => DeliveryFile::Resident(view),
+            None => match self.read(tip, key)? {
+                Some(data) => DeliveryFile::Materialized(data),
+                None => return Ok(None),
+            },
         };
         let checked = key
             .strip_suffix("/ink")
@@ -256,9 +297,9 @@ impl Journal {
         let digest = checked.unwrap_or_else(|| {
             #[cfg(test)]
             TARGET_DIGEST_HASHES.set(TARGET_DIGEST_HASHES.get() + 1);
-            Sha256::digest(&bytes).into()
+            Sha256::digest(file.bytes()).into()
         });
-        Ok(Some((bytes, hex::encode(digest))))
+        Ok(Some((file, hex::encode(digest))))
     }
 
     /// Compare against the exact prior file during installation. The journal

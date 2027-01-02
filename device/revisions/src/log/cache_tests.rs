@@ -112,6 +112,37 @@ fn a_first_inspection_uses_the_stored_projection_without_cloning() -> R<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn an_install_shares_the_selected_bytes_until_the_writer_releases_them() -> R<()> {
+    let mut book = notebook()?;
+    let before = book.pin();
+    book.cache.get_mut().clear();
+    let first = book.file_view(&before, EDITED)?.unwrap();
+    let other = book.file_view(&before, OTHER)?.unwrap();
+    let original = book.read(&before, EDITED, |_| Err(MISSING))?.unwrap();
+    let row = Arc::downgrade(&book.cache.borrow()[EDITED]);
+    for (key, held) in [(EDITED, &first), (OTHER, &other)] {
+        book.inspect(key, None, |value| {
+            let bytes = value.display(&book, |_| Err(MISSING))?.unwrap();
+            assert!(std::ptr::eq(held.bytes(), bytes.as_ref()));
+            Ok(())
+        })?;
+    }
+    save(&mut book, &[(EDITED, &PAGE[..3878])])?;
+    let latest = book.file_view("", EDITED)?.unwrap();
+    assert_ne!(latest.bytes(), first.bytes());
+    assert_eq!(first.bytes(), original);
+    assert!(book.file_view(&before, EDITED)?.is_none());
+    assert_eq!(book.read(&before, EDITED, |_| Err(MISSING))?, Some(original));
+    assert!(std::ptr::eq(other.bytes(), book.file_view("", OTHER)?.unwrap().bytes()));
+    drop(first);
+    assert!(row.upgrade().is_none());
+    book.cache.get_mut().clear();
+    assert_eq!(book.read("", EDITED, |_| Err(MISSING))?.unwrap(), latest.bytes());
+    Ok(())
+}
+
 #[test]
 fn an_unused_fetcher_can_release_its_resources_after_the_read() -> R<()> {
     // Even dropping the public fetch closure can materialize another cold key.

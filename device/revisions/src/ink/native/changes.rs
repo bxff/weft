@@ -267,6 +267,11 @@ impl NativeCheckpoint {
             .map_or_else(|| self.page().into(), Into::into)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn resident_bytes(&self) -> Option<&[u8]> {
+        (!matches!(self.rules, CheckpointRules::Chronological(_))).then(|| self.page())
+    }
+
     // Empty rows generated for hidden rivals or split from a compact
     // erase do not certify an independent retirement of a revived pen.
     pub(crate) fn explicit_alias_erases(

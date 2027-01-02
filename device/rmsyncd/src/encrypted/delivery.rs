@@ -13,7 +13,7 @@ use weft_revisions::catalogue::{document_order, metadata_parent, valid_image, Pa
 use weft_revisions::{
     codec::Reader,
     ink::{framed, tablet_page_compatible},
-    journal::OriginalInk,
+    journal::{DeliveryFile, OriginalInk},
     Delivery,
 };
 
@@ -163,11 +163,16 @@ struct Change<'a> {
     path: PathBuf,
     prior: Option<String>,
     target: String,
-    // Reuse the projection already authenticated during preparation. The
-    // replay budget bounds retained bytes across the whole install.
-    prepared: Option<Vec<u8>>,
     // On restart a later tablet save can extend the bytes we installed.
     continued: Option<String>,
+}
+
+// Keep the publish inputs separate from the checks that outlive them.
+// Most files are immutable views into the journal's current selection.
+struct Prepared<'a> {
+    changes: Vec<Change<'a>>,
+    pages: PageChanges,
+    files: BTreeMap<&'a str, DeliveryFile>,
 }
 
 fn group_pages(changes: &[Change<'_>]) -> io::Result<Files> {
@@ -541,7 +546,7 @@ impl Notebook {
         store.check_editor_lock(doc)?;
         timing.enter(Stage::Replay);
         let replay = crate::timing::REPLAY.start();
-        let (mut changes, pages) =
+        let Prepared { mut changes, pages, mut files } =
             tokio::task::block_in_place(|| self.prepare(store, &delivery, resume))?;
         local.verify_document(&self.document)?;
         if delivery.committed {
@@ -565,11 +570,11 @@ impl Notebook {
         drop(replay);
         timing.enter(Stage::Validate);
         let install = crate::timing::INSTALL.start();
-        let check = |ack_only| {
+        let check = |changes: &[Change<'_>], ack_only| {
             if self.kind.is_some() && store.hidden(doc)? {
                 return Err(invalid());
             }
-            self.check(store, &changes, &delivery, &pages, ack_only)
+            self.check(store, changes, &delivery, &pages, ack_only)
         };
         if changes.is_empty() {
             timing.enter(Stage::Receipt);
@@ -674,7 +679,7 @@ impl Notebook {
             // A page turn may follow an install or an independent pen save.
             // The next capture records it after the read-only receipt check.
             let ack_only = complete && (!cancel || delivery.keys == [changes[0].key]);
-            let mut catalogue = check(ack_only)?;
+            let mut catalogue = check(&changes, ack_only)?;
             if complete {
                 verify_session()?;
                 for c in &changes {
@@ -733,7 +738,7 @@ impl Notebook {
             let temporary = match changes.as_slice() {
                 [c] if !resume && photos.is_empty() && links.is_empty()
                     && c.prior.is_some() && matches!(c.target_file, Target::Ink(_)) =>
-                    c.prepared.as_deref().map(|bytes| (&c.path, bytes)),
+                    files.get(c.key).map(|p| (&c.path, p.bytes())),
                 _ => None,
             };
             let stage = || {
@@ -832,6 +837,7 @@ impl Notebook {
             }
             // Replay a partially installed group in dependency order.
             for c in &changes {
+                let prepared = files.remove(c.key);
                 // Fresh ink already passed the predecessor check. Decide
                 // once more after the temporary file is durable.
                 let fresh_ink = !resume && matches!(c.target_file, Target::Ink(_));
@@ -844,7 +850,7 @@ impl Notebook {
                 let mut keep_target = false;
                 let mut verify = || {
                     if matches!(c.target_file, Target::Catalogue) {
-                        if check(false)? != catalogue {
+                        if check(&changes, false)? != catalogue {
                             return Err(invalid());
                         }
                         for part in &changes {
@@ -894,8 +900,8 @@ impl Notebook {
                     }
                     continue;
                 }
-                let bytes = match &c.prepared {
-                    Some(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
+                let bytes = match &prepared {
+                    Some(p) => std::borrow::Cow::Borrowed(p.bytes()),
                     None => std::borrow::Cow::Owned(
                         self.journal
                             .lock()
@@ -943,6 +949,7 @@ impl Notebook {
             Ok((catalogue, false, None))
         })?;
         drop(guards);
+        drop(files);
         timing.enter(Stage::Certify);
         // A proof can outlive the editor's quiet window. The checked
         // rename and reload must still refer to the same *whole* install.
@@ -1060,7 +1067,7 @@ impl Notebook {
             let lock = store.lock_editor_page(doc)?;
             #[cfg(not(target_os = "linux"))]
             let lock = ();
-            if check(complete)? != catalogue {
+            if check(&changes, complete)? != catalogue {
                 return Err(invalid());
             }
             local.verify_document(doc)?;
@@ -1348,12 +1355,11 @@ impl Notebook {
         store: &Store,
         delivery: &'a Delivery,
         resume: bool,
-    ) -> io::Result<(Vec<Change<'a>>, PageChanges)> {
+    ) -> io::Result<Prepared<'a>> {
         let mut pages = PageChanges::default();
         let mut changes = Vec::new();
-        // Keep common ink deliveries out of a second encrypted replay
-        // under Qt's editor locks. Larger files are read one at a time.
-        let mut remaining = 2 << 20;
+        let mut prepared = BTreeMap::new();
+        let mut scratch = None;
         let log = self.journal.lock().unwrap();
         // A stock writer's authenticated parent can retain an unused photo
         // absent from its native files. Derive the physical predecessor from
@@ -1400,7 +1406,6 @@ impl Notebook {
                 if prior.as_ref() != Some(&target) {
                     changes.push(Change {
                         continued: None,
-                        prepared: None,
                         key,
                         target_file: Target::Source,
                         path: store.xochitl_dir.join(format!("{}.{key}", self.document)),
@@ -1421,7 +1426,7 @@ impl Notebook {
                 }
                 digest
             };
-            let Some((bytes, target)) = log.read_with_digest(&delivery.source, key, !resume)?
+            let Some((file, target)) = log.delivery_file(&delivery.source, key, !resume)?
             else {
                 if prior.is_none() {
                     continue;
@@ -1460,7 +1465,6 @@ impl Notebook {
                 }
                 changes.push(Change {
                     continued: None,
-                    prepared: None,
                     key,
                     path,
                     prior,
@@ -1469,6 +1473,7 @@ impl Notebook {
                 });
                 continue;
             };
+            let bytes = file.bytes();
             // The full confirmed selection includes echoes of local saves.
             // Acknowledge their exact installed bytes without a rewrite or
             // reload, even when an unrelated peer page needs installation.
@@ -1482,7 +1487,7 @@ impl Notebook {
             let (target_file, path) = if key == "content" {
                 let old = previous.as_deref().ok_or_else(invalid)?;
                 pages = log
-                    .installation_pages(delivery, old, &bytes)
+                    .installation_pages(delivery, old, bytes)
                     .ok_or_else(|| io::Error::other("Invalid installed catalogue"))?;
                 (
                     Target::Catalogue,
@@ -1496,7 +1501,7 @@ impl Notebook {
                         .join(format!("{}.pagedata", self.document)),
                 )
             } else if key == "metadata" {
-                let parent = metadata_parent(previous.as_deref().ok_or_else(invalid)?, &bytes)
+                let parent = metadata_parent(previous.as_deref().ok_or_else(invalid)?, bytes)
                     .ok_or_else(invalid)?;
                 (
                     Target::Metadata(parent),
@@ -1505,7 +1510,7 @@ impl Notebook {
                         .join(format!("{}.metadata", self.document)),
                 )
             } else {
-                native_file(store, &self.document, key, &bytes)?
+                native_file(store, &self.document, key, bytes)?
             };
             if matches!(target_file, Target::Asset(..)) && prior.is_some() && omitted(key, &path)? {
                 if !references_photo(&log, &delivery.source, key)? {
@@ -1516,13 +1521,17 @@ impl Notebook {
             if prior.as_ref() == Some(&target) {
                 continue;
             }
-            let prepared = (bytes.capacity() <= remaining).then(|| {
-                remaining -= bytes.capacity();
-                bytes
-            });
+            // A historical export or an external object has no resident
+            // bytes to borrow. Reuse the current export without retaining
+            // a whole batch of decrypted attachments in memory.
+            if matches!(file, DeliveryFile::Materialized(_)) {
+                if let Some(previous) = scratch.replace(key) {
+                    prepared.remove(previous);
+                }
+            }
+            prepared.insert(key, file);
             changes.push(Change {
                 continued: None,
-                prepared,
                 key,
                 target_file,
                 path,
@@ -1548,6 +1557,6 @@ impl Notebook {
         if !pages.added.is_subset(&added) {
             return Err(invalid());
         }
-        Ok((changes, pages))
+        Ok(Prepared { changes, pages, files: prepared })
     }
 }

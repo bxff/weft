@@ -5,6 +5,7 @@ use super::{identifier, ink, random, Kind, Vault, INVALID};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 mod agreement;
 mod backups;
@@ -22,6 +23,18 @@ pub use agreement::{Agreement, Comparison};
 #[cfg(all(unix, feature = "relay"))]
 pub(crate) use checkpoint::PublicationSummary;
 pub use timeline::{PageHistory, PageSave};
+
+/// An immutable view of the bytes already held by the selected log entry.
+/// A writer can let go of the journal lock without copying or reselecting it.
+#[cfg(unix)]
+pub struct FileView(Arc<delta::CacheRow>);
+
+#[cfg(unix)]
+impl FileView {
+    pub fn bytes(&self) -> &[u8] {
+        self.0.value.resident().expect("only resident files have a view")
+    }
+}
 #[cfg(test)]
 mod drawing_fixture;
 mod paper;
@@ -348,7 +361,7 @@ pub struct Log {
     // Optional acceleration for packing and reading. Never serialized
     // into checkpoints or used as proof of receipt.
     anchor: wire::DrawingCache,
-    cache: std::cell::RefCell<BTreeMap<String, delta::CacheRow>>,
+    cache: std::cell::RefCell<BTreeMap<String, Arc<delta::CacheRow>>>,
     previous: delta::PreviousPage,
     archive_cut: std::cell::RefCell<Option<delta::ArchiveCut>>,
     page_order: std::cell::OnceCell<std::sync::Arc<[String]>>,
@@ -1282,7 +1295,7 @@ impl Log {
             return;
         }
         let mut cache = self.cache.borrow_mut();
-        let Some(row) = cache.get_mut(&ink) else {
+        let Some(row) = cache.get_mut(&ink).and_then(Arc::get_mut) else {
             return;
         };
         let delta::Cached::Page(selected) = &row.value else {
@@ -1663,39 +1676,44 @@ impl Log {
         Ok(())
     }
 
-    // Borrow the current view in place. Both a cache fill and the caller's
-    // external fetcher can open another key, so neither may hold a borrow.
+    // The cache owns one immutable version. Replacing an entry cannot
+    // alter a page already in use, or keep its replacement from proceeding.
+    fn current_row(&self, name: &str) -> R<Option<Arc<delta::CacheRow>>> {
+        self.require_link()?;
+        if let Some(row) = self.cache.borrow().get(name) {
+            return Ok(Some(row.clone()));
+        }
+        let Some(path) = self.paths.get(name) else {
+            return Ok(None);
+        };
+        let row = Arc::new(self.fold_visible(name, path, None, None)?);
+        self.cache.borrow_mut().insert(name.into(), row.clone());
+        Ok(Some(row))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn file_view(&self, tip: &str, key: &str) -> R<Option<FileView>> {
+        if self.selected(tip)?.is_some() {
+            return Ok(None);
+        }
+        Ok(self.current_row(key)?
+            .filter(|row| row.value.resident().is_some())
+            .map(FileView))
+    }
+
+    // Filling the cache and reading external objects can both open other
+    // keys. Never hold a cache borrow across either operation.
     fn inspect<T>(
         &self,
         name: &str,
         have: Option<&[Have]>,
         inspect: impl FnOnce(&delta::Cached) -> R<T>,
     ) -> R<T> {
-        use delta::{Cached, File};
-        use std::cell::Ref;
         if have.is_none() {
-            self.require_link()?;
-            let hit = Ref::filter_map(self.cache.borrow(), |cache| {
-                cache.get(name).map(|row| &row.value)
-            })
-            .ok();
-            let value = if let Some(view) = hit {
-                view
-            } else {
-                let Some(path) = self.paths.get(name) else {
-                    return inspect(&Cached::Absent);
-                };
-                // Fold with no cache borrow, then store the only copy.
-                let value = self.fold_visible(name, path, None, None)?;
-                self.cache.borrow_mut().insert(name.into(), value);
-                Ref::map(self.cache.borrow(), |cache| &cache[name].value)
+            return match self.current_row(name)? {
+                Some(row) => inspect(&row.value),
+                None => inspect(&delta::Cached::Absent),
             };
-            if !matches!(
-                &*value,
-                Cached::File(File::External(_)) | Cached::Opaque(File::External(_))
-            ) {
-                return inspect(&value);
-            }
         }
         inspect(&self.view(name, have)?)
     }
@@ -1781,7 +1799,7 @@ impl Log {
         };
         let value = self.fold_visible(name, path, have, archive)?;
         if cache {
-            self.cache.borrow_mut().insert(name.into(), value.clone());
+            self.cache.borrow_mut().insert(name.into(), value.clone().into());
         }
         Ok(value.value)
     }

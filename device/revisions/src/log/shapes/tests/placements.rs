@@ -97,7 +97,7 @@ fn anchored_mako_target_matches_full_reconciliation_without_rereading_ink() -> s
     // its older validation cannot stand in for a fresh target membership.
     {
         let mut cache = j.log().cache.borrow_mut();
-        assert!(cache.get_mut(INK).unwrap().emitted.take().is_some());
+        assert!(Arc::make_mut(cache.get_mut(INK).unwrap()).emitted.take().is_some());
         cache.remove(OVERLAY);
     }
     ink::LINE_PROJECTIONS.set(0);

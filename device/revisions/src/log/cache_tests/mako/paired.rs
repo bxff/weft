@@ -159,7 +159,7 @@ fn wrong_declared_layer_is_signed_identically_but_cannot_release_the_overlay() -
     value["shapes"][1]["layer"] = json!({"authorUuid":null,"clock":29});
     *sheet = value.to_string().into_bytes();
     let mut control = log.clone();
-    control.cache.get_mut().get_mut(EDITED).unwrap().emitted = None;
+    Arc::make_mut(control.cache.get_mut().get_mut(EDITED).unwrap()).emitted = None;
     let ctx = WriteContext::new(&[7; 32], 3, log.clock(), 3, 0);
     let accelerated = log.prepare(ctx, "edit", batch.clone())?;
     let ordinary = control.prepare(ctx, "edit", batch)?;
@@ -227,7 +227,7 @@ fn recent_redraw_and_delete_sign_only_the_changed_pens() -> R<()> {
         let counter = 4 + step as u64;
         let ctx = WriteContext::new(&[7; 32], counter, log.clock(), counter, 0);
         let mut ordinary = log.clone();
-        ordinary.cache.get_mut().get_mut(EDITED).unwrap().emitted = None;
+        Arc::make_mut(ordinary.cache.get_mut().get_mut(EDITED).unwrap()).emitted = None;
         ink::PEN_READS.set(0);
         ink::LINE_PROJECTIONS.set(0);
         let p = log.prepare(ctx, "edit", edit.clone())?;

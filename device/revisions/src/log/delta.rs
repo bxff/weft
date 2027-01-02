@@ -303,6 +303,16 @@ impl Cached {
     pub fn bytes(&self, log: &Log, fetch: impl FnMut(&str) -> R<Vec<u8>>) -> R<Option<Vec<u8>>> {
         Ok(self.display(log, fetch)?.map(|v| v.into_owned()))
     }
+    // A view can only borrow the exact bytes the ordinary reader exposes.
+    // Some text checkpoints require reconstructing a different disk order.
+    #[cfg(unix)]
+    pub(super) fn resident(&self) -> Option<&[u8]> {
+        match self {
+            Self::Original(b, _) | Self::File(File::Inline(b)) | Self::Opaque(File::Inline(b)) => Some(b),
+            Self::Page(p) => p.resident_bytes(),
+            _ => None,
+        }
+    }
     pub(super) fn display(
         &self,
         log: &Log,
@@ -353,9 +363,7 @@ struct FoldProof {
 // A single invalidated unprojected page, consumed at most once. No page
 // copies on receipt or log cloning. Missing the hint only costs a replay.
 #[derive(Default)]
-pub(super) struct PreviousPage(
-    std::cell::Cell<Option<Box<(String, ink::NativeCheckpoint, ink::Emission)>>>,
-);
+pub(super) struct PreviousPage(std::cell::Cell<Option<(String, Arc<CacheRow>)>>);
 
 impl Clone for PreviousPage {
     fn clone(&self) -> Self {
@@ -364,19 +372,16 @@ impl Clone for PreviousPage {
 }
 
 impl PreviousPage {
-    pub fn keep(&mut self, name: &str, cache: &mut BTreeMap<String, CacheRow>) -> bool {
-        let Some(CacheRow {
-            value: Cached::Page(page),
-            emitted: Some(proof),
-            ..
-        }) = cache.remove(name)
-        else {
+    pub fn keep(&mut self, name: &str, cache: &mut BTreeMap<String, Arc<CacheRow>>) -> bool {
+        let Some(row) = cache.remove(name) else {
             return false;
         };
-        if !proof.can_extend() {
+        if !matches!(row.value, Cached::Page(_))
+            || !row.emitted.as_ref().is_some_and(ink::Emission::can_extend)
+        {
             return false;
         }
-        self.0.set(Some(Box::new((name.into(), page, proof))));
+        self.0.set(Some((name.into(), row)));
         true
     }
 
@@ -390,7 +395,16 @@ impl PreviousPage {
             self.0.set(Some(slot));
             return None;
         }
-        let (_, page, proof) = *slot;
+        // A writer may still be finishing this version. Only make a private
+        // copy if the new projection actually needs to edit it while shared.
+        let CacheRow {
+            value: Cached::Page(page),
+            emitted: Some(proof),
+            ..
+        } = Arc::unwrap_or_clone(slot.1)
+        else {
+            return None;
+        };
         proof.extend(page, edits)
     }
 }

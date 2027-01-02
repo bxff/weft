@@ -649,7 +649,97 @@ async fn a_second_confirmed_tip_during_reload_keeps_its_own_install() -> io::Res
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_tip_cannot_retarget_an_install_on_either_side_of_intent() -> io::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let cuts = recordings();
+    let base = ink::native_apply(None, &[ink::native_changes(None, cuts[0]).unwrap()]).unwrap();
+    for (when, confirmed) in [("check-target", true), ("stage", true), ("stage", false)] {
+        let mut f = Fixture::with_install("notebook", base.page(), cuts[1], None)?;
+        let root = f._temp.path().canonicalize()?;
+        let page = f.page();
+        let index = root.join("native/.tree");
+        fs::write(&index, tree(base.page()))?;
+        let journal = f.book.journal.clone();
+        let (first, count) = {
+            let log = journal.lock().unwrap();
+            (log.delivery(WRITER, false)?.unwrap(), log.ids().len())
+        };
+        let staged = when == "stage";
+        let expected = staged.then_some(first.clone());
+        let reached = Arc::new(AtomicBool::new(false));
+        let entered = reached.clone();
+        let next = cuts[2];
+        let hook = move |event: &str| {
+            if event != when || entered.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let mut log = journal.try_lock().unwrap();
+            assert!(log.delivery(WRITER, true).unwrap() == expected);
+            log.capture(
+                LIVE,
+                [Ok((format!("{PAGE}/ink"), next.to_vec()))],
+                || Ok(()),
+            )
+            .unwrap();
+            if confirmed {
+                let inventory = log.inventory();
+                log.confirm(&inventory).unwrap();
+            }
+            assert!(log.delivery(WRITER, true).unwrap() == expected);
+        };
+        let result = delivery::EDIT_DURING_INSTALL
+            .scope(Box::new(hook), f.step(&mut Worker::default()))
+            .await;
+        assert!(reached.load(Ordering::SeqCst));
+        let (installed, head) = if staged {
+            // The pinned transaction must install its own version even when
+            // the log's current page has already been replaced.
+            result?;
+            (f.projection.as_slice(), first.source)
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            (base.page(), first.parent)
+        };
+        drop(f.book);
+        assert!(fs::read(&page)? == installed);
+        assert_eq!(fs::read(&index)?, tree(installed));
+        assert_eq!(fs::read_dir(page.parent().unwrap())?.count(), 1);
+
+        // A fresh worker cannot promote an unconfirmed save just because
+        // its predecessor was successfully published.
+        if !confirmed {
+            advance(&root, None).await?;
+            assert!(fs::read(&page)? == installed);
+            assert_eq!(fs::read(&index)?, tree(installed));
+        }
+        let saves = {
+            let mut log = open(&root)?;
+            assert_eq!(log.ids().len(), count + 1);
+            assert_eq!(log.head(WRITER), Some(head));
+            assert!(log.delivery(WRITER, true)?.is_none());
+            assert_eq!(log.delivery(WRITER, false)?.is_some(), confirmed);
+            if !confirmed {
+                log.confirm(&log.inventory())?;
+            }
+            log.ids().cloned().collect::<Vec<_>>()
+        };
+        advance(&root, None).await?;
+        let log = open(&root)?;
+        assert!(log.ids().eq(&saves));
+        assert_eq!(log.head(WRITER), log.head(LIVE));
+        assert!(!log.needs_install(WRITER));
+        let actual = fs::read(&page)?;
+        assert!(actual == log.read("", &format!("{PAGE}/ink"))?.unwrap());
+        assert!(drawing(&actual) == drawing(next));
+        assert_eq!(fs::read(&index)?, tree(&actual));
+    }
+    Ok(())
+}
+
 mod index;
+mod large;
 pub(super) use index::exercise as indexed_restart;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1072,23 +1162,69 @@ fn erase_remote_line(page: &[u8]) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pen_saved_after_index_before_notification_stops_reload() -> io::Result<()> {
-    let Some(mut probe) = ReloadProbe::start().await else {
-        return Ok(());
-    };
+    let mut probe = ReloadProbe::start().await;
+    late_change("before-reload", LateChange::NewPen, &mut probe).await
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LateChange {
+    NewPen,
+    ChangedPoint,
+    Alias,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_ink_rechecks_before_index_and_after_reload() -> io::Result<()> {
+    let mut probe = ReloadProbe::start().await;
+    for point in ["before-index", "reload"] {
+        if point == "reload" && probe.is_none() {
+            continue;
+        }
+        late_change(point, LateChange::ChangedPoint, &mut probe).await?;
+        late_change(point, LateChange::NewPen, &mut probe).await?;
+        if point == "reload" {
+            late_change(point, LateChange::Alias, &mut probe).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn late_change(
+    point: &'static str,
+    race: LateChange,
+    probe: &mut Option<ReloadProbe>,
+) -> io::Result<()> {
     let cuts = recordings();
     let base = ink::native_apply(None, &[ink::native_changes(None, cuts[0]).unwrap()]).unwrap();
     let mut f = Fixture::with_install("notebook", base.page(), cuts[1], None)?;
-    f.state.dbus = Some(probe.bus());
+    f.state.dbus = probe.as_ref().map(ReloadProbe::bus);
     let path = f.page();
     let tree_path = f.state.store.xochitl_dir.join(".tree");
     fs::write(&tree_path, tree(base.page()))?;
-    let initial = ink::native_changes(None, &f.projection).unwrap();
-    let delta = ink::native_changes(Some(&f.projection), cuts[2]).unwrap();
-    let pen = ink::native_apply(None, &[initial, delta])
-        .unwrap()
-        .page()
-        .to_vec();
-    assert!(pen.starts_with(&f.projection) && pen.len() > f.projection.len());
+    let pen = match race {
+        LateChange::NewPen => {
+            let initial = ink::native_changes(None, &f.projection).unwrap();
+            let delta = ink::native_changes(Some(&f.projection), cuts[2]).unwrap();
+            let pen = ink::native_apply(None, &[initial, delta]).unwrap();
+            assert!(pen.page().starts_with(&f.projection) && pen.page().len() > f.projection.len());
+            pen.page().to_vec()
+        }
+        LateChange::ChangedPoint => {
+            // Change one bit in the last stroke's first x coordinate.
+            // The length, frame boundaries, IDs and all links still match.
+            let sample = drawing(&f.projection).pens.last().unwrap().0;
+            let at = f
+                .projection
+                .windows(sample.len())
+                .rposition(|w| w == sample)
+                .unwrap();
+            let mut changed = f.projection.clone();
+            changed[at + 30] ^= 1;
+            assert!(drawing(&changed) != drawing(&f.projection));
+            changed
+        }
+        LateChange::Alias => f.projection.clone(),
+    };
     let (delivery, saves) = {
         let log = f.book.journal.lock().unwrap();
         (
@@ -1097,9 +1233,17 @@ async fn pen_saved_after_index_before_notification_stops_reload() -> io::Result<
         )
     };
     let dest = path.clone();
+    let installed = f.projection.clone();
+    let alias = f._temp.path().join("alias.rm");
     let saved = pen.clone();
     let hook = move |event: &str| {
-        if event == "before-reload" {
+        if event == point {
+            assert_eq!(fs::read(&dest).unwrap(), installed);
+            if race == LateChange::Alias {
+                // Outside the notebook, so the inventory is unchanged.
+                fs::hard_link(&dest, &alias).unwrap();
+                return;
+            }
             // A successful native rename and fsync ahead of the watch event.
             let tmp = dest.with_extension("rm.tmp");
             fs::write(&tmp, &saved).unwrap();
@@ -1111,27 +1255,65 @@ async fn pen_saved_after_index_before_notification_stops_reload() -> io::Result<
                 .unwrap();
         }
     };
-    delivery::EDIT_DURING_INSTALL
+    let error = delivery::EDIT_DURING_INSTALL
         .scope(Box::new(hook), f.step(&mut Worker::default()))
         .await
         .unwrap_err();
+    if point == "before-index" {
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read(&tree_path)?, tree(base.page()));
+    } else {
+        assert_eq!(fs::read(&tree_path)?, tree(&f.projection));
+    }
     assert_eq!(fs::read(&path)?, pen);
-    assert_eq!(fs::read(&tree_path)?, tree(&f.projection));
+    if race == LateChange::Alias {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&path)?.nlink(), 2);
+    }
     drop(f.book);
     let root = f._temp.path().canonicalize()?;
     {
         let log = open(&root)?;
         assert!(log.delivery(WRITER, true)?.as_ref() == Some(&delivery));
+        assert_eq!(log.head(WRITER).as_ref(), Some(&delivery.parent));
         assert!(log.ids().eq(&saves));
     }
-    probe.silent().await;
+    if let Some(bus) = probe.as_mut() {
+        if point == "reload" {
+            bus.expect(DOC, &[&format!("{DOC}/{PAGE}.rm")]).await;
+        } else {
+            bus.silent().await;
+        }
+    }
+    if race != LateChange::NewPen {
+        return Ok(());
+    }
+    let receipts = Arc::new(Mutex::new(0));
+    let mut captured = None;
     for _ in 0..2 {
-        advance(&root, Some(probe.bus())).await?;
-        probe.silent().await;
+        let count = receipts.clone();
+        let hook = move |event: &str| {
+            if event == "committed" {
+                *count.lock().unwrap() += 1;
+            }
+        };
+        delivery::EDIT_DURING_INSTALL
+            .scope(
+                Box::new(hook),
+                advance(&root, probe.as_ref().map(ReloadProbe::bus)),
+            )
+            .await?;
+        assert_eq!(*receipts.lock().unwrap(), 1);
+        if let Some(bus) = probe.as_mut() {
+            bus.silent().await;
+        }
         let log = open(&root)?;
         assert!(log.delivery(WRITER, true)?.is_none());
         assert!(log.ids().take(saves.len()).eq(&saves));
         assert_eq!(log.ids().len(), saves.len() + 1);
+        let id = log.ids().last().unwrap();
+        assert_eq!(&*captured.get_or_insert_with(|| id.clone()), id);
+        assert_eq!(log.log().kind(id), Some("tablet"));
         assert!(drawing(&log.read("", &format!("{PAGE}/ink"))?.unwrap()) == drawing(cuts[2]));
         assert_eq!(fs::read(&path)?, pen);
         assert_eq!(fs::read(&tree_path)?, tree(&pen));
