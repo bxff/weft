@@ -762,11 +762,17 @@ impl Notebook {
             // The existing page can be checked while the *private* replacement
             // is written. Nothing may publish or record an intent until all
             // predecessors and the editor session have been verified.
-            let temporary = match changes.as_slice() {
-                [c] if !resume && photos.is_empty() && links.is_empty()
-                    && c.prior.is_some() && matches!(c.target_file, Target::Ink(_)) =>
-                    files.get(c.key).map(|p| (&c.path, p.bytes())),
-                _ => None,
+            // A group still has one recovery record. While checking it we
+            // can write one private page, even when a new image or another
+            // page must publish first. Keep one worker and one open temp.
+            let temporary = if resume || !photos.is_empty() || !links.is_empty() {
+                None
+            } else {
+                changes
+                    .iter()
+                    .filter(|c| c.prior.is_some() && matches!(c.target_file, Target::Ink(_)))
+                    .filter_map(|c| files.get(c.key).map(|p| (c, p.bytes())))
+                    .max_by_key(|(_, bytes)| bytes.len())
             };
             let stage = || {
                 for change in &changes {
@@ -832,13 +838,13 @@ impl Notebook {
                 timing.enter(Stage::StageFiles);
                 self.journal.lock().unwrap().stage_delivery(&delivery)
             };
-            let mut prepared_page = if let Some((path, bytes)) = temporary {
+            let mut prepared_page = if let Some((change, bytes)) = temporary {
                 verify_session()?;
                 #[cfg(test)]
                 if INSTALL_EXIT.get().is_some_and(|at| at == "private-temp") {
                     crate::store::EXIT_AFTER_PRIVATE_TEMP.with(|v| v.set(true));
                 }
-                stage_with_page_temp(path, bytes, stage)?
+                stage_with_page_temp(&change.path, bytes, stage)?.map(|file| (change.key, file))
             } else {
                 stage()?;
                 None
@@ -954,7 +960,9 @@ impl Notebook {
                             return Err(invalid());
                         }
                     }
-                    let result = if let Some(prepared) = prepared_page.take() {
+                    let result = if let Some((_, prepared)) =
+                        prepared_page.take_if(|(key, _)| *key == c.key)
+                    {
                         store.publish_prepared_page(&c.path, prepared, verify)
                     } else {
                         store.publish_file(&c.path, &bytes, c.prior.is_none(), verify)

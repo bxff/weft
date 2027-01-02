@@ -805,9 +805,23 @@ pub(super) use index::exercise as indexed_restart;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_private_temp_before_intent_is_ignored_on_reopen() -> io::Result<()> {
-    let f = Fixture::new()?;
+    for metadata in [None, Some(TITLE)] {
+        private_temp_restart(metadata).await?;
+    }
+    Ok(())
+}
+
+async fn private_temp_restart(metadata: Option<&[u8]>) -> io::Result<()> {
+    let f = Fixture::with_install(
+        "notebook",
+        &ink::empty_page(PAGE).unwrap(),
+        INSTALLED,
+        metadata,
+    )?;
     let root = f._temp.path().canonicalize()?;
     let page = f.page();
+    let meta = f.state.store.xochitl_dir.join(format!("{DOC}.metadata"));
+    let old_title = fs::read(&meta)?;
     let prior = fs::read(&page)?;
     let index = f.state.store.xochitl_dir.join(".tree");
     fs::write(&index, tree(&prior))?;
@@ -818,10 +832,23 @@ async fn interrupted_private_temp_before_intent_is_ignored_on_reopen() -> io::Re
             log.ids().cloned().collect::<Vec<_>>(),
         )
     };
-    assert_eq!(delivery.keys, [format!("{PAGE}/ink")]);
+    let mut keys = vec![format!("{PAGE}/ink")];
+    if metadata.is_some() {
+        keys.push("metadata".into());
+    }
+    assert_eq!(delivery.keys, keys);
+    let title = f
+        .book
+        .journal
+        .lock()
+        .unwrap()
+        .read(&delivery.source, "metadata")?
+        .unwrap();
+    assert_eq!(old_title != title, metadata.is_some());
     let expected = f.projection.clone();
     drop(f.book);
     interrupt(&root, "private-temp", &[&format!("{DOC}/{PAGE}.rm")]).await?;
+    assert_eq!(fs::read(&meta)?, old_title);
     assert_eq!(fs::read(&page)?, prior);
     assert_eq!(fs::read(&index)?, tree(&prior));
     let orphans = fs::read_dir(page.parent().unwrap())?
@@ -841,6 +868,7 @@ async fn interrupted_private_temp_before_intent_is_ignored_on_reopen() -> io::Re
     // Actual notebook worker, no relay/server and no knowledge of the
     // abandoned temp. Its normal capture must ignore the private name.
     advance(&root, None).await?;
+    assert_eq!(fs::read(&meta)?, title);
     assert_eq!(fs::read(&page)?, expected);
     assert_eq!(fs::read(&index)?, tree(&expected));
     let log = open(&root)?;

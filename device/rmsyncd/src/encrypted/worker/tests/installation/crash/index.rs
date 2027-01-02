@@ -185,7 +185,7 @@ impl Interrupted {
             log.capture(
                 LIVE,
                 [
-                    Ok((sibling_key.clone(), recordings()[1].to_vec())),
+                    Ok((sibling_key.clone(), recordings()[8].to_vec())),
                     Ok(("metadata".into(), RENAME.to_vec())),
                     Ok((format!("{HELD}/ink"), FUTURE.to_vec())),
                 ],
@@ -237,6 +237,28 @@ impl Interrupted {
         assert!(!fixture.recognized(&log));
         drop(log);
         fs::write(&fixture.tree, fixture.old())?;
+        if case == Case::Group {
+            // The largest replacement is second in publication order.
+            // Installing the first must leave the second temp private.
+            assert!(fixture.sibling.len() > fixture.installed.len());
+            interrupt(&fixture.root, &fixture.key, &[]).await?;
+            fixture.pending_intent()?;
+            assert_eq!(fs::read(&fixture.tree)?, fixture.old());
+            assert_eq!(fs::read(&fixture.path)?, fixture.installed);
+            assert_eq!(fs::read(&fixture.other)?, fixture.original);
+            let mut private = Vec::new();
+            for entry in fs::read_dir(fixture.other.parent().unwrap())? {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(crate::store::DURABLE_TEMP_PREFIX)
+                {
+                    private.push(fs::read(entry.path())?);
+                }
+            }
+            assert_eq!(private.as_slice(), [fixture.sibling.as_slice()]);
+        }
         interrupt(&fixture.root, "before-index", &[]).await?;
         fixture.pending()?;
         assert_eq!(fs::read(&fixture.tree)?, fixture.old());
@@ -259,10 +281,15 @@ impl Interrupted {
         )
     }
 
-    fn pending(&self) -> io::Result<()> {
+    fn pending_intent(&self) -> io::Result<()> {
         let log = open(&self.root)?;
         assert!(log.delivery(WRITER, true)?.as_ref() == Some(&self.delivery));
         assert!(log.ids().eq(&self.saves));
+        Ok(())
+    }
+
+    fn pending(&self) -> io::Result<()> {
+        self.pending_intent()?;
         assert!(fs::read(&self.other)? == self.sibling);
         Ok(())
     }
